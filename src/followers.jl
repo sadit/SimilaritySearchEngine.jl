@@ -333,7 +333,7 @@ function _open_follower_db(dir::String, cfs::Vector{String}, read_only::Bool, cr
         names = vcat(["default", Persistence.ENGINE_CF], cfs)
         return RocksDB.opendb(dir, column_families=names, create_if_missing=true, create_missing_column_families=true)
     end
-    names = Project.existing_column_families(dir)
+    names = RocksDB.list_column_families(dir)
     isempty(names) && corrupted_storage("the directory $dir holds no follower database")
     return read_only ? RocksDB.opendb(dir, column_families=names, read_only=true) :
                        RocksDB.opendb(dir, column_families=names)

@@ -135,14 +135,14 @@ end
         # does not have. A read-only open cannot create them, and must not ask for them.
         P = SimilaritySearchEngine.Persistence
         dir = joinpath(workdir, "old_ds")
-        db = RocksDB.opendb(dir; column_families=SimilaritySearchEngine.Project.existing_column_families(dir))
+        db = RocksDB.opendb(dir; column_families=RocksDB.list_column_families(dir))
         for name in (P.PARTITION_TABLE_CF, P.PARTITION_MEMBERS_CF, P.PARTITION_POSTINGS_CF)
             RocksDB.checked() do errptr
                 RocksDB.Lib.rocksdb_drop_column_family(db.ptr, db.column_families[name].ptr, errptr)
             end
         end
         close(db)
-        @test !(P.PARTITION_TABLE_CF in SimilaritySearchEngine.Project.existing_column_families(dir))
+        @test !(P.PARTITION_TABLE_CF in RocksDB.list_column_families(dir))
 
         h2 = open_project(workdir, "old_ds"; read_only=true)
         @test [r._id for r in ftsearch(h2, rows[5]["text"], 5)] == before
@@ -151,7 +151,7 @@ end
 
         # A writable open creates them, and the project can then be partitioned.
         h3 = open_project(workdir, "old_ds")
-        @test P.PARTITION_TABLE_CF in SimilaritySearchEngine.Project.existing_column_families(dir)
+        @test P.PARTITION_TABLE_CF in RocksDB.list_column_families(dir)
         # `verb_count` holds integers: the declaration fails on the first one and is not
         # recorded. A field no item has is a valid declaration with no partitions.
         @test_throws PayloadMismatch declare_partition!(h3, "verb_count")
