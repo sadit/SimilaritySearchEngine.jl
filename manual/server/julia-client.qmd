@@ -9,9 +9,12 @@ The functions have the names, the arguments and the result types of the engine's
 
 ## 1. Installation
 
-The version of the package is 0.2.0 since 2026-12-09. It follows the server 0.3.0, and its
-functions and types changed with it: this page says "until version 0.3.0" of the server for
-each change. The version before it, 0.1.0, is the client of the server 0.2.
+The version of the package is 0.3.0 since 2026-12-10. It follows the server 0.4.0, which
+stores each dataset as a tree. The client changed in one thing: it has the error type
+`UnknownProject`, of the category `NotFound`, which the engine raises for a project that does
+not exist. The version 0.2.0, of 2026-12-09, is the client of the server 0.3.0: this page says
+"until version 0.3.0" of the server for each change of that version. The version 0.1.0 is the
+client of the server 0.2.
 
 The package is not registered. Add it from a copy of this repository, or from the repository URL with its subdirectory:
 
@@ -78,7 +81,7 @@ The client sends each call to the server. The server does not accept every argum
 | `vocabulary_report` | `texts` measures the texts that the caller gives | no keyword; the report has the counters of the queries |
 | `calibrate!` | several `levels` in one call | one level per call |
 | `create_project` | a `ProjectSpec`, such as `DenseVectors(Dist.NormCosine(); storage=Quantized(SQ(4)))` | the fields of the server: `index_type`, `distance`, `storage` |
-| `close_project!` | closes the RocksDB database | does nothing |
+| `close_project!` | closes the project, and its tree when the project opened it | does nothing |
 | `allknn`, `fft`, `neardup` | run in the calling process | run as a job on the server (section 5) |
 | `fft` | `start` and `verbose` keywords | not accepted |
 
@@ -134,7 +137,7 @@ rows1, rows2 = fetch(t1), fetch(t2)
 
 A job that fails raises `JobFailed`. Its `exit_code` is the exit status of the job's process, and its `category` is the engine error category that this status names: `2` is `InvalidRequest`, `4` is `NotFound`, `5` is `ConflictingState` and `70` is `StorageFailure`. Other statuses have no category; `1` is a dataset directory that does not exist. For example, `fft` on a text dataset fails with `exit_code == 2` and `category === InvalidRequest`. The message of the engine error stays in the output of the process on the server.
 
-`dump_project(h)` writes a copy of the dataset to a bundle directory on the server, and `load_project(conn, bundle_dir, "copy")` creates a dataset from it and loads it. The bundle is not sent over HTTP: `bundle_dir` is a path on the server's file system.
+`dump_project(h)` writes a copy of the dataset to a bundle directory on the server, and `load_project(conn, bundle_dir, "copy")` creates a dataset from it and loads it. The bundle is not sent over HTTP: `bundle_dir` is a path on the server's file system. `dump_project` returns that path and the manifest of the bundle. Since the server 0.4.0 the manifest is the `manifest.toml` of the bundle, with `format`, `version`, `record_count`, `followers` and one entry of `mapped` for each memory-mapped file. The [server manual](manual.qmd#asynchronous-jobs) describes the bundle. A dump of a dataset that changed while it was copied fails, and `dump_project` raises the error of the job: call it again.
 
 The functions that work with any job are these:
 
@@ -190,7 +193,6 @@ The differences with the engine are these:
 | `search` of a view | a filter function, `candidates`, `stats` | a filter object |
 | `FollowerStatus` | `error` is the last failure of `sync!` | `error` also reports a follower that the server could not open |
 | `close_follower!` | closes the database of the follower | does nothing |
-| `attach_follower!` | exists | not available; the commands `rebuild` and `load` of `similarity-search` use it |
 | `observe!`, `on_event` | an observer runs in the process of the engine, in the task that changed the project | not available; the server does not send the events of a dataset to a client |
 
 The client does not declare the spec types of the engine, `PartitionFollower` and `KeywordFollower`. A follower is created with the names of the HTTP API, as `create_project` creates a dataset.

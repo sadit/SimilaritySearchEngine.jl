@@ -6,7 +6,8 @@ using HTTP
 using JSON
 import SimilaritySearch
 import TextSearch
-using RocksDB
+import RocksDB
+import RocksDB.RocksFS
 using SimilaritySearchEngine
 # The engine's public surface, qualified: `search`/`index!`/`append_items!` are exported by
 # SimilaritySearch too, so a bare import would make each of them ambiguous here, and the
@@ -32,6 +33,8 @@ using SimilaritySearchEngine.Project
 using SimilaritySearchEngine.IndexEngine
 
 include("config.jl")
+# What the server keeps in the tree of a dataset (PLAN.md §5.19): before the files that use it.
+include("dataset_tree.jl")
 include("cli.jl")
 include("cli_handlers.jl")
 include("interactive.jl")
@@ -86,7 +89,7 @@ is_loopback_host(host::AbstractString) =
     warn_open_host(host, port) -> Bool
 
 Writes one warning to the log when `host` is not a loopback address, and returns whether it
-wrote it. The server has no authentication (PLAN.md §5.18): an application or a reverse proxy
+wrote it. The server has no authentication (CHANGELOG.md §5.18): an application or a reverse proxy
 in front of it decides who can call it, and on another address every route is open.
 """
 function warn_open_host(host::AbstractString, port::Integer)

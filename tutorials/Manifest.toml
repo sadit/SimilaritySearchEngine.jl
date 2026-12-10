@@ -500,7 +500,7 @@ version = "0.5.2+0"
 deps = ["CEnum", "CRC32c", "RocksDB_jll", "SHA", "Serialization", "TOML", "Zstd_jll"]
 path = "../../RocksDB.jl"
 uuid = "ed16a602-456b-4bce-8851-d9cfcf778d34"
-version = "1.1.0"
+version = "1.2.0"
 
 [[deps.RocksDB_jll]]
 deps = ["Artifacts", "Bzip2_jll", "JLLWrappers", "Libdl", "Liburing_jll", "Lz4_jll", "Zlib_jll", "Zstd_jll", "snappy_jll"]
@@ -560,10 +560,10 @@ uuid = "053f045d-5466-53fd-b400-a066f88fe02a"
 version = "1.6.14"
 
 [[deps.SimilaritySearchEngine]]
-deps = ["Dates", "JSON", "PrecompileTools", "Random", "RocksDB", "SimilaritySearch", "SparseArrays", "TextSearch"]
+deps = ["Dates", "JSON", "PrecompileTools", "Random", "RocksDB", "Serialization", "SimilaritySearch", "SparseArrays", "TextSearch"]
 path = ".."
 uuid = "727cb942-cf72-4dec-85ff-a934ba36de1c"
-version = "0.3.0"
+version = "0.4.0"
 
 [[deps.Sockets]]
 uuid = "6462fe0b-24de-5631-8697-dd941f90decc"

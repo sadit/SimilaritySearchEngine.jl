@@ -58,10 +58,8 @@ using JSON
         @test HTTP.get("$base_url/datasets/fd_title/join_group"; status_exception=false).status in (404, 405)
 
         # 6. A descriptor written before the removal loses the three fields when it is read.
-        dpath = joinpath(workdir, "datasets", "fd_title", "descriptor.json")
-        desc = JSON.parse(read(dpath); dicttype=Dict{String,Any})
-        merge!(desc, Dict("join_group" => "books", "holds_metadata" => false, "key" => "title"))
-        write(dpath, JSON.json(desc))
+        _edit_descriptor!(desc -> merge!(desc, Dict("join_group" => "books", "holds_metadata" => false, "key" => "title")), "fd_title")
+        @test _stored_descriptor("fd_title")["join_group"] == "books"
         detail = JSON.parse(String(HTTP.get("$base_url/datasets/fd_title").body); dicttype=Dict{String,Any})
         @test !any(f -> haskey(detail, f), ("join_group", "holds_metadata", "key"))
         @test detail["index_kind"] == "bm25_invfile"

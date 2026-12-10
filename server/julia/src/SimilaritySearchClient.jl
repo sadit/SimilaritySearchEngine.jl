@@ -34,7 +34,7 @@ export AbstractItem, DenseItem, SparseItem, TextItem
 export SearchResult, StoredItem, ExistsResult, CalibrationLevel
 export RemoteError, EngineError, InvalidRequest, NotFound, ConflictingState, StorageFailure
 export PayloadMismatch, WrongDimension, UnknownBackend, InvalidOption, UnsupportedOperation, RequestRejected
-export ProfileNotInstalled, UnknownPartition, UnknownFollower, PluginNotLoaded, ResourceNotFound
+export ProfileNotInstalled, UnknownPartition, UnknownFollower, PluginNotLoaded, UnknownProject, ResourceNotFound
 export PendingBacklog, NothingStaged, NotTrained, EmptyProject, ProjectClosed, StaleFollower, HasFollowers, StateConflict
 export CorruptedStorage, ServerFailure, UnexpectedResponse
 

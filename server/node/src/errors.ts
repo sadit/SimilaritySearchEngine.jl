@@ -1,5 +1,5 @@
 /**
- * The errors of the client (PLAN.md §5.17).
+ * The errors of the client (CHANGELOG.md §5.17).
  *
  * Every error of a server response is a subclass of {@link RemoteError}. The classes have the
  * names and the categories of the engine's errors, as in the Julia client: the server sends the
@@ -68,6 +68,8 @@ export class UnknownPartition extends NotFound {}
 export class UnknownFollower extends NotFound {}
 /** A follower that needs a plugin that the server has not loaded. */
 export class PluginNotLoaded extends NotFound {}
+/** A project that does not exist: the engine was asked to open a directory that holds no project. */
+export class UnknownProject extends NotFound {}
 /** A 404 response without an engine `kind`, for example a dataset that is not loaded. */
 export class ResourceNotFound extends NotFound {}
 
@@ -174,6 +176,7 @@ export const ERROR_KINDS: Readonly<Record<string, ErrorClass>> = Object.freeze({
   UnknownPartition,
   UnknownFollower,
   PluginNotLoaded,
+  UnknownProject,
   PendingBacklog,
   NothingStaged,
   NotTrained,

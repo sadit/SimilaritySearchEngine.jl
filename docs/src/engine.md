@@ -41,8 +41,8 @@ Order   = [:type, :function, :constant]
 
 ## `Persistence`
 
-The RocksDB column-family-backed stores (`EngineStore`, `AdjacencyStore`,
-`InvertedFileObjectStore`) each engine's `on_change` callback writes into.
+The stores of a project (`EngineStore`, `AdjacencyStore`, `InvertedFileObjectStore`,
+`InvertedIndexStore`, `PartitionStore`). Each one is a directory of the project in its tree.
 
 ```@autodocs
 Modules = [SimilaritySearchEngine.Persistence]
@@ -58,9 +58,23 @@ Modules = [SimilaritySearchEngine.Project]
 Order   = [:type, :function, :constant]
 ```
 
+## `Tree`
+
+The directory of a project in a tree of `RocksDB.RocksFS`, and the names of its paths
+(`PLAN.md` §5.19).
+
+```@docs
+SimilaritySearchEngine.Tree
+```
+
+```@autodocs
+Modules = [SimilaritySearchEngine.Tree]
+Order   = [:type, :function, :constant]
+```
+
 ## `Schema`
 
-Typed, optionally-indexed metadata schema declarations.
+The items, the row of an item, and the filter over rows.
 
 ```@autodocs
 Modules = [SimilaritySearchEngine.Schema]

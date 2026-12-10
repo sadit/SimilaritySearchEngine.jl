@@ -91,8 +91,8 @@ _is_new_id_field(cmd_name::String, dest_name::String) = dest_name == "dataset" &
     _discover_project_ids(workdir::String) -> Vector{String}
 
 Scans both on-disk dataset layouts this app has (see `_load_engine_for_job`'s docstring in
-`cli_handlers.jl`): `<workdir>/datasets/*` (HTTP-created) and `<workdir>/*` with a sibling
-`CURRENT` (a RocksDB project directory). This is the dynamic-pre-fill piece CHANGELOG.md's Interactive
+`cli_handlers.jl`): `<workdir>/datasets/*` (HTTP-created) and `<workdir>/*`, each with the file
+`CURRENT` of the database of its tree. A directory `<id>.mapped` is not a dataset. This is the dynamic-pre-fill piece CHANGELOG.md's Interactive
 Mode section requires -- offering real, currently-valid ids instead of a blank field the
 operator has to remember or `describe`/`list` separately first.
 """
@@ -101,7 +101,7 @@ function _discover_project_ids(workdir::String)
     http_dir = joinpath(workdir, "datasets")
     if isdir(http_dir)
         for id in readdir(http_dir)
-            isdir(joinpath(http_dir, id)) && push!(ids, id)
+            DatasetTree.is_dataset_dir(http_dir, id) && push!(ids, id)
         end
     end
     if isdir(workdir)

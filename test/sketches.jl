@@ -53,7 +53,7 @@ end
             @test info.bytes_on_disk_per_vector == info.bytes_per_vector
             @test (info.min === nothing) == (bits == 1)
             # keep_vectors=false: the Float32 vectors are gone once they are encoded.
-            @test !isfile(joinpath(workdir, "s", "dense_vectors.mmapdb"))
+            @test !isfile(mapped_file(workdir, "s", "dense_vectors.mmapdb"))
             @test fetch_items(h, ["frankenstein_5"])[1].payload === nothing
             # Items appended after the fitting are encoded with the saved encoder and found.
             append_items!(h, items[401:500])

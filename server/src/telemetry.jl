@@ -1,10 +1,10 @@
 module Telemetry
 
-using RocksDB
 using JSON
 using Dates
 import SimilaritySearch   # only `SimilaritySearch.distance_evaluations`, qualified below
 using ..Project
+using ..DatasetTree
 
 export log_operation, snapshot_costs, log_request!
 export MetricsRegistry, record_metric!, record_wait!, prometheus_lines, LATENCY_BUCKETS
@@ -12,8 +12,9 @@ export MetricsRegistry, record_metric!, record_wait!, prometheus_lines, LATENCY_
 """
     log_operation(manager::ProjectManager, op_type::String, details::Dict{String, Any})
 
-Logs an operation into the op_log Column Family for telemetry.
-Includes timestamp, operation type, and arbitrary details (like distance evaluations).
+Writes one record of the operation log of the dataset of `manager`, as a file of `/oplog` of
+its tree (see `DatasetTree`). The record has the timestamp, the type of the operation and
+`details`, such as the distance evaluations. The log is not bounded: no record is removed.
 
 # Arguments
 - `manager::ProjectManager`: The dataset manager.
@@ -31,11 +32,7 @@ function log_operation(manager::ProjectManager, op_type::String, details::Dict{S
         "details" => details
     )
     
-    # Generate a time-sortable key using nanoseconds
-    key_bytes = Vector{UInt8}(string(time_ns()))
-    val_bytes = Vector{UInt8}(JSON.json(record))
-    
-    RocksDB.put!(manager.db, key_bytes, val_bytes; cf=manager.cf_op_log)
+    write_oplog!(manager.dir.fs, record)
 end
 
 """
@@ -70,7 +67,7 @@ context (e.g. a soft-delete).
 sites in `server.jl`). `extra` merges in any op-type-specific fields (e.g. `append`'s
 `items_inserted`).
 
-A record does not say who made the request: the server has no tokens (PLAN.md §5.18), so it
+A record does not say who made the request: the server has no tokens (CHANGELOG.md §5.18), so it
 knows no caller. Until version 0.3.0 a record had `user` and `token_fingerprint`.
 """
 function log_request!(manager::Project.ProjectManager, ctx, op_type::String, index_uuid::String, t0::Float64, snapshot;

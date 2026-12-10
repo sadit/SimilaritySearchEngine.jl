@@ -1,5 +1,5 @@
 /**
- * The client of the HTTP API of `similarity-search-serve` (PLAN.md §5.17).
+ * The client of the HTTP API of `similarity-search-serve` (CHANGELOG.md §5.17).
  *
  * @module
  */

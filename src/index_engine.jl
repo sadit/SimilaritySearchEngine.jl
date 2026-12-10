@@ -735,7 +735,7 @@ Untrained (`backend.index === nothing`, `profile === nothing`) until either a
 [`BaseProfile`](@ref)/[`DefaultProfile`](@ref) supplies a profile at creation or the first
 [`index!`](@ref index!(::FullTextEngine)) call produces one. `add_item!` holds a text in memory;
 `index!` is the explicit step that trains, when it has to, and indexes the texts it holds. The
-engine keeps the index of a text, not the text (PLAN.md §5.18).
+engine keeps the index of a text, not the text (CHANGELOG.md §5.18).
 
 # Fields
 - `backend::TextBackend`: the inverted file (or `nothing`), its context, which kind it is, and
@@ -883,16 +883,16 @@ call picks up exactly where indexing left off, over the *same* `.db` (already fu
 restored here) it would have seen pre-restart.
 
 **The `load_neighbors(i)` loop runs in parallel via `SimilaritySearch.@BATCHES` (2026-09-09).**
-Measured live at a realistic scale (200K items, warm/no-compilation reopen): this loop --
-one RocksDB point-read per object -- cost 1.2-1.6s sequentially, comparable to or larger
+Measured on 2026-09-09, with the storage of that date, on 200,000 items and a warm reopen
+without compilation: this loop -- one read of the storage per object -- cost 1.2-1.6s
+sequentially, comparable to or larger
 than `connect_reverse_links!` right after it (0.9-1.1s, itself already `@BATCHES`-parallel
 in SimilaritySearch 1.4.1) -- together the dominant fraction of a warm reopen's total
 ~2.3-2.5s. Safe to parallelize: `AbstractAdjList.add!` documents itself as thread-safe
-(guarded by its own `glock`), and a RocksDB point-read (`Base.get`, in `RocksDB.jl`) shares
-no mutable state across calls -- each call converts its own key to bytes and reads into its
-own freshly-allocated output buffer, so concurrent reads against the same `DB` handle don't
-contend on anything Julia-level; RocksDB's own C++ engine is built for concurrent reads
-against one handle in the first place. `index.adj` is resized to its final `graph_len` once,
+(guarded by its own `glock`), and a read of one file of the tree (`Tree.read_file`, a `get`
+of RocksDB) shares no mutable state across calls -- each call builds its own path and reads
+into its own freshly-allocated output buffer, so concurrent reads of the same tree don't
+contend on anything Julia-level; RocksDB is built for concurrent reads of one database. `index.adj` is resized to its final `graph_len` once,
 up front, specifically so no `add!` call needs to trigger `resize!` itself under load --
 `add!`'s own lock only ever has to guard a plain `append!` this way, not a growth check too.
 """
@@ -1496,7 +1496,7 @@ end
     index!(engine::FullTextEngine)
 
 Indexes the texts added since the last call (`engine.pending`), as one block, and drops them
-from memory: the engine keeps the index of a text, and not the text (PLAN.md §5.18). It is safe
+from memory: the engine keeps the index of a text, and not the text (CHANGELOG.md §5.18). It is safe
 to call any number of times, and it does nothing when no text is pending.
 
 An engine created from a [`FitFromCorpus`](@ref) or a [`DefaultProfile`](@ref) fits its profile
@@ -1908,7 +1908,7 @@ item comes from its metadata record -- which deliberately does not hold the payl
 payload already lives here.
 
 A text engine returns `nothing`: it keeps the index of a text, and the caller keeps the text
-(PLAN.md §5.18). A dense or a sparse engine reads from where it keeps the item, with no second
+(CHANGELOG.md §5.18). A dense or a sparse engine reads from where it keeps the item, with no second
 copy: a
 `SearchGraph`'s or a `DenseEngine{<:ExactBackend}`'s own `database`. A dense payload is materialized into a
 fresh `Vector{Float32}` rather than handed out as a view, because the view aliases the index's

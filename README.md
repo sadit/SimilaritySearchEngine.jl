@@ -32,7 +32,7 @@ They are developed together and tested in one CI run, with separate dependency s
 - **Dense Vector Search**: Approximate nearest-neighbor search via `SearchGraph` with dynamic beam-search tuning, or exact brute-force search via `ExhaustiveSearch`.
 - **Sparse Vector Search**: Direct indexing of user-provided sparse representations with fixed dimensionality via `InvertedFile`, evaluated under cosine distance or discrete set metrics (`Dist.Sets.*`).
 - **Full-Text Retrieval**: Lexical search with BM25 (`BM25InvertedFile`) or cosine-weighted TF-IDF (`TextInvertedFile`), configured through linguistic profiles (`TextProfile`).
-- **Persisted Text Index**: A text project -- BM25 or weighted TF-IDF -- stores its inverted index itself, posting lists and per-document vectors in dedicated column families, instead of storing the indexed objects and recomputing the index on every open. Reopening 265,000 Project Gutenberg paragraphs costs 1.4 s against 20.4 s, and indexing them 25.7 s against 147.3 s. Posting lists are read from storage on demand behind a least-frequently-used cache; document vectors stay resident, because scoring reads a vector per candidate.
+- **Persisted Text Index**: A text project -- BM25 or weighted TF-IDF -- stores its inverted index itself, posting lists and per-document vectors in their own directories of the project, instead of storing the indexed objects and recomputing the index on every open. Reopening 265,000 Project Gutenberg paragraphs costs 1.4 s against 20.4 s, and indexing them 25.7 s against 147.3 s. Posting lists are read from storage on demand behind a least-frequently-used cache; document vectors stay resident, because scoring reads a vector per candidate.
 - **Decoupled Staging and Indexing**: `append_items!` takes the items, and the index construction (graph building or the encoding of texts) is deferred to explicit `index!` calls. The vectors of a dense project are durable when they are appended. The items of a text project are durable when they are indexed, and the project keeps their index, not their text.
 - **Linguistic Profiles & Query Policies**: Explicit text modeling via `DefaultProfile`, `BaseProfile`, or `FitFromCorpus`, combined with query-time orthographic correction and semantic expansion via `QueryPolicy`.
 - **Logical Deletions**: Non-destructive soft deletes via `delete_item!`, reporting candidate deletion states without requiring costly index rebuilds.
@@ -40,10 +40,10 @@ They are developed together and tested in one CI run, with separate dependency s
 - **Query Cost Accounting**: `search(h, q, k; stats=SearchStats())` reports the distance computations that one call performed -- 922 at `minrecall=0.8` against 1,623 at `minrecall=0.95`, over 20,000 random 32-dimensional vectors (means over 100 queries and three builds, measured on 2026-11-07 with SimilaritySearch 1.6.11). The count comes from inside the search because a query runs on a context borrowed from the engine's pool: counters read from outside afterwards belong to whatever has searched since.
 - **Batch Query Execution**: `searchbatch` answers many queries in one parallel pass -- 39,000 queries/s against 3,600/s query-by-query, measured over 50,000 dense vectors on 8 threads -- returning raw `(ids, dists)` matrices, while `search(handle, queries, k)` returns the same results hydrated.
 - **Whole-Dataset Metric Operations**: In-process execution of all-pairs nearest neighbors (`allknn`), diverse center sampling (`fft`), closest pair discovery (`closestpairs`), and cross-dataset closest pairs (`bichromatic_kclosestpairs`).
-- **Indexed External Identifiers**: `doc_id` lookups resolve through a dedicated column family (0.12 ms against 59 ms for a scan, at 50,000 items) and are not required to be unique -- `fetch_items` returns every item carrying the requested identifier.
-- **Storage Compaction**: `close_project!` compacts the project after a session that wrote, which is what keeps the next open fast (0.28 s against 2.97 s); `compact_project!` runs it mid-session.
-- **Granular Storage Persistence**: High-throughput persistence utilizing a hybrid layout of RocksDB column families and dedicated memory-mapped vector files (`dense_vectors.mmapdb`).
-- **Followers**: A follower organizes the items of another project, its leader, and does not copy them (issue #5). A partition follower restricts a search to the items of one key. A keyword follower indexes the keywords of each item in an inverted file. A follower is stored in its own RocksDB database, and its policy says when it processes the new items of its leader.
+- **Indexed External Identifiers**: `doc_id` lookups resolve through an index of the project, the directory `docid/` (0.12 ms against 59 ms for a scan, at 50,000 items, measured with the storage of 0.2) and are not required to be unique -- `fetch_items` returns every item carrying the requested identifier.
+- **Storage Compaction**: `close_project!` of a project that opened its own tree compacts the tree after a session that wrote, which is what keeps the next open fast (0.28 s against 2.97 s, measured on 2026-09-10 with the storage of that date); `compact_project!` runs it mid-session. A project in a tree of the caller leaves the compaction to the caller.
+- **A Project Is a Directory of a Tree**: A project is a directory of a tree of `RocksDB.RocksFS`, which is one RocksDB database whose keys are paths (`PLAN.md` §5.19). `create_project(workdir, dataset, spec)` opens a tree of its own. `create_project(fs, dir, spec)` puts the project in a tree that the caller opened, beside other projects and the files of the caller. The vectors of a dense project are in memory-mapped files outside the tree (`dense_vectors.mmapdb`).
+- **Followers**: A follower organizes the items of another project, its leader, and does not copy them (issue #5). A partition follower restricts a search to the items of one key. A keyword follower indexes the keywords of each item in an inverted file. A follower is stored inside the directory of its leader, and its policy says when it processes the new items of its leader.
 - **Events of a Project**: `index!` and `append_items!` report the items that became searchable as one `ItemsIndexed(sp, ep)` event per call, to the observers that `observe!` added. The followers are observers of their leader. An error of an observer is written to the log, and the call of the project returns.
 - **Typed Errors**: Every failure the engine raises on purpose is an `EngineError` in one of four categories -- `InvalidRequest`, `NotFound`, `ConflictingState`, `StorageFailure` -- with a concrete type underneath (`PayloadMismatch`, `PendingBacklog`, `WrongDimension`, ...). A caller acts on the category instead of parsing a message; the server maps categories to HTTP status codes and the CLIs to exit codes.
 
@@ -99,10 +99,72 @@ close_project!(h)
 
 ---
 
+## Incompatible Changes in 0.4.0
+
+Version 0.4.0 stores a project as a directory of a tree of `RocksDB.RocksFS` (`PLAN.md` §5.19).
+Before, a project was a RocksDB database with column families, and each follower was another
+database. Each item says what to change in a program written for 0.3. Version 0.3.0 was not
+released: a program written for 0.2 applies this list and the list of 0.3.0. The server changed
+to 0.4.0 on the same date, and [its list](#incompatible-changes-in-the-server-040) is in the
+section about the server.
+
+**Projects of 0.3 (2026-12-10).** 0.4.0 does not open a project written by 0.3 or earlier:
+`open_project` raises `CorruptedStorage`. Create the project again and append its items.
+
+**Where a project is (2026-12-10).** `create_project(workdir, dataset, spec)` and
+`open_project(workdir, dataset)` stay. The directory `<workdir>/<dataset>` is now a tree, with
+the project in its directory `/project`, and the memory-mapped files of a dense project are in
+`<workdir>/<dataset>.mapped/project/`. To copy or to move a project, take both directories.
+The new forms `create_project(fs, dir, spec)` and `open_project(fs, dir)` use a directory of a
+tree that the caller opened with `RocksFS.openfs`. The handle has no `workdir` and no `dir`: it
+has `dataset` and `mapped`.
+
+**Names in a tree (2026-12-10).** The engine requires RocksDB.jl 1.2, whose RocksFS tells a
+file from a directory by its name: the name of a file has an extension, and the name of a
+directory has no dot. Each file of a project has an extension (`rows/0000000001.json`,
+`postings/0000000123.u32`, `fields/spec.jls`, `layout.txt`), and a `doc_id` is escaped where
+it is the name of a directory. The directory `dir` of `create_project(fs, dir, spec)` has no
+dot in any of its names, and the files that a program keeps beside a project in the same tree
+follow the same rule.
+
+**Mount points (2026-12-10).** The engine makes no mount point in a tree. The owner of a tree
+can make one for a directory of a project before the project is created, for example
+`RocksFS.mount!(fs, dir * "/postings")`, to give the posting lists a column family of their
+own. RocksFS keeps a mount point after `delete_project!` removes its files.
+
+**`open_project` creates nothing (2026-12-10).** Before, `open_project` of a directory without
+a project created the default dense project. Now it raises the new error `UnknownProject`, a
+`NotFound`. Call `create_project` first.
+
+**`create_project` writes over nothing (2026-12-10).** `create_project` of a directory that
+holds a project, or other files, raises `InvalidOption`. Before, it wrote the new spec over the
+project. `delete_project!(workdir, dataset)` and `delete_project!(fs, dir)` remove a project,
+its followers and its mapped files.
+
+**Compaction (2026-12-10).** `close_project!` and `compact_project!` compact only a tree that
+the project opened. `compact_project!` returns `false` for a project in a tree of the caller:
+the caller compacts its tree with `RocksFS.compact!`.
+
+**Followers (2026-12-10).** A follower is in the directory `followers/<name>` of its leader,
+and not in `<workdir>/<leader>.followers/`. Removed: `follower_dir`, and `attach_follower!`,
+because a copy of the tree of a leader has its followers. `rebuild_follower!` builds the
+follower again in its own directory, and no temporary directory exists.
+
+**Kinds of follower in a plugin (2026-12-10).** `create_follower_state(spec, leader, store, dir)`
+and `open_follower_state(spec, leader, store, dir)` receive the directory of the follower, a
+`Tree.Dir`, in place of a `RocksDB.DB`. A kind keeps its files in directories of `dir` other
+than `fields`, with the functions of the module `Tree`. `follower_column_families` is removed.
+
+**Internal modules (2026-12-10).** `Project.ProjectManager` has `dir`, `rows` and `docid`, and
+no `db` or column family. `Project.open_project` is removed. The stores of `Persistence` take
+a `Tree.Dir`. `Persistence.DumpRecord`, `write_dump_records` and `read_dump_records` are
+removed, with `dataset.jsonl` of a bundle. `Schema.be_key` and `Schema.decode_be_key` are
+removed: a number in a path has 10 decimal digits (`Tree.number_name`, `Tree.number_file`).
+
 ## Incompatible Changes in 0.3.0
 
 Version 0.3.0 removes from the engine what an application that has its own documents keeps
-(`PLAN.md` §5.18). An item is a row of an index: its `_id`, its `doc_id`, its `keywords` and
+(`CHANGELOG.md` §5.18). An item is a row of an index: its `_id`, its `doc_id`, its `keywords` and
 what is indexed. Each item says what to change in a program written for 0.2. The server changed
 to 0.3.0 on the same date, and [its list](#incompatible-changes-in-the-server-030) is in the
 section about the server.
@@ -295,10 +357,70 @@ Julia 1.12 or later is required by both, and by the server outright: its `[apps]
 
 Its documentation is not separate either: the [server manual](https://sadit.github.io/SimilaritySearchEngine.jl/server/manual.html), the [server tutorial](https://sadit.github.io/SimilaritySearchEngine.jl/server/tutorial.html) and the [Server API](https://sadit.github.io/SimilaritySearchEngine.jl/api/server.html) are sections of the same site as the engine's.
 
+### Incompatible Changes in the Server 0.4.0
+
+The server changed from 0.3.0 to 0.4.0 on 2026-12-10, with the engine. It requires the engine
+0.4 and RocksDB.jl 1.2. It follows the engine (`PLAN.md` §5.19): a dataset is a tree of
+`RocksDB.RocksFS`. Each item says what to change in a client, a script or a working directory
+made for 0.3.
+
+**Working directories of 0.3 (2026-12-10).** The dataset `<id>` is a tree at
+`<workdir>/datasets/<id>`, with the project in `/project`, the descriptor in `/descriptor.json`
+and the operation log in `/oplog/`. Its memory-mapped files are in `<workdir>/datasets/<id>.mapped`.
+The file `descriptor.json` and the directory `<id>.followers` do not exist: the followers are
+inside the project. The server does not open a dataset of 0.3. `serve` stops at startup with
+`CorruptedStorage`, and the message names the directory. A command of `similarity-search` on
+such a dataset exits with code 70. Create each dataset again and append its items.
+
+**Bundles (2026-12-10).** A bundle of `dump` has `manifest.toml`, `tree/` and `mapped/`.
+`tree/` is the output of `RocksFS.dump`: parts in tar and zstd, and a manifest with the SHA-256
+of each part. `mapped/` has the memory-mapped files, and `manifest.toml` has the SHA-256 of each
+one. Removed: `manifest.json`, `project/`, `followers/` and `dataset.jsonl`. `load` no longer
+applies edited lines: to change the `doc_id` or the `keywords` of an item, delete the item and
+append it again. `load` of a bundle of 0.3 exits with code 70. `load` checks every SHA-256
+before it writes, and a bundle that fails a check leaves no dataset. The result of a `dump` job
+has the `manifest.toml` as a JSON object, with other fields than the `manifest.json` of 0.3.
+
+**A dump of a dataset that changes (2026-12-10).** `dump` holds the tree as it was when the
+command opened it. After the copy it reads the dataset again. When the dataset changed, because
+a server appended or indexed items, `dump` removes the bundle and exits with code 5. Run it
+again when nothing writes to the dataset, or unload the dataset first. In 0.3, `dump` copied the
+files of a dataset that a server was writing, without a check.
+
+**`rebuild` and its followers (2026-12-10).** `rebuild` creates each follower of the dataset
+again, with its spec and its policy, and the follower processes every item. The option
+`--rebuild-followers` is removed. In 0.3, `rebuild` attached the followers to the new project
+and left them stale. A follower that `rebuild` cannot open stops the command before anything
+changes: a stale follower gives exit code 5, and a follower whose plugin is not loaded gives
+exit code 4. `rebuild` loads the plugins of the file of `--config`.
+
+**A dataset is created once (2026-12-10).** `POST /api/v1/datasets` with the id of a dataset
+that exists, loaded or not, answers 400 with the kind `InvalidOption`. In 0.3 it answered 201
+and wrote the descriptor again. `build` of a dataset that exists exits with code 2. In 0.3 it
+wrote over the dataset.
+
+**Operation log (2026-12-10).** The records of `GET /api/v1/datasets/{id}/log` are in the order
+of the time also after the server starts again. A record is a file of `/oplog` of the tree. Its
+name is the UTC time and a counter of the process. In 0.3 the key was the reading of a clock
+that starts again with the machine. The log is part of the tree: `dump` and `load` carry it.
+
+**Errors (2026-12-10).** The engine has the kind `UnknownProject`, of the category `NotFound`:
+404 on a route and exit code 4 on a command line. A command of `similarity-search` finds a
+dataset by the database of its tree. A directory without a database gives exit code 1, and a
+tree without a project gives exit code 4.
+
+**Plugins (2026-12-10).** A kind of follower of a plugin implements
+`create_follower_state(spec, leader, store, dir)` and `open_follower_state(spec, leader, store, dir)`.
+`dir` is the directory of the follower in the tree of its leader. In 0.3 the fourth argument was
+the RocksDB database of the follower. `follower_column_families` is removed.
+
+**Clients (2026-12-10).** The Julia client is 0.3.0 and the Node.js client is 0.3.0: each one
+has the error `UnknownProject`. The Python client did not change. No route was added or removed.
+
 ### Incompatible Changes in the Server 0.3.0
 
 The server changed from 0.2.0 to 0.3.0 on 2026-12-09, with the engine. It requires the engine
-0.3. It follows the engine (`PLAN.md` §5.18): an item is a row of an index, a partition is a
+0.3. It follows the engine (`CHANGELOG.md` §5.18): an item is a row of an index, a partition is a
 follower, a text dataset keeps the index of its texts and not the texts, and the server has no
 tokens. Each item says what to change in a client, a script, a configuration file or a working
 directory made for 0.2.

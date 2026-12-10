@@ -47,6 +47,20 @@ Modules = [SimilaritySearchServer.Jobs, SimilaritySearchServer.Executors]
 Order   = [:type, :function, :constant]
 ```
 
+## `DatasetTree`
+
+The files of a dataset that are of the server, in the tree of the dataset: the descriptor and
+the operation log (`PLAN.md` §5.19).
+
+```@docs
+SimilaritySearchServer.DatasetTree
+```
+
+```@autodocs
+Modules = [SimilaritySearchServer.DatasetTree]
+Order   = [:type, :function, :constant]
+```
+
 ## `Telemetry`
 
 The `op_log` operation history, whose `distance_evaluations` figure comes

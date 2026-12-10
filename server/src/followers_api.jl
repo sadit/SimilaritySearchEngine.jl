@@ -55,7 +55,7 @@ const _SET_DISTANCES = Dict(
 
 The key source that a wire name selects: `keywords`, `doc_id`, `keyword_field:<field>`, or
 `Plugin.name` of a plugin (CHANGELOG.md §5.13). `keyword_field:lang` is `SSE.KeywordField("lang")`:
-the keys of an item are the values `v` of its keywords `lang=v` (PLAN.md §5.18). A key source of a
+the keys of an item are the values `v` of its keywords `lang=v` (CHANGELOG.md §5.18). A key source of a
 plugin with options is an object, `{"name": "Plugin.name", ...}`. A `String` result is the
 message of a `400`. A plugin that is not loaded raises `PluginNotLoaded`.
 """

@@ -11,7 +11,7 @@
 # The commands are `list`, `stats`, `log`, `dump`, `load`, `jobs queue|result|block|resume|kill|gc`,
 # the follower commands and `plugins`. The token commands (`add-token`, `del-token`,
 # `prune-tokens`, `log-tokens`) were removed in version 0.3.0, with the tokens of the server
-# (PLAN.md §5.18): the server answers every request that reaches its port.
+# (CHANGELOG.md §5.18): the server answers every request that reaches its port.
 #
 # !!! note "`interactive` (chunk 16): `-ctl` gets a real guided form too"
 #     `interactive.jl`'s `run_interactive_ctl` introspects this same settings object --
@@ -45,7 +45,7 @@ function build_ctl_settings()
             help = "Show a dataset's details/statistics (doc count, tombstone ratio, calibrated beamsearch baseline)"
             action = :command
         "log"
-            help = "Show a dataset's op_log (usage telemetry: search/append/ftsearch/delete cost + timing)"
+            help = "Show the operation log of a dataset (usage telemetry: search/append/ftsearch/delete cost + timing)"
             action = :command
         "jobs"
             help = "Job lifecycle administration"

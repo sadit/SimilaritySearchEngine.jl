@@ -38,10 +38,12 @@ using CodecZlib
         @test HTTP.get("$base_url/cursors/abc"; status_exception=false).status == 404
         @test !isdir(joinpath(workdir, "cursors"))
 
-        # `reload` changes `max_k` and saves it in `descriptor.json`.
+        # `reload` changes `max_k` and saves it in the descriptor, which is a file of the tree of
+        # the dataset (PLAN.md §5.19): the directory of the dataset has no `descriptor.json`.
         @test post("admin/datasets/resp_ds/reload", Dict("max_k" => 150)).status == 200
         @test info("resp_ds").max_k == 150
-        @test JSON.parse(read(joinpath(workdir, "datasets", "resp_ds", "descriptor.json"))).max_k == 150
+        @test _stored_descriptor("resp_ds")["max_k"] == 150
+        @test !isfile(joinpath(workdir, "datasets", "resp_ds", "descriptor.json"))
         r = post("datasets/resp_ds/search", Dict("vector" => q, "k" => 150))
         @test r.status == 200 && length(parsed(r).results) == 150
         for bad in (0, "many", true)
@@ -72,11 +74,8 @@ using CodecZlib
         r = hybrid(4)
         @test r.status == 400 && occursin("resp_txt", parsed(r).error)
 
-        # A `descriptor.json` written before `max_k` existed gives 100.
-        dpath = joinpath(workdir, "datasets", "resp_txt", "descriptor.json")
-        d = JSON.parse(read(dpath); dicttype=Dict{String,Any})
-        delete!(d, "max_k")
-        write(dpath, JSON.json(d))
+        # A descriptor without `max_k` gives 100.
+        _edit_descriptor!(d -> delete!(d, "max_k"), "resp_txt")
         @test post("admin/datasets/resp_txt/reload", Dict()).status == 200
         @test info("resp_txt").max_k == 100
         @test post("datasets/resp_txt/ftsearch", Dict("text" => "gato", "k" => 10)).status == 200

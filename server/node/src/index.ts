@@ -1,6 +1,6 @@
 /**
  * `similarity-search-client`: a client of the HTTP API of `similarity-search-serve`, the server
- * of SimilaritySearchEngine.jl (PLAN.md §5.17).
+ * of SimilaritySearchEngine.jl (CHANGELOG.md §5.17).
  *
  * ```ts
  * import { SimilaritySearchClient, NotFound } from "similarity-search-client";

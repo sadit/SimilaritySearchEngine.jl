@@ -20,7 +20,7 @@ value `v` of the keywords `repo=v`. An item without a key belongs to no partitio
 The leader is a text or a dense project. `open_follower(leader, "name=value")` returns the
 partition `value`, which [`search`](@ref) and [`ftsearch`](@ref) accept. A partition of a dense
 leader is searched with an exact scan of its members, which reads the vectors of the leader: a
-partition has no graph (PLAN.md §5.18).
+partition has no graph (CHANGELOG.md §5.18).
 """
 struct PartitionFollower <: FollowerSpec
     source::KeySource
@@ -30,9 +30,6 @@ PartitionFollower(source::KeySource; disjoint::Bool=true) = PartitionFollower(so
 
 Base.show(io::IO, s::PartitionFollower) =
     print(io, "PartitionFollower(", repr(s.source), "; disjoint=", s.disjoint, ")")
-
-follower_column_families(::PartitionFollower) =
-    [Persistence.PARTITION_TABLE_CF, Persistence.PARTITION_MEMBERS_CF, Persistence.PARTITION_POSTINGS_CF]
 
 function check_follower_spec(spec::PartitionFollower, leader::EmbeddedEngine)
     kind = IndexEngine.payload_kind(leader.engine)
@@ -58,14 +55,14 @@ end
 
 _partition_label(spec::PartitionFollower) = repr(spec.source)
 
-function create_follower_state(spec::PartitionFollower, leader::EmbeddedEngine, store, db)
-    parts = Persistence.open_partition_store(db, _partition_label(spec), leader.postings_cache...)
+function create_follower_state(spec::PartitionFollower, leader::EmbeddedEngine, store, dir)
+    parts = Persistence.open_partition_store(dir, _partition_label(spec), leader.postings_cache...)
     dense = IndexEngine.payload_kind(leader.engine) === :dense ? IndexEngine.new_partitions() : nothing
     return PartitionState(spec, store, parts, dense)
 end
 
-function open_follower_state(spec::PartitionFollower, leader::EmbeddedEngine, store, db)
-    parts = Persistence.open_partition_store(db, _partition_label(spec), leader.postings_cache...)
+function open_follower_state(spec::PartitionFollower, leader::EmbeddedEngine, store, dir)
+    parts = Persistence.open_partition_store(dir, _partition_label(spec), leader.postings_cache...)
     IndexEngine.payload_kind(leader.engine) === :dense || return PartitionState(spec, store, parts, nothing)
     dense = IndexEngine.new_partitions()
     # The members of the processed items only. A block that an interruption left unsaved is
@@ -192,7 +189,7 @@ end
 """
     calibrate!(v::FollowerView; kwargs...)
 
-Raises `UnsupportedOperation`: a partition has no graph (PLAN.md §5.18). Its searches are exact
+Raises `UnsupportedOperation`: a partition has no graph (CHANGELOG.md §5.18). Its searches are exact
 scans, which have nothing to calibrate.
 """
 calibrate!(v::FollowerView; kwargs...) = unsupported_operation(:calibrate!,

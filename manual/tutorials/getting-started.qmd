@@ -90,6 +90,8 @@ h = create_project(workdir, "frankenstein_dense", DenseVectors(Dist.SqL2(); inde
 
 The third argument is the project specification. `DenseVectors` says that the project holds dense vectors, compared with `Dist.SqL2()`. `index=Graph(minrecall=0.9)` says that a `SearchGraph` indexes them, and that its search is tuned to reach a recall of 0.9. `create_project(workdir, "frankenstein_dense")` creates the same project, because these values are the defaults.
 
+The project is stored in the directory `frankenstein_dense` of `workdir`, and its memory-mapped files in `frankenstein_dense.mapped`. `create_project` needs a directory that does not exist: it raises `InvalidOption` when `workdir` already holds `frankenstein_dense`. `delete_project!(workdir, "frankenstein_dense")` removes a project that is not open.
+
 ### 2. Generating Semantic Embeddings via LSI
 
 To generate continuous vector representations directly from text without external dependencies, we use Latent Semantic Indexing (LSI) from `TextSearch.jl`:
@@ -163,7 +165,7 @@ To restrict a search to some items, pass a `filter` function `record -> Bool`. T
 filtered_results = search(h, query, 5; filter = record -> "length=short" in record.keywords)
 ```
 
-The filter is applied to a fixed number of candidates read from the index. That number is the argument `candidates`, and its default value is `2k`. **A filtered search returns fewer than `k` results when fewer than `k` of those candidates satisfy the predicate.** No error is raised in that case. The alternative behavior, increasing the number of candidates until `k` results are obtained, would convert a selective predicate into a scan of the entire collection, at one RocksDB read per candidate.
+The filter is applied to a fixed number of candidates read from the index. That number is the argument `candidates`, and its default value is `2k`. **A filtered search returns fewer than `k` results when fewer than `k` of those candidates satisfy the predicate.** No error is raised in that case. The alternative behavior, increasing the number of candidates until `k` results are obtained, would convert a selective predicate into a scan of the entire collection, at one read of the storage per candidate.
 
 The value of `candidates` should correspond to the selectivity of the predicate. A predicate satisfied by approximately one item in $n$ requires approximately $n \cdot k$ candidates to return $k$ results:
 
@@ -271,21 +273,45 @@ This value cannot be obtained in another way. A query uses a context taken from 
 
 ### 9. Project Closure and Reopening
 
-To close all active RocksDB handles and memory-mapped files:
+To close the project, with its storage and its memory-mapped files:
 
 ```julia
 close_project!(h)
 ```
 
-Closing a session that performed writes also compacts the storage of the project. A large insertion leaves a write-ahead log, and the next open must replay it, so the cost appears when the project is opened. On a project of 50,000 vectors, reopening takes 2.97 s without compaction and 0.48 s with it, and the compaction takes 0.16 s. Pass `close_project!(h; compact=false)` when the closing operation must not be delayed, or call [`compact_project!`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.compact_project!-Tuple{EmbeddedEngine}) after a large insertion, in a process that continues to answer queries.
+Closing a session that performed writes also compacts the storage of the project. A large insertion leaves a write-ahead log, and the next open must read it again, so the cost appears when the project is opened. On a project of 50,000 vectors, reopening took 2.97 s without compaction and 0.48 s with it, and the compaction took 0.16 s, with the storage before 0.4.0. Pass `close_project!(h; compact=false)` when the closing operation must not be delayed, or call [`compact_project!`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.compact_project!-Tuple{EmbeddedEngine}) after a large insertion, in a process that continues to answer queries.
 
-Reopening the project restores both the stored vectors and graph connectivity:
+Reopening the project restores both the stored vectors and graph connectivity. `open_project` creates nothing: it raises `UnknownProject` when `workdir` holds no project with that name.
 
 ```julia
 h2 = open_project(workdir, "frankenstein_dense")
 reopened_results = search(h2, query, 5)
 close_project!(h2)
 ```
+
+### 10. A Project in a Tree of the Program
+
+The storage of a project is a tree of `RocksDB.RocksFS`: one RocksDB database whose keys are paths. `create_project(workdir, name, spec)` opens a tree for one project. A program that keeps its documents in a tree can put its projects in the same tree. It opens the tree with `openfs`, and it gives the tree and a directory of it to `create_project` and to `open_project`. This needs RocksDB.jl 1.2 in the environment of the program:
+
+```julia
+using RocksDB.RocksFS
+
+fs = openfs(joinpath(workdir, "corpus"))
+write(fs, "/documents/frankenstein_1.json", JSON.json(paragraphs["frankenstein_1"]))    # a file of the program
+
+hd = create_project(fs, "/indexes/frankenstein", DenseVectors(Dist.SqL2(); index=Exhaustive()))
+append_items!(hd, batch)
+close_project!(hd)                                 # the tree stays open
+
+hd = open_project(fs, "/indexes/frankenstein")
+search(hd, query, 5)
+close_project!(hd)
+close(fs)                                          # the program closes its tree
+```
+
+In a tree, a name says whether it is a file or a directory. The name of a file has an extension, as `frankenstein_1.json` above. The name of a directory has no dot, so `create_project(fs, "/indexes/v1.2", spec)` raises `InvalidOption`. The files of the program follow the same rule as the files of a project.
+
+One tree can hold many projects. The name of a project in a tree of the program is the last name of its directory, here `frankenstein`. `close_project!` does not close the tree and does not compact it: the program does both, with `close(fs)` and `RocksFS.compact!(fs)`. A project is read-only when the tree was opened with `openfs(path; readonly=true)`. `delete_project!(fs, "/indexes/frankenstein")` removes the project and leaves the rest of the tree. The [architecture guide](../architecture.qmd#the-two-forms-of-a-project) compares the two forms.
 
 ---
 
@@ -432,7 +458,7 @@ ftsearch(hp, "monster creature fear", 5)       # all 200 paragraphs
 ftsearch(second, "monster creature fear", 5)   # paragraphs 101 to 200
 ```
 
-`KeywordField("volume")` takes the partition of an item from its keywords: the keyword `volume=first` puts the item in the partition `first`. `create_follower` processes every indexed item of the leader before it returns. The follower is stored next to the leader, in `workdir/frankenstein_parts.followers/volume`. Its name is `frankenstein_parts/volume`, and `open_follower(hp, "volume=second")` returns the partition `second`.
+`KeywordField("volume")` takes the partition of an item from its keywords: the keyword `volume=first` puts the item in the partition `first`. `create_follower` processes every indexed item of the leader before it returns. The follower is stored inside the storage of its leader, in the directory `followers/volume` of the project. Its name is `frankenstein_parts/volume`, and `open_follower(hp, "volume=second")` returns the partition `second`.
 
 A search in a partition reads only the posting lists of that partition, so it evaluates only the documents of that partition. It returns the same identifiers, in the same order and with the same scores, as the global search restricted to the partition. The scores do not change because the follower uses the vocabulary, the scoring statistics and the document vectors of the leader. The profile fixes those values when it is fitted, and documents indexed later do not change them.
 
@@ -748,7 +774,7 @@ paragraphs[it.doc_id]["text"]
 exists(h2, [1, "frankenstein_2", "non_existent_id"])
 ```
 
-An external identifier is resolved through a dedicated column family, not by scanning the collection: 0.05 ms against 59 ms for the equivalent scan, measured on a project of 50,000 items. A `doc_id` is not required to be unique, so `fetch_items` returns every item that carries the requested identifier, in ascending `_id` order. The result may therefore contain more elements than the list of identifiers that was given. For the same reason, `exists` reports an identifier as deleted only when every item that carries it has been deleted.
+An external identifier is resolved through an index of `doc_id`, not by scanning the collection: 0.05 ms against 59 ms for the equivalent scan, measured on a project of 50,000 items with the storage before 0.4.0. A `doc_id` is not required to be unique, so `fetch_items` returns every item that carries the requested identifier, in ascending `_id` order. The result may therefore contain more elements than the list of identifiers that was given. For the same reason, `exists` reports an identifier as deleted only when every item that carries it has been deleted.
 
 A numeric argument is first interpreted as an internal `_id`. It is resolved as a `doc_id` only when no record has that `_id`.
 
@@ -783,7 +809,7 @@ The categories, and when each one appears:
 | category | meaning | typical cause |
 | :--- | :--- | :--- |
 | `InvalidRequest` | the call cannot be honoured as written | a `DenseItem` appended to a text project, a query or an item of the wrong dimension, `dimension` on a dense project |
-| `NotFound` | something the call named does not exist | `DefaultProfile(:es)` with no profile installed |
+| `NotFound` | something the call named does not exist | `DefaultProfile(:es)` with no profile installed, `open_project` of a directory that holds no project (`UnknownProject`) |
 | `ConflictingState` | the project is not in a state that can serve the request | whole-dataset operations while items are appended and not indexed, `delete_item!` of a text item that is not indexed yet, `ftexplain` before the first `index!`, a handle used after `close_project!` |
 | `StorageFailure` | stored data this version cannot interpret | a project written by an earlier version of the engine, which `open_project` refuses with `CorruptedStorage` |
 
@@ -804,3 +830,4 @@ This tutorial covered the following operations:
 8. Retrieval by external identifier, and compaction of the storage when the project is closed.
 9. Failure handling through the four categories of typed errors.
 10. Followers that search one partition of a project or index its keywords, and observers of the items that a project indexes.
+11. A project in a tree of the program, beside the files of the program.

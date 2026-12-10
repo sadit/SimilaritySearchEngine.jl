@@ -263,7 +263,7 @@ import SimilaritySearchClient as C
     end
 
     @testset "the server answers without credentials" begin
-        # The server has no tokens (PLAN.md §5.18), and the client sends none.
+        # The server has no tokens (CHANGELOG.md §5.18), and the client sends none.
         @test !any(p -> lowercase(first(p)) == "authorization", conn.headers)
         @test "jc_text" in C.list_projects(conn)
 

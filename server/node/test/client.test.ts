@@ -1,4 +1,4 @@
-// The tests of the client without a server (PLAN.md §5.17): a `fetch` given to the constructor
+// The tests of the client without a server (CHANGELOG.md §5.17): a `fetch` given to the constructor
 // records each request and answers it. The tests against a server are in server.test.ts.
 
 import { describe, test } from "node:test";
@@ -300,7 +300,7 @@ describe("errors", () => {
   });
 
   test("ERROR_KINDS has the errors of the engine", () => {
-    assert.equal(Object.keys(ERROR_KINDS).length, 17);
+    assert.equal(Object.keys(ERROR_KINDS).length, 18);
     for (const [name, cls] of Object.entries(ERROR_KINDS)) {
       assert.equal(cls.name, name);
       const error = new cls(400, "m", name);

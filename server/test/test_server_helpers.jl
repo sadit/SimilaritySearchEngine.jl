@@ -72,6 +72,19 @@ function ensure_test_server()
     return TEST_SERVER[]
 end
 
+# The descriptor of a dataset of the test server: `/descriptor.json` of the tree of the dataset
+# (PLAN.md §5.19), as the server stores it, without the live fields that the routes add.
+_stored_descriptor(id::AbstractString) = SimilaritySearchServer.Server.stored_descriptor(ensure_test_server().app, String(id))
+
+# Calls `f(descriptor)` and writes the descriptor of a loaded dataset of the test server again:
+# what a test does to get a descriptor as an earlier version wrote it.
+function _edit_descriptor!(f::Function, id::AbstractString)
+    fs = SimilaritySearchServer.DatasetTree.tree_of(ensure_test_server().app.handles[String(id)])
+    descriptor = SimilaritySearchServer.DatasetTree.read_descriptor(fs)
+    f(descriptor)
+    SimilaritySearchServer.DatasetTree.write_descriptor!(fs, descriptor)
+end
+
 function with_test_server(f::Function)
     srv = ensure_test_server()
     f(srv.base_url, srv.workdir)

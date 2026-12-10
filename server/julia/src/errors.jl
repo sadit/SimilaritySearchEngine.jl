@@ -55,6 +55,7 @@ for (name, parent, doc) in (
         (:UnknownPartition, :NotFound, "A partition name that a partition follower does not have. The message lists the closest names."),
         (:UnknownFollower, :NotFound, "A follower name that the leader dataset does not have. The message lists the closest names."),
         (:PluginNotLoaded, :NotFound, "A follower that needs a plugin the server has not loaded."),
+        (:UnknownProject, :NotFound, "A project that does not exist: the engine was asked to open a directory that holds no project."),
         (:ResourceNotFound, :NotFound, "A 404 response without an engine `kind`, for example a dataset that does not exist or is not loaded."),
         (:PendingBacklog, :ConflictingState, "Items are appended but not indexed yet."),
         (:NothingStaged, :ConflictingState, "Nothing was ever appended, so there is nothing to index."),
@@ -109,6 +110,7 @@ const ERROR_KINDS = Dict{String,Type}(
     "CorruptedStorage" => CorruptedStorage,
     "UnknownFollower" => UnknownFollower, "PluginNotLoaded" => PluginNotLoaded,
     "StaleFollower" => StaleFollower, "HasFollowers" => HasFollowers,
+    "UnknownProject" => UnknownProject,
 )
 
 """

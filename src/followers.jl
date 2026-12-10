@@ -2,7 +2,8 @@
 #
 # A follower organizes the items of a leader without copying them. It reads the records and,
 # when its key source asks for it, the payload of each item of the leader, and it
-# stores its own structure, expressed with `_id`s of the leader, in its own RocksDB database.
+# stores its own structure, expressed with `_id`s of the leader, in its own directory, inside
+# the directory of its leader (PLAN.md §5.19).
 # This file holds the framework: key sources, the interface of a kind of follower, policies,
 # plugins, the handles, and the functions that create, open, process, rebuild and delete a
 # follower. The kinds themselves (partitions, keywords) are separate.
@@ -40,7 +41,7 @@ struct DocId <: KeySource end
 """
     KeywordField(name)
 
-The values of the field `name` in the keywords of an item (PLAN.md §5.18): each keyword of the
+The values of the field `name` in the keywords of an item (CHANGELOG.md §5.18): each keyword of the
 form `name=value` gives the key `value`. An item with the keywords `lang=es` and `topic=law`
 has the key `es` for `KeywordField("lang")`. An item can have several values of a field, and an
 item without a keyword of that form has no key. A keyword with an empty value, `lang=`, gives
@@ -109,16 +110,17 @@ methods of these functions, all qualified with `SimilaritySearchEngine.`:
 
 | function | what it does |
 |---|---|
-| `follower_column_families(spec)` | the names of the column families the kind uses; none by default |
 | `check_follower_spec(spec, leader)` | raises when the leader cannot have this follower; accepts every leader by default |
-| `create_follower_state(spec, leader, store, db)` | the empty state of a new follower |
-| `open_follower_state(spec, leader, store, db)` | the state of an existing follower, read from its storage |
+| `create_follower_state(spec, leader, store, dir)` | the empty state of a new follower |
+| `open_follower_state(spec, leader, store, dir)` | the state of an existing follower, read from its storage |
 | `process_items!(state, leader, ids, keys)` | adds the items `ids` of the leader, with their keys, to the structure, and saves it |
 | `follower_stats(state)` | the statistics of the kind for `describe`; `nothing` by default |
 | `check_follower_value(state, value)` | raises when `value` does not name a group of the follower; accepts every value by default |
 | `close_follower_state!(state)` | releases what the state holds; nothing by default |
 
-`store` is the `Persistence.EngineStore` of the follower and `db` its `RocksDB.DB`. `ids` is a
+`store` is the `Persistence.EngineStore` of the follower and `dir` its directory in the tree of
+its leader, a `Tree.Dir`: the kind keeps its files in directories of `dir` other than `fields`,
+which is of `store`. `ids` is a
 range of `_id`s of the leader, and `keys[j]` holds the keys of `ids[j]`. `process_items!` must
 give the same result when it runs twice on the same items, because [`sync!`](@ref) repeats the
 block that an interruption left unsaved.
@@ -126,7 +128,6 @@ block that an interruption left unsaved.
 abstract type FollowerSpec end
 
 key_source(spec::FollowerSpec) = spec.source
-follower_column_families(::FollowerSpec) = String[]
 check_follower_spec(::FollowerSpec, leader) = nothing
 function create_follower_state end
 function open_follower_state end
@@ -257,8 +258,7 @@ closes it.
 mutable struct Follower <: ProjectObserver
     leader::EmbeddedEngine
     name::String
-    dir::String
-    db::RocksDB.DB
+    dir::Tree.Dir
     store::Persistence.EngineStore
     spec::FollowerSpec
     policy::SyncPolicy
@@ -290,17 +290,9 @@ _canonical_name(v::FollowerView) = string(_canonical_name(v.follower), "=", v.va
 Base.show(io::IO, f::Follower) = print(io, "Follower(", repr(_canonical_name(f)), f.closed ? ", closed" : "", ")")
 Base.show(io::IO, v::FollowerView) = print(io, "FollowerView(", repr(_canonical_name(v)), ")")
 
-"""
-    follower_dir(workdir, leader, name) -> String
-
-The directory of the follower `name` of `leader`: `<workdir>/<leader>.followers/<name>`. It is
-not inside the directory of the leader, which is the RocksDB database of the leader. A dataset
-id cannot contain `.`, so this directory is never taken for a dataset.
-"""
-follower_dir(workdir::AbstractString, leader::AbstractString, name::AbstractString) =
-    joinpath(workdir, string(leader, ".followers"), name)
-
-_follower_dir(leader::EmbeddedEngine, name::String) = follower_dir(leader.workdir, leader.dataset, name)
+# The directory of the follower `name` of `leader`: `followers/<name>` of the directory of the
+# leader (PLAN.md §5.19). A rebuild and a deletion remove it with one range deletion.
+_follower_dir(leader::EmbeddedEngine, name::String) = Tree.child(Tree.child(leader.project.dir, "followers"), name)
 _listed_followers(leader::EmbeddedEngine) = Persistence.load_field(leader.store, :followers, String[])
 _leader_generation(leader::EmbeddedEngine) = Persistence.load_field(leader.store, :generation, nothing)
 
@@ -323,48 +315,33 @@ function _check_follower_name(name::String)
     return nothing
 end
 
-# Opens the database of a follower with every column family it has, or creates it with `cfs`.
-function _open_follower_db(dir::String, cfs::Vector{String}, read_only::Bool, create::Bool)
-    if create
-        names = vcat(["default", Persistence.ENGINE_CF], cfs)
-        return RocksDB.opendb(dir, column_families=names, create_if_missing=true, create_missing_column_families=true)
-    end
-    names = RocksDB.list_column_families(dir)
-    isempty(names) && corrupted_storage("the directory $dir holds no follower database")
-    return read_only ? RocksDB.opendb(dir, column_families=names, read_only=true) :
-                       RocksDB.opendb(dir, column_families=names)
-end
-
-# The fields of a follower that need no plugin: the name of its leader, its plugin, the
-# generation of the leader it was built from, its position, and a description for `describe`.
+# The fields of a follower that need no plugin: its plugin, the generation of the leader it was
+# built from, its position, and a description for `describe`.
 function _plain_fields(store::Persistence.EngineStore)
-    (leader = Persistence.load_field(store, :leader, nothing),
-     plugin = Persistence.load_field(store, :follows_plugin, nothing),
+    (plugin = Persistence.load_field(store, :follows_plugin, nothing),
      generation = Persistence.load_field(store, :leader_generation, nothing),
      position = Persistence.load_field(store, :position, 0),
      summary = Persistence.load_field(store, :follows_summary, nothing))
 end
 
-# Creates the database and the fields of a new follower in `dir`, and its empty state.
-function _build_follower(leader::EmbeddedEngine, name::String, dir::String, spec::FollowerSpec,
+# Writes the fields of a new follower in `dir`, in one batch, and returns it with its empty
+# state. The batch first removes what `dir` holds: a rebuild builds the follower again in its
+# own directory.
+function _build_follower(leader::EmbeddedEngine, name::String, dir::Tree.Dir, spec::FollowerSpec,
                          policy::SyncPolicy, plugin::Union{Nothing,String}, generation::String)
-    mkpath(dir)
-    db = _open_follower_db(dir, follower_column_families(spec), false, true)
-    try
-        store = Persistence.open_engine_store(db)
-        # The plain fields first: they are what `followers(leader)` reads without the plugin.
-        Persistence.save_fields!(store, (leader=leader.dataset, follows_plugin=plugin,
-            leader_generation=generation, position=0,
-            follows_summary=(kind=string(nameof(typeof(spec))), source=repr(key_source(spec)),
-                             policy=repr(policy))))
-        Persistence.save_field!(store, :follows, (spec=spec, policy=policy))
-        state = create_follower_state(spec, leader, store, db)
-        return Follower(leader, name, dir, db, store, spec, policy, plugin, state, 0, false, ReentrantLock(), false,
-                        nothing)
-    catch
-        close(db)
-        rethrow()
+    store = Persistence.open_engine_store(dir)
+    Tree.batch(dir) do b
+        Tree.remove!(b, dir)
+        # The plain fields are what `followers(leader)` reads without the plugin.
+        for (k, v) in pairs((follows_plugin=plugin, leader_generation=generation, position=0,
+                             follows_summary=(kind=string(nameof(typeof(spec))), source=repr(key_source(spec)),
+                                              policy=repr(policy)),
+                             follows=(spec=spec, policy=policy)))
+            Persistence.add_field!(b, store, k, v)
+        end
     end
+    state = create_follower_state(spec, leader, store, dir)
+    return Follower(leader, name, dir, store, spec, policy, plugin, state, 0, false, ReentrantLock(), false, nothing)
 end
 
 """
@@ -373,8 +350,8 @@ end
 Creates the follower `name` of `leader` (CHANGELOG.md §5.11), processes every indexed item of the
 leader, and returns it open. `leader` must be writable: its list of followers is saved in it.
 
-The follower is stored in [`follower_dir`](@ref)`(workdir, leader, name)`. Its canonical name
-is `leader/name`. `policy` says when it processes new items (see [`SyncPolicy`](@ref)). A spec or
+The follower is stored in the directory `followers/<name>` of the directory of its leader
+(PLAN.md §5.19). Its canonical name is `leader/name`. `policy` says when it processes new items (see [`SyncPolicy`](@ref)). A spec or
 a key source whose type is defined outside the engine must belong to a module registered with
 [`register_plugin!`](@ref).
 
@@ -392,7 +369,7 @@ function create_follower(leader::EmbeddedEngine, name::AbstractString, spec::Fol
     name in listed && invalid_option(:name, "the leader '", leader.dataset, "' already has a follower named '",
         name, "'; open it with open_follower, or delete it with delete_follower!")
     dir = _follower_dir(leader, name)
-    ispath(dir) && invalid_option(:name, "the directory $dir exists, and the leader '", leader.dataset,
+    Tree.exists(dir) && invalid_option(:name, "the directory $(dir.path) exists, and the leader '", leader.dataset,
         "' does not list a follower '", name, "': an earlier create_follower stopped before it finished. ",
         "Remove it with delete_follower!(leader, \"", name, "\")")
     plugin = _plugin_name(spec)
@@ -445,26 +422,20 @@ function _open_existing_follower(leader::EmbeddedEngine, name::String)
             isempty(nearest) ? "; it has no followers" : "; the closest names are " * join(repr.(nearest), ", "))
     end
     dir = _follower_dir(leader, name)
-    isdir(dir) || corrupted_storage("the leader '", leader.dataset, "' lists the follower '", name,
-        "', and its directory $dir does not exist. Remove the name with delete_follower!(leader, \"", name, "\")")
-    db = _open_follower_db(dir, String[], leader.read_only, false)
-    try
-        store = Persistence.open_engine_store(db)
-        fields = _plain_fields(store)
-        _check_plugin(fields.plugin, canonical)
-        fields.generation == _leader_generation(leader) || stale_follower(canonical,
-            "the follower '", canonical, "' was built from an earlier numbering of the items of '", leader.dataset,
-            "': the leader was rebuilt after the follower processed its items. Build it again with ",
-            "rebuild_follower!(leader, \"", name, "\")")
-        follows = Persistence.load_field(store, :follows, nothing)
-        follows === nothing && corrupted_storage("the follower '", canonical, "' has no saved spec")
-        state = open_follower_state(follows.spec, leader, store, db)
-        return Follower(leader, name, dir, db, store, follows.spec, follows.policy, fields.plugin, state,
-                        fields.position, leader.read_only, ReentrantLock(), false, nothing)
-    catch
-        close(db)
-        rethrow()
-    end
+    Tree.exists(dir) || corrupted_storage("the leader '", leader.dataset, "' lists the follower '", name,
+        "', and its directory $(dir.path) does not exist. Remove the name with delete_follower!(leader, \"", name, "\")")
+    store = Persistence.open_engine_store(dir)
+    fields = _plain_fields(store)
+    _check_plugin(fields.plugin, canonical)
+    fields.generation == _leader_generation(leader) || stale_follower(canonical,
+        "the follower '", canonical, "' was built from an earlier numbering of the items of '", leader.dataset,
+        "': the leader was rebuilt after the follower processed its items. Build it again with ",
+        "rebuild_follower!(leader, \"", name, "\")")
+    follows = Persistence.load_field(store, :follows, nothing)
+    follows === nothing && corrupted_storage("the follower '", canonical, "' has no saved spec")
+    state = open_follower_state(follows.spec, leader, store, dir)
+    return Follower(leader, name, dir, store, follows.spec, follows.policy, fields.plugin, state,
+                    fields.position, leader.read_only, ReentrantLock(), false, nothing)
 end
 
 """
@@ -508,7 +479,6 @@ function close_follower!(f::Follower)
         try
             close_follower_state!(f.state)
         finally
-            close(f.db)
             f.closed = true
         end
     end
@@ -642,7 +612,10 @@ Builds the follower `name` again from every indexed item of `leader`, with the s
 policy it was created with, and returns it open. This is what a [`StaleFollower`](@ref) needs
 after its leader was rebuilt. A handle of the follower that was open is closed.
 
-The new follower is built in a temporary directory and replaces the old one when it is complete.
+The follower is built again in its own directory. One batch removes what the directory holds
+and writes the fields of the new follower, at position 0, and then the items are processed. A
+process that stops in the middle leaves a follower that is behind its leader, and the next
+[`sync!`](@ref) completes it.
 """
 function rebuild_follower!(leader::EmbeddedEngine, name::AbstractString)
     _check_writable_leader(leader, :rebuild_follower!)
@@ -655,66 +628,20 @@ function rebuild_follower!(leader::EmbeddedEngine, name::AbstractString)
     dir = _follower_dir(leader, name)
     canonical = _canonical_name(leader.dataset, name)
     # The spec and the policy, read from the follower itself, which may be stale.
-    db = _open_follower_db(dir, String[], true, false)
-    spec, policy, plugin = try
-        store = Persistence.open_engine_store(db)
-        fields = _plain_fields(store)
-        _check_plugin(fields.plugin, canonical)
-        follows = Persistence.load_field(store, :follows, nothing)
-        follows === nothing && corrupted_storage("the follower '", canonical, "' has no saved spec")
-        follows.spec, follows.policy, fields.plugin
-    finally
-        close(db)
-    end
+    Tree.exists(dir) || corrupted_storage("the leader '", leader.dataset, "' lists the follower '", name,
+        "', and its directory $(dir.path) does not exist. Remove the name with delete_follower!(leader, \"", name, "\")")
+    store = Persistence.open_engine_store(dir)
+    fields = _plain_fields(store)
+    _check_plugin(fields.plugin, canonical)
+    follows = Persistence.load_field(store, :follows, nothing)
+    follows === nothing && corrupted_storage("the follower '", canonical, "' has no saved spec")
     generation = something(_leader_generation(leader), Project.generate_id())
     Persistence.save_field!(leader.store, :generation, generation)
-    tmp = dir * ".rebuild"
-    rm(tmp; recursive=true, force=true)
-    f = _build_follower(leader, name, tmp, spec, policy, plugin, generation)
-    try
-        sync!(f)
-    finally
-        close_follower!(f)
-    end
-    rm(dir; recursive=true, force=true)
-    mv(tmp, dir)
-    f = _open_existing_follower(leader, name)
+    f = _build_follower(leader, name, dir, follows.spec, follows.policy, fields.plugin, generation)
+    leader.wrote[] = true
     _register_follower!(leader, name, f)
+    sync!(f)
     return f
-end
-
-"""
-    attach_follower!(leader::EmbeddedEngine, name)
-
-Lists in `leader` a follower whose directory already exists in
-[`follower_dir`](@ref)`(workdir, leader, name)`, and writes the name of the leader in it
-(CHANGELOG.md §5.12). It processes nothing. A rebuilt leader has a new generation, so a follower
-attached to it stays stale until [`rebuild_follower!`](@ref). A leader loaded from a copy has the
-generation of the copy, so a follower copied with it is ready.
-
-The follower must not be open. A name that the leader already lists only gets the name of the
-leader written again.
-"""
-function attach_follower!(leader::EmbeddedEngine, name::AbstractString)
-    _check_writable_leader(leader, :attach_follower!)
-    name = String(name)
-    _check_follower_name(name)
-    haskey(leader.followers, name) && invalid_option(:name, "the follower '", _canonical_name(leader.dataset, name),
-        "' is open; close it with close_follower! first")
-    dir = _follower_dir(leader, name)
-    isdir(dir) || unknown_follower(name, "there is no follower directory $dir to attach to '", leader.dataset, "'")
-    db = _open_follower_db(dir, String[], false, false)
-    try
-        Persistence.save_field!(Persistence.open_engine_store(db), :leader, leader.dataset)
-    finally
-        close(db)
-    end
-    listed = _listed_followers(leader)
-    if !(name in listed)
-        Persistence.save_field!(leader.store, :followers, vcat(listed, name))
-        leader.wrote[] = true
-    end
-    return nothing
 end
 
 """
@@ -732,10 +659,11 @@ function delete_follower!(leader::EmbeddedEngine, name::AbstractString)
         "' is open; close it with close_follower! first")
     listed = _listed_followers(leader)
     dir = _follower_dir(leader, name)
-    (name in listed || ispath(dir)) || unknown_follower(name, "the leader '", leader.dataset,
+    (name in listed || Tree.exists(dir)) || unknown_follower(name, "the leader '", leader.dataset,
         "' has no follower named '", name, "'")
-    rm(dir; recursive=true, force=true)
-    rm(dir * ".rebuild"; recursive=true, force=true)
+    Tree.batch(dir) do b
+        Tree.remove!(b, dir)
+    end
     if name in listed
         Persistence.save_field!(leader.store, :followers, filter(!=(name), listed))
         leader.wrote[] = true
@@ -803,7 +731,7 @@ follower_status(v::FollowerView) = follower_status(v.follower)
     followers(leader::EmbeddedEngine) -> Vector{FollowerStatus}
 
 The status of every follower that `leader` lists. A follower that is not open is read from its
-saved fields, with a read-only open of its database, and its `stats` is `nothing`. A follower
+saved fields, and its `stats` is `nothing`. A follower
 whose directory is missing is reported with `missing = true`.
 """
 function followers(leader::EmbeddedEngine)
@@ -819,17 +747,12 @@ function followers(leader::EmbeddedEngine)
         end
         canonical = _canonical_name(leader.dataset, name)
         dir = _follower_dir(leader, name)
-        if !isdir(dir)
+        if !Tree.exists(dir)
             push!(out, FollowerStatus(canonical, leader.dataset, nothing, nothing, nothing, nothing,
                                       0, indexed, indexed, false, false, true, false, nothing, nothing))
             continue
         end
-        db = _open_follower_db(dir, String[], true, false)
-        fields = try
-            _plain_fields(Persistence.open_engine_store(db))
-        finally
-            close(db)
-        end
+        fields = _plain_fields(Persistence.open_engine_store(dir))
         s = fields.summary
         stale = fields.generation != generation
         push!(out, FollowerStatus(canonical, leader.dataset,

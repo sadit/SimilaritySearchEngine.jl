@@ -376,9 +376,9 @@ Markdown.parse(haskey(p, :measured_on) ?
 
 ### Performance Observations
 
-- **Append and index**: `append_items!` of a text project holds the items in memory and writes nothing, so its time is the time to receive the items. `index!` encodes the paragraphs, and writes the index and the record of each paragraph to RocksDB in one batch. A process that stops before `index!` loses the appended items.
+- **Append and index**: `append_items!` of a text project holds the items in memory and writes nothing, so its time is the time to receive the items. `index!` encodes the paragraphs, and writes the index and the record of each paragraph to the storage of the project in one batch. A process that stops before `index!` loses the appended items.
 - **Compilation time**: the first execution in Julia includes the compilation of the code. Later batches show the rate of the compiled code.
-- **Storage of the profile**: creating a project with a fitted profile writes that profile into the RocksDB store of the project, so the project can be copied to another machine without additional files.
+- **Storage of the profile**: creating a project with a fitted profile writes that profile into the fields of the project, so the project can be copied to another machine without additional files.
 - **Storage of the index**: a text project stores the inverted index, so opening it does not index the corpus again. The [architecture guide](../architecture.qmd) reports the difference: 1.4 s against 20.4 s for the largest of these corpora.
 - **No stored text**: a project does not store the paragraphs, so its size on disk is the size of the index, the records and the profile.
 

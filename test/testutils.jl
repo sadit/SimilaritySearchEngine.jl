@@ -16,6 +16,20 @@ using SparseArrays: sparsevec, SparseVector, nonzeros, nonzeroinds
 
 const FRANKENSTEIN_PATH = joinpath(@__DIR__, "data", "frankenstein.jsonl")
 
+# The memory-mapped file `file` of the project `name` of `workdir`: the mapped files of a project
+# are outside its tree, in `<workdir>/<name>.mapped/project/` (PLAN.md §5.19).
+mapped_file(workdir, name, file) = joinpath(workdir, name * ".mapped", "project", file)
+
+# Whether the tree of the leader `h` has the directory of the follower `name`.
+follower_exists(h, name) = SimilaritySearchEngine.Tree.exists(SimilaritySearchEngine._follower_dir(h, name))
+
+# Removes the directory of the follower `name` from the tree of the leader `h`, as a damaged
+# project would have it: the leader still lists the follower.
+function remove_follower_dir(h, name)
+    d = SimilaritySearchEngine._follower_dir(h, name)
+    SimilaritySearchEngine.Tree.batch(b -> SimilaritySearchEngine.Tree.remove!(b, d), d)
+end
+
 function mktempworkdir(f)
     dir = mktempdir()
     try

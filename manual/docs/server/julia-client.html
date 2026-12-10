@@ -257,7 +257,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <p>The functions have the names, the arguments and the result types of the engine’s functions. A script written for the engine runs against a remote server when it opens its project with a <code>Connection</code> instead of a directory. Section 3 lists the differences.</p>
 <section id="installation" class="level2">
 <h2 class="anchored" data-anchor-id="installation">1. Installation</h2>
-<p>The version of the package is 0.2.0 since 2026-12-09. It follows the server 0.3.0, and its functions and types changed with it: this page says “until version 0.3.0” of the server for each change. The version before it, 0.1.0, is the client of the server 0.2.</p>
+<p>The version of the package is 0.3.0 since 2026-12-10. It follows the server 0.4.0, which stores each dataset as a tree. The client changed in one thing: it has the error type <code>UnknownProject</code>, of the category <code>NotFound</code>, which the engine raises for a project that does not exist. The version 0.2.0, of 2026-12-09, is the client of the server 0.3.0: this page says “until version 0.3.0” of the server for each change of that version. The version 0.1.0 is the client of the server 0.2.</p>
 <p>The package is not registered. Add it from a copy of this repository, or from the repository URL with its subdirectory:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Pkg</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="bu">Pkg</span>.<span class="fu">develop</span>(path<span class="op">=</span><span class="st">"server/julia"</span>)</span>
@@ -364,7 +364,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 <tr class="odd">
 <td style="text-align: left;"><code>close_project!</code></td>
-<td style="text-align: left;">closes the RocksDB database</td>
+<td style="text-align: left;">closes the project, and its tree when the project opened it</td>
 <td style="text-align: left;">does nothing</td>
 </tr>
 <tr class="even">
@@ -450,7 +450,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>t2 <span class="op">=</span> <span class="pp">@async</span> <span class="fu">allknn</span>(h2; k<span class="op">=</span><span class="fl">16</span>)</span>
 <span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>rows1, rows2 <span class="op">=</span> <span class="fu">fetch</span>(t1), <span class="fu">fetch</span>(t2)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>A job that fails raises <code>JobFailed</code>. Its <code>exit_code</code> is the exit status of the job’s process, and its <code>category</code> is the engine error category that this status names: <code>2</code> is <code>InvalidRequest</code>, <code>4</code> is <code>NotFound</code>, <code>5</code> is <code>ConflictingState</code> and <code>70</code> is <code>StorageFailure</code>. Other statuses have no category; <code>1</code> is a dataset directory that does not exist. For example, <code>fft</code> on a text dataset fails with <code>exit_code == 2</code> and <code>category === InvalidRequest</code>. The message of the engine error stays in the output of the process on the server.</p>
-<p><code>dump_project(h)</code> writes a copy of the dataset to a bundle directory on the server, and <code>load_project(conn, bundle_dir, "copy")</code> creates a dataset from it and loads it. The bundle is not sent over HTTP: <code>bundle_dir</code> is a path on the server’s file system.</p>
+<p><code>dump_project(h)</code> writes a copy of the dataset to a bundle directory on the server, and <code>load_project(conn, bundle_dir, "copy")</code> creates a dataset from it and loads it. The bundle is not sent over HTTP: <code>bundle_dir</code> is a path on the server’s file system. <code>dump_project</code> returns that path and the manifest of the bundle. Since the server 0.4.0 the manifest is the <code>manifest.toml</code> of the bundle, with <code>format</code>, <code>version</code>, <code>record_count</code>, <code>followers</code> and one entry of <code>mapped</code> for each memory-mapped file. The <a href="../server/manual.html#asynchronous-jobs">server manual</a> describes the bundle. A dump of a dataset that changed while it was copied fails, and <code>dump_project</code> raises the error of the job: call it again.</p>
 <p>The functions that work with any job are these:</p>
 <table class="caption-top table">
 <colgroup>
@@ -559,11 +559,6 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <td style="text-align: left;">does nothing</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;"><code>attach_follower!</code></td>
-<td style="text-align: left;">exists</td>
-<td style="text-align: left;">not available; the commands <code>rebuild</code> and <code>load</code> of <code>similarity-search</code> use it</td>
-</tr>
-<tr class="odd">
 <td style="text-align: left;"><code>observe!</code>, <code>on_event</code></td>
 <td style="text-align: left;">an observer runs in the process of the engine, in the task that changed the project</td>
 <td style="text-align: left;">not available; the server does not send the events of a dataset to a client</td>

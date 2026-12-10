@@ -1,209 +1,185 @@
 module Persistence
 
 using JSON
-using RocksDB
+using Serialization: serialize, deserialize
+import RocksDB.RocksFS
 using SimilaritySearch
 using TextSearch
 using SparseArrays: SparseArrays, AbstractSparseVector
 using ..Schema
+using ..Tree
 import ..IndexEngine
 using ..Errors
 
-export EngineStore, ENGINE_CF, open_engine_store, save_field!, load_field, has_field, delete_field!, save_fields!
-export AdjacencyStore, ADJACENCY_CF, open_adjacency_store, save_neighbors!, load_neighbors
+export EngineStore, open_engine_store, save_field!, load_field, has_field, delete_field!, save_fields!, add_field!
+export AdjacencyStore, open_adjacency_store, save_neighbors!, load_neighbors
 export DENSE_VECTORS_FILENAME, dense_vectors_path, open_dense_vectors, load_dense_vector_blocks
 export DENSE_CODES_FILENAME, DENSE_CODE_RANGES_FILENAME, dense_codes_path, dense_code_ranges_path, open_dense_codes
-export InvertedFileObjectStore, INVFILE_DB_CF, open_invertedfile_object_store, append_objects!, load_object_blocks
-export InvertedIndexStore, INVFILE_POSTINGS_CF, INVFILE_DOCVECS_CF, open_inverted_index_store, has_inverted_index,
+export InvertedFileObjectStore, open_invertedfile_object_store, append_objects!, load_object_blocks
+export InvertedIndexStore, open_inverted_index_store, has_inverted_index,
        write_invfile_block!, load_invfile_docvecs, docvec_nnz, DocVec, WeightedDocVec, BagDocVec
 export LazyPostings, trim_postings_cache!, invalidate_postings!
 export assign_new_partitions!, append_partition_postings!
-export PartitionStore, PartitionPostings, PARTITION_TABLE_CF, PARTITION_MEMBERS_CF, PARTITION_POSTINGS_CF,
-       load_partition_membership,
-       open_partition_store, assign_partitions!, partition_number, partition_names, partition_counts,
-       trim_partition_cache!
-export DumpRecord, write_dump_records, read_dump_records
+export PartitionStore, PartitionPostings,
+       open_partition_store, partition_number, partition_names, partition_counts, assign_partitions!,
+       load_partition_membership, trim_partition_cache!
+
+# Every store of this module is a directory under the directory of a project or of a follower
+# (PLAN.md §5.19). `Tree` has the calls that read and write the files. A store has no `close`:
+# the tree is closed by whoever opened it.
+
+# A value of any Julia type, as the bytes of the `Serialization` library. The fields of a
+# project and the blocks of a sparse project are written this way. The manual of Julia does not
+# promise that a later version of Julia reads them.
+function _serialized(value)
+    io = IOBuffer()
+    serialize(io, value)
+    return take!(io)
+end
+
+_deserialized(bytes::Vector{UInt8}) = deserialize(IOBuffer(bytes))
+
+_encode_ids(ids::AbstractVector{<:Integer}) = Vector{UInt8}(reinterpret(UInt8, Vector{UInt32}(ids)))
+_decode_ids(bytes::Vector{UInt8}) = Vector{UInt32}(reinterpret(UInt32, bytes))
 
 # ---------------------------------------------------------
-# Shared low-level primitives, operating directly on a RocksDBDict -- every named store
-# below (EngineStore, AdjacencyStore, InvertedFileObjectStore) is a thin wrapper around
-# one of these, scoped to its own column family.
+# The saved fields of a project or of a follower: `fields/<name>.jls`
 # ---------------------------------------------------------
-
-_save_key!(dict, key::String, value) = (dict[key] = value; nothing)
-_load_key(dict, key::String, default) = get(dict, key, default)
-
-# The one key encoding, defined once in `Schema.be_key` (which documents why it is big-endian)
-# and aliased here so this module's own call sites read as they always did.
-const _be_key = Schema.be_key
-const _decode_be_key = Schema.decode_be_key
-
-
-# ---------------------------------------------------------
-# Per-field engine persistence (RocksDB column family)
-# ---------------------------------------------------------
-
-"""
-    ENGINE_CF
-
-Name of the RocksDB column family an [`EngineStore`](@ref) is backed by. Pass this in
-`Project.open_project`'s `extra_cf_names` so the column family is listed on every open,
-not just the first (see that keyword's docstring).
-"""
-const ENGINE_CF = "engine"
 
 """
     EngineStore
 
-A `field_name::Symbol => value` store for one `IndexEngine.AbstractSearchEngine`'s state,
-backed by one RocksDB column family (`ENGINE_CF`) with one key per struct field --
-replacing a single JLD2 blob holding the whole engine (index included) so that a mutation
-touching only one field (e.g. `deleted_ids` on a soft-delete) only ever rewrites that one
-key, not the whole index.
-
-Shares its underlying `RocksDB.DB` connection (typically `Project.ProjectManager.db`) --
-closing that `DB` (e.g. via `Project.close_project`) is what closes this store too; it has
-no separate `close` of its own to call.
+The saved fields of a project or of a follower: one file `fields/<name>.jls` for each field, such
+as the spec, the profile, the deleted ids and the generation. A change of one field writes one
+file, and the index is not a field: it has its own directories.
 """
 struct EngineStore
-    dict::RocksDB.RocksDBDict{String, Any}
+    dir::Tree.Dir
 end
 
-"""
-    open_engine_store(db::RocksDB.DB) -> EngineStore
+# The file of a field: its name and `.jls`, the extension of a value of the `Serialization` library.
+_field_file(field::Symbol) = string(field, ".jls")
 
-Wraps `db`'s [`ENGINE_CF`](@ref) column family (which must already be open on `db` --
-see `Project.open_project`'s `extra_cf_names`) as an [`EngineStore`](@ref).
 """
-open_engine_store(db::RocksDB.DB) = EngineStore(RocksDB.RocksDBDict{String, Any}(db, ENGINE_CF))
+    open_engine_store(dir::Tree.Dir) -> EngineStore
+
+The fields of the project or of the follower in `dir`.
+"""
+open_engine_store(dir::Tree.Dir) = EngineStore(Tree.child(dir, "fields"))
 
 """
     save_field!(store::EngineStore, field::Symbol, value)
 
-Writes just `value` under `field`'s key, leaving every other field's key untouched.
+Writes `value` as the field `field`. The other fields are not touched.
 """
-save_field!(store::EngineStore, field::Symbol, value) = _save_key!(store.dict, String(field), value)
+save_field!(store::EngineStore, field::Symbol, value) = Tree.write_file(store.dir, _field_file(field), _serialized(value))
+
+"""
+    add_field!(batch, store::EngineStore, field::Symbol, value)
+
+The write of [`save_field!`](@ref), added to `batch` instead of written.
+"""
+add_field!(b::RocksFS.Batch, store::EngineStore, field::Symbol, value) =
+    Tree.write!(b, store.dir, _field_file(field), _serialized(value))
 
 """
     load_field(store::EngineStore, field::Symbol, default)
 
-Reads back the value last saved under `field`'s key, or `default` if it was never saved.
+The value last saved as `field`, or `default` when the field was never saved.
 """
-load_field(store::EngineStore, field::Symbol, default) = _load_key(store.dict, String(field), default)
+function load_field(store::EngineStore, field::Symbol, default)
+    raw = Tree.read_file(store.dir, _field_file(field))
+    return raw === nothing ? default : _deserialized(raw)
+end
 
 """
     delete_field!(store::EngineStore, field::Symbol)
 
 Removes the value saved under `field`. Does nothing when there is none.
 """
-function delete_field!(store::EngineStore, field::Symbol)
-    haskey(store.dict, String(field)) && delete!(store.dict, String(field))
-    return nothing
-end
+delete_field!(store::EngineStore, field::Symbol) = Tree.remove_file(store.dir, _field_file(field))
 
 """
     has_field(store::EngineStore, field::Symbol) -> Bool
 """
-has_field(store::EngineStore, field::Symbol) = haskey(store.dict, String(field))
+has_field(store::EngineStore, field::Symbol) = Tree.has_file(store.dir, _field_file(field))
 
 """
     save_fields!(store::EngineStore, fields::NamedTuple)
 
-Writes every `field => value` pair in `fields` -- used for a full initial save (e.g.
-right after `create_engine`) or a one-off multi-field transition (e.g. a text engine's
-first training batch setting `voc`/`model`/`index` together), as opposed to
-[`save_field!`](@ref)'s single-key writes for routine mutations.
-
-Writes one key at a time via [`save_field!`](@ref) rather than `RocksDB.batch` -- that
-Tier-3 helper's `RocksDBBatchProxy` currently writes every key to the `"default"` column
-family regardless of which column family the wrapped `RocksDBDict` is scoped to (verified
-directly against a throwaway `db`: `RocksDB.batch(d) do b; b["x"] = 1; end` on a dict
-scoped to a non-`"default"` column family lands nothing there), which would silently
-misplace every field this function saves. Not atomic across fields as a result; each
-field in this NamedTuple is small and this is only ever called for rare, one-shot
-transitions, so a partial write on a crash mid-loop is an acceptable risk here.
+Writes every `field => value` pair of `fields` in one batch: all of them are written, or none.
+It is used for the first save of a project and for a change of several fields at once.
 """
 function save_fields!(store::EngineStore, fields::NamedTuple)
-    for (k, v) in pairs(fields)
-        save_field!(store, k, v)
+    Tree.batch(store.dir) do b
+        for (k, v) in pairs(fields)
+            add_field!(b, store, k, v)
+        end
     end
+    return nothing
 end
 
 # ---------------------------------------------------------
-# Per-object adjacency persistence (SearchGraph only, its own RocksDB column family)
+# The links of a graph: `adjacency/<_id>.u32`
 # ---------------------------------------------------------
-
-"""
-    ADJACENCY_CF
-
-Name of the RocksDB column family a `SearchGraph`'s per-object direct-neighbor lists are
-stored in (see [`AdjacencyStore`](@ref)) -- separate from [`ENGINE_CF`](@ref) so this
-(potentially one-entry-per-indexed-object) data doesn't share a keyspace with the
-handful of other engine fields (`deleted_ids`, `minrecall`, ...). Pass this in
-`Project.open_project`'s `extra_cf_names` alongside `ENGINE_CF`, for the same reason
-(every column family that exists on disk must be listed on every open, not just the
-first).
-"""
-const ADJACENCY_CF = "searchgraph_adj"
 
 """
     AdjacencyStore
 
-A `object_id::Integer => direct_neighbors::Vector{UInt32}` store, one entry per indexed
-object, backed by its own RocksDB column family ([`ADJACENCY_CF`](@ref)). Only ever used
-for a `SearchGraph`'s direct links (see `IndexEngine.direct_neighbors`/
-`build_searchgraph`) -- `InvertedFile`/`BM25InvertedFile` have no equivalent per-object
-adjacency concept; their own incremental persistence is
-[`InvertedFileObjectStore`](@ref) instead.
-
-Shares its underlying `RocksDB.DB` connection, same as [`EngineStore`](@ref); no separate
-`close` of its own to call.
+The direct neighbors of each item of a `SearchGraph`: one file `adjacency/<_id>.u32` for each
+item, with the ids as `UInt32` (see `IndexEngine.direct_neighbors` and
+`IndexEngine.build_searchgraph`). An inverted file has no such lists.
 """
 struct AdjacencyStore
-    dict::RocksDB.RocksDBDict{String, Vector{UInt32}}
+    dir::Tree.Dir
 end
 
 """
-    open_adjacency_store(db::RocksDB.DB) -> AdjacencyStore
+    open_adjacency_store(dir::Tree.Dir) -> AdjacencyStore
 
-Wraps `db`'s [`ADJACENCY_CF`](@ref) column family (which must already be open on `db` --
-see `Project.open_project`'s `extra_cf_names`) as an [`AdjacencyStore`](@ref).
+The links of the graph of the project in `dir`.
 """
-open_adjacency_store(db::RocksDB.DB) = AdjacencyStore(RocksDB.RocksDBDict{String, Vector{UInt32}}(db, ADJACENCY_CF))
+open_adjacency_store(dir::Tree.Dir) = AdjacencyStore(Tree.child(dir, "adjacency"))
 
 """
     save_neighbors!(store::AdjacencyStore, object_id::Integer, neighbors::Vector{UInt32})
 
-Writes `object_id`'s direct neighbor list, leaving every other object's entry untouched.
+Writes the direct neighbors of `object_id`. The lists of the other items are not touched.
 """
 save_neighbors!(store::AdjacencyStore, object_id::Integer, neighbors::Vector{UInt32}) =
-    (store.dict[string(object_id)] = neighbors; nothing)
+    Tree.write_file(store.dir, Tree.number_file(object_id, "u32"), _encode_ids(neighbors))
+
+"""
+    add_neighbors!(batch, store::AdjacencyStore, object_id::Integer, neighbors::Vector{UInt32})
+
+The write of [`save_neighbors!`](@ref), added to `batch` instead of written.
+"""
+add_neighbors!(b::RocksFS.Batch, store::AdjacencyStore, object_id::Integer, neighbors::Vector{UInt32}) =
+    Tree.write!(b, store.dir, Tree.number_file(object_id, "u32"), _encode_ids(neighbors))
 
 """
     load_neighbors(store::AdjacencyStore, object_id::Integer) -> Vector{UInt32}
 
-Reads back `object_id`'s direct neighbor list, or an empty vector if it was never saved.
+The direct neighbors saved for `object_id`, or an empty vector when none were saved.
 """
-load_neighbors(store::AdjacencyStore, object_id::Integer) = get(store.dict, string(object_id), UInt32[])
+function load_neighbors(store::AdjacencyStore, object_id::Integer)
+    raw = Tree.read_file(store.dir, Tree.number_file(object_id, "u32"))
+    return raw === nothing ? UInt32[] : _decode_ids(raw)
+end
 
 # ---------------------------------------------------------
-# Dense vector persistence for SearchGraph -- NOT a RocksDB column family (unlike every
-# other store in this module): a dedicated `SimilaritySearch.MMapMatrixDatabase` file
-# alongside the project's RocksDB directory. Vectors are fixed-dimension dense Float32
-# data, exactly what MMapMatrixDatabase is for -- its append-only counter/growth discipline
-# gives in-order, crash-safe storage (see its own docstring) with no need for the
-# batch-keying scheme AdjacencyStore/InvertedFileObjectStore use; durability itself is
-# opt-in on that type (see its docstring's "Durability" section) and is arranged by
-# `embedded.jl`'s `append_items!`, which flushes it right after every staged batch. And
-# `getindex` on a memory-mapped file is far cheaper than a RocksDB point read (confirmed
-# empirically against `VectorDatabase`/`BlockMatrixDatabase` in SimilaritySearch.jl's own
-# test suite). This replaces the previous RocksDB-backed `DenseVectorStore`/`DENSE_DB_CF`.
+# The vectors and the codes of a dense project. They are not in the tree: each is a
+# `SimilaritySearch.MMapMatrixDatabase` file in the directory of the mapped files of the
+# project (`Tree.mapped_dir`). The vectors have a fixed dimension, and reading one from a
+# memory-mapped file costs much less than reading a file of the tree. `append_items!` of
+# `embedded.jl` flushes the file after each batch (see "Durability" in the docstring of
+# `MMapMatrixDatabase`).
 # ---------------------------------------------------------
 
 """
     DENSE_VECTORS_FILENAME
 
-Filename (relative to a project's directory, alongside its RocksDB files) of the
+Filename, in the directory of the mapped files of a project (`Tree.mapped_dir`), of the
 `SimilaritySearch.MMapMatrixDatabase` file that holds the appended vectors of a dense project.
 Every dense project writes it: a graph, an exact index of `Float32` vectors (issue #3), and a
 quantized project until its vectors are encoded.
@@ -269,12 +245,11 @@ end
     load_dense_vector_blocks(dense_db) -> Vector
 
 Reads back every vector in `dense_db` (as returned by [`open_dense_vectors`](@ref), or
-`nothing`) as a single `(sp=1, ep=n, vectors)` block -- the same shape
-`IndexEngine.build_searchgraph` already expects from a `vector_blocks` sequence (see
-`Persistence`'s older RocksDB-block scheme this replaces), except there's exactly one
-block here: an mmap'd file has no batch boundaries of its own worth preserving, unlike the
-old per-append-call RocksDB blocks. Returns an empty `Vector` (no blocks at all) for
-`dense_db === nothing` (nothing ever appended).
+`nothing`) as a single `(sp=1, ep=n, vectors)` block -- the shape that
+`IndexEngine.build_searchgraph` expects from a `vector_blocks` sequence. There is exactly one
+block: a memory-mapped file keeps no boundary between the batches that were appended to it.
+Returns an empty `Vector` (no blocks at all) for `dense_db === nothing` (nothing ever
+appended).
 
 Copies every vector out of the memory-mapped file (`copy(dense_db[i])`, not the raw view
 `getindex` normally returns) since these vectors are handed to a fresh, independent, RAM-
@@ -288,218 +263,72 @@ function load_dense_vector_blocks(dense_db)
 end
 
 # ---------------------------------------------------------
-# Incremental object persistence for InvertedFile/BM25InvertedFile (their own RocksDB
-# column family, a different shape from SearchGraph's -- see the module note below)
+# The vectors of a sparse project: `sparse/<first _id of the block>.jls`
 # ---------------------------------------------------------
-
-"""
-    INVFILE_DB_CF
-
-Name of the RocksDB column family an [`InvertedFileObjectStore`](@ref) is backed by.
-Pass this in `Project.open_project`'s `extra_cf_names` alongside `ENGINE_CF`/
-`ADJACENCY_CF`, for the same reason (every column family that exists on disk must be
-listed on every open, not just the first).
-"""
-const INVFILE_DB_CF = "sparse_db"
 
 """
     InvertedFileObjectStore
 
-An append-only sequence of raw indexed objects (see `IndexEngine.invertedfile_objects`)
-for a sparse project (a `SparseEngine`) -- backed by its
-own RocksDB column family
-([`INVFILE_DB_CF`](@ref)) -- kept separate from [`EngineStore`](@ref) for the same reason
-[`AdjacencyStore`](@ref) is: this can grow to one entry per indexed object, and shouldn't
-share a keyspace with the handful of other, small engine fields.
+The vectors of a sparse project (a `SparseEngine`), in the order in which they were indexed
+(see `IndexEngine.invertedfile_objects`): one file `sparse/<sp>.jls` for each insertion, named
+by the `_id` of its first item. A file is written once.
 
-Unlike a `SearchGraph`, an inverted file's posting lists have no direct/reverse-link
-split to worry about -- `push_item!` fully finalizes each object's contribution before
-`LOG` even fires (see `SimilaritySearch.CallbackLog`'s docstring), so what's saved here is
-simply every object ever indexed, in insertion order; reloading rebuilds the whole index
-by replaying them through the library's own `append_items!` again (see
-`IndexEngine.build_sparseinvertedfile`) rather than trying to persist posting lists directly.
-
-**Only a sparse project still works this way.** A text project persists its index instead --
-see [`InvertedIndexStore`](@ref) -- which is what removed the rebuild from its every open.
-
-!!! warning "Scaling: a rebuild-by-reinsertion design, not an on-disk index format"
-    Reloading this way means every raw object saved here, and the whole rebuilt index,
-    has to fit in memory at once, and reloading costs the full original indexing time
-    over again (proportional to the object count) rather than being O(1) or streamed.
-    That's a fine trade for collections up to a few million documents -- it is *not* a
-    design for billion-document corpora, which need genuinely disk-backed posting lists
-    (paged/streamed from disk on demand, never fully materialized in memory) -- a
-    different architecture this project does not attempt.
-
-Keyed directly by each block's own starting id (`sp`, see [`Schema.be_key`](@ref)) rather than a
-generic block-count-and-prefix scheme: its own dedicated column family has no need for
-that extra indirection, the id *is* the key, and iterating the column family already
-yields blocks back in ascending `sp` order for free (see [`Schema.be_key`](@ref)'s docstring).
-`IndexEngine.invertedfile_objects(index, sp, ep)` returns a plain `Vector` with no `sp` of
-its own, so [`append_objects!`](@ref) takes `sp` as a separate argument instead.
-
-Shares its underlying `RocksDB.DB` connection, same as [`EngineStore`](@ref); no separate
-`close` of its own to call.
+A sparse project does not save its posting lists. `open_project` reads every block and builds
+the index again (`IndexEngine.build_sparseinvertedfile`). So every vector and the whole index
+are in memory, and the open takes the time of the indexing. A text project saves its index
+instead (see [`InvertedIndexStore`](@ref)).
 """
 struct InvertedFileObjectStore
-    dict::RocksDB.RocksDBDict{Vector{UInt8}, Any}
+    dir::Tree.Dir
 end
 
 """
-    open_invertedfile_object_store(db::RocksDB.DB) -> InvertedFileObjectStore
+    open_invertedfile_object_store(dir::Tree.Dir) -> InvertedFileObjectStore
 
-Wraps `db`'s [`INVFILE_DB_CF`](@ref) column family (which must already be open on `db` --
-see `Project.open_project`'s `extra_cf_names`) as an [`InvertedFileObjectStore`](@ref).
+The blocks of vectors of the sparse project in `dir`.
 """
-open_invertedfile_object_store(db::RocksDB.DB) = InvertedFileObjectStore(RocksDB.RocksDBDict{Vector{UInt8}, Any}(db, INVFILE_DB_CF))
+open_invertedfile_object_store(dir::Tree.Dir) = InvertedFileObjectStore(Tree.child(dir, "sparse"))
 
 """
     append_objects!(store::InvertedFileObjectStore, sp::Integer, objects::Vector)
 
-Saves `objects` (the raw indexed objects for one `push_item!`/`append_items!` report over
-range `sp:ep` -- see `IndexEngine.invertedfile_objects`) under `sp` as key (see
-[`Schema.be_key`](@ref)) -- never rewriting any earlier block. See [`load_object_blocks`](@ref)
-to read the whole sequence back in order.
+Saves `objects`, the vectors of one insertion over the range `sp:ep` (see
+`IndexEngine.invertedfile_objects`), as the block `sp`. No earlier block is written again.
 """
 function append_objects!(store::InvertedFileObjectStore, sp::Integer, objects::Vector)
-    store.dict[_be_key(sp)] = objects
+    Tree.write_file(store.dir, Tree.number_file(sp, "jls"), _serialized(objects))
     return nothing
 end
 
 """
     load_object_blocks(store::InvertedFileObjectStore) -> Vector{<:Vector}
 
-Every block [`append_objects!`](@ref) has written, in the order they were appended -- which is
-ascending `sp`, decoded from each key rather than taken from the order the iteration happens to
-produce.
-
-The two coincide today, because [`Schema.be_key`](@ref) is big-endian and RocksDB compares keys
-bytewise (see its docstring). Sorting anyway is three lines and removes the dependency: a block
-order that silently depended on the key encoding would corrupt a project's document numbering,
-not fail it, and would do so only past the first 256 blocks -- exactly the kind of bug a small
-test corpus never reaches.
+Every block that [`append_objects!`](@ref) wrote, in ascending order of `sp`. The order comes
+from the number in each name, not from the order of the iteration: a block in the wrong place
+changes the `_id` of every item after it, without an error.
 """
 function load_object_blocks(store::InvertedFileObjectStore)
-    blocks = [(_decode_be_key(k), objects) for (k, objects) in store.dict]
+    blocks = Tuple{Int,Any}[]
+    Tree.each_file(store.dir) do name, bytes
+        push!(blocks, (Tree.parse_number_file(name, "jls"), _deserialized(bytes)))
+    end
     sort!(blocks; by=first)
     [objects for (_, objects) in blocks]
 end
 
 # ---------------------------------------------------------
-# The records of a dump bundle, as JSON lines (CHANGELOG.md §5.16, phase 9c)
-# ---------------------------------------------------------
-#
-# A reader needs no library beyond a JSON parser, and an empty project writes an empty file.
-
-"""
-    DumpRecord
-
-One item in the `dataset.jsonl` of a `dump` bundle (CHANGELOG.md §5.16): one JSON line per item, in
-the order of `_id`. It holds the fields of [`Schema.MetadataRecord`](@ref) and whether the item
-is deleted. It does not hold the vector of the item: the bundle carries the project itself for
-that, in `project/`.
-"""
-struct DumpRecord
-    _id::Int32
-    doc_id::Union{String,Nothing}
-    keywords::Vector{String}
-    deleted::Bool
-end
-
-"""
-    DumpRecord(record::Schema.MetadataRecord, deleted::Bool) -> DumpRecord
-
-The line of an item from its record and whether it is deleted.
-"""
-DumpRecord(record::Schema.MetadataRecord, deleted::Bool) = DumpRecord(record._id, record.doc_id, record.keywords, deleted)
-
-"""
-    write_dump_records(filepath::String, records) -> String
-
-Writes `records` to `filepath` as JSON lines, one [`DumpRecord`](@ref) per line:
-
-```json
-{"_id":1,"doc_id":"d1","keywords":["lang=es"],"deleted":false}
-```
-
-An empty `records` writes an empty file.
-"""
-function write_dump_records(filepath::String, records)
-    open(filepath, "w") do io
-        for r in records
-            print(io, "{\"_id\":", r._id, ",\"doc_id\":")
-            JSON.json(io, r.doc_id)
-            print(io, ",\"keywords\":")
-            JSON.json(io, r.keywords)
-            print(io, ",\"deleted\":", r.deleted, "}\n")
-        end
-    end
-    return filepath
-end
-
-_dump_string(x) = x === nothing ? nothing : String(x)
-
-"""
-    read_dump_records(filepath::String) -> Vector{DumpRecord}
-
-Reads the JSON lines that [`write_dump_records`](@ref) wrote, or that a person edited. A blank
-line is skipped. A line with a field other than `_id`, `doc_id`, `keywords` and `deleted` raises
-[`InvalidOption`](@ref): no field is ignored. A line that is not a JSON object with `_id` raises [`InvalidOption`](@ref), with the number of
-the line.
-"""
-function read_dump_records(filepath::String)
-    records = DumpRecord[]
-    for (n, line) in enumerate(eachline(filepath))
-        isempty(strip(line)) && continue
-        o = try
-            JSON.parse(line)
-        catch e
-            e isa ArgumentError || rethrow()
-            invalid_option(:records, "line $n of $filepath is not JSON: ", sprint(showerror, e))
-        end
-        o isa JSON.Object && haskey(o, :_id) || invalid_option(:records, "line $n of $filepath is not a JSON object with `_id`")
-        for key in keys(o)
-            String(key) in ("_id", "doc_id", "keywords", "deleted") ||
-                invalid_option(:records, "line $n of $filepath has the field ", repr(String(key)),
-                               "; a line has `_id`, `doc_id`, `keywords` and `deleted`")
-        end
-        push!(records, DumpRecord(
-            Int32(o._id),
-            _dump_string(get(o, :doc_id, nothing)),
-            String[String(k) for k in get(o, :keywords, String[])],
-            get(o, :deleted, false) === true,
-        ))
-    end
-    return records
-end
-
-
-# ---------------------------------------------------------
-# Persisted BM25 index: posting lists and per-document term vectors
+# The index of a text project: `postings/<token>.u32` and `docvecs/<first _id>.dv`
 # ---------------------------------------------------------
 
 """
-    INVFILE_POSTINGS_CF
-    INVFILE_DOCVECS_CF
+    DOCVECS_PER_FILE
 
-Names of the two RocksDB column families a [`InvertedIndexStore`](@ref) is backed by. Pass them
-in `Project.open_project`'s `extra_cf_names` alongside the other stores' own, for the same
-reason (every column family that exists on disk must be listed on every open, not just the
-first).
-
-They hold the *index*, not the objects that were indexed: `INVFILE_POSTINGS_CF` maps a token id
-to the ascending ids of the documents carrying it, and `INVFILE_DOCVECS_CF` maps a document id
-to the vector it was indexed as -- term frequencies under BM25, model weights under the
-weighted backend, each value tagged with which (see [`_encode_docvec`](@ref)). [`InvertedFileObjectStore`](@ref), which a BM25 project used to
-write instead, stores the raw bags-of-words and leaves the whole index to be *recomputed* on
-every open -- 20.4s for 265k paragraphs of Project Gutenberg, measured 2026-09-11, growing
-linearly. Reading these two back costs 1.1s for the same corpus, and the posting half of it
-need not be read at all (see [`LazyPostings`](@ref)).
+The largest number of document vectors in one file of `docvecs/` (PLAN.md §5.19). Measured on
+2026-12-09 on a text project of 342,668 documents, copied as paths of a tree: with one path for
+each document the project took 477 MB and 5.2 s to open, and with files of 1,024 documents it
+took 406 MB and 3.4 s.
 """
-const INVFILE_POSTINGS_CF = "invfile_postings"
-
-"$(INVFILE_POSTINGS_CF)'s companion, keyed by document id. See [`INVFILE_POSTINGS_CF`](@ref)."
-const INVFILE_DOCVECS_CF = "invfile_docvecs"
+const DOCVECS_PER_FILE = 1024
 
 """
     DocVec
@@ -533,26 +362,28 @@ const _DOCVEC_TAG_BAG = 0x03
 """
     InvertedIndexStore
 
-The two column families of [`INVFILE_POSTINGS_CF`](@ref)/[`INVFILE_DOCVECS_CF`](@ref) as one
-handle, sharing the project's own `RocksDB.DB` connection like every other store here.
+The saved index of a text project, in two directories of the project:
+
+- `postings/<token>.u32`: the ascending ids of the documents that hold the token, as `UInt32`.
+- `docvecs/<first _id>.dv`: the vectors of at most [`DOCVECS_PER_FILE`](@ref) consecutive
+  documents, the first with the `_id` of the name. The file holds the number of vectors as a
+  `UInt32`, and then, for each one, its length in bytes as a `UInt32` and its bytes (see
+  [`_encode_docvec`](@ref)). A file is written once.
+
+They hold the index, and not the texts that were indexed. A project is opened by reading the
+document vectors, and a posting list is read when a query needs it (see [`LazyPostings`](@ref)).
 """
 struct InvertedIndexStore
-    db::RocksDB.DB
-    postings::RocksDB.ColumnFamily
-    docvecs::RocksDB.ColumnFamily
+    postings::Tree.Dir
+    docvecs::Tree.Dir
 end
 
 """
-    open_inverted_index_store(db::RocksDB.DB) -> InvertedIndexStore
+    open_inverted_index_store(dir::Tree.Dir) -> InvertedIndexStore
 
-Wraps `db`'s [`INVFILE_POSTINGS_CF`](@ref) and [`INVFILE_DOCVECS_CF`](@ref) column families (both
-of which must already be open on `db`) as a [`InvertedIndexStore`](@ref).
+The saved index of the text project in `dir`.
 """
-open_inverted_index_store(db::RocksDB.DB) =
-    InvertedIndexStore(db, db.column_families[INVFILE_POSTINGS_CF], db.column_families[INVFILE_DOCVECS_CF])
-
-_encode_ids(ids::AbstractVector{<:Integer}) = Vector{UInt8}(reinterpret(UInt8, Vector{UInt32}(ids)))
-_decode_ids(bytes::Vector{UInt8}) = Vector{UInt32}(reinterpret(UInt32, bytes))
+open_inverted_index_store(dir::Tree.Dir) = InvertedIndexStore(Tree.child(dir, "postings"), Tree.child(dir, "docvecs"))
 
 """
     _encode_docvec(v) -> Vector{UInt8}
@@ -616,7 +447,7 @@ function _decode_docvec(bytes::Vector{UInt8})
         return DocVec(Int(n), nzind, nzval)
     end
     tag == _DOCVEC_TAG_WEIGHT ||
-        corrupted_storage("unknown document-vector tag $(repr(tag)) in $(INVFILE_DOCVECS_CF)")
+        corrupted_storage("unknown document-vector tag $(repr(tag)) in a file of docvecs/")
     nzval = Vector{Float32}(undef, nnz)
     read!(io, nzval)
     SparseArrays.sparsevec(nzind, nzval, Int(n))
@@ -625,54 +456,58 @@ end
 """
     has_inverted_index(store::InvertedIndexStore) -> Bool
 
-Whether anything has ever been written to this store -- the question `open_project` asks to
-tell a project whose index is assembled from storage from one that has indexed nothing.
+Whether a block was ever written to this store. `open_project` asks it to tell a project whose
+index is assembled from storage from one that has indexed nothing.
 """
-function has_inverted_index(store::InvertedIndexStore)
-    for _ in RocksDB.DBIterator(store.db; cf=store.docvecs)
-        return true
-    end
-    return false
-end
+has_inverted_index(store::InvertedIndexStore) = Tree.exists(store.docvecs)
 
 """
     write_invfile_block!(store::InvertedIndexStore, base::Integer, docvecs, postings::Dict{UInt32,Vector{UInt32}})
 
-Persists one freshly indexed block: the `docvecs` of documents `base+1 … base+length(docvecs)`,
-and the *new* document ids each token in `postings` gained (already offset to global ids and
-ascending).
+Saves one indexed block: the `docvecs` of the documents `base+1 … base+length(docvecs)`, and
+the new document ids that each token of `postings` gained, which are global ids in ascending
+order.
 
-The posting half is a read-modify-write per touched token -- get the token's current list,
-append, put -- which is what makes an incremental `index!` possible at all: a block adds
-documents to the lists of the tokens it happens to contain, and nothing else in the index
-changes. The whole block goes in one `WriteBatch`, so a crash mid-block leaves the store at
-the previous block's boundary rather than half-updated.
+For each token it reads the list, appends the new ids and writes the list. A block changes
+only the lists of the tokens that it holds. The whole block is one batch: a process that stops
+in the middle leaves the store at the end of the block before.
 
-Appending is correct only because document ids grow monotonically: every id in this block is
-larger than every id already in any list, so appending preserves the ascending order the
-merge in `TextSearch.jl`'s search relies on.
+Appending is correct because the ids of the documents grow: every id of this block is larger
+than every id of a list, so the list stays in ascending order, which the search of
+`TextSearch.jl` needs.
 """
 function write_invfile_block!(store::InvertedIndexStore, base::Integer, docvecs, postings::Dict{UInt32,Vector{UInt32}})
-    b = RocksDB.WriteBatch()
-    _add_invfile_block!(b, store, base, docvecs, postings)
-    RocksDB.write!(store.db, b)
+    Tree.batch(store.docvecs) do b
+        _add_invfile_block!(b, store, base, docvecs, postings)
+    end
     return nothing
 end
 
 """
-    _add_invfile_block!(b::RocksDB.WriteBatch, store::InvertedIndexStore, base, docvecs, postings)
+    _add_invfile_block!(batch, store::InvertedIndexStore, base, docvecs, postings)
 
-The writes of [`write_invfile_block!`](@ref), added to `b` instead of written.
+The writes of [`write_invfile_block!`](@ref), added to `batch` instead of written.
 """
-function _add_invfile_block!(b::RocksDB.WriteBatch, store::InvertedIndexStore, base::Integer, docvecs,
+function _add_invfile_block!(b::RocksFS.Batch, store::InvertedIndexStore, base::Integer, docvecs,
                              postings::Dict{UInt32,Vector{UInt32}})
-    for (i, v) in enumerate(docvecs)
-        RocksDB.put!(b, _be_key(base + i), _encode_docvec(v); cf=store.docvecs)
+    vecs = docvecs isa AbstractVector ? docvecs : collect(docvecs)
+    n = length(vecs)
+    for sp in 1:DOCVECS_PER_FILE:n
+        ep = min(sp + DOCVECS_PER_FILE - 1, n)
+        io = IOBuffer()
+        write(io, UInt32(ep - sp + 1))
+        for i in sp:ep
+            bytes = _encode_docvec(vecs[i])
+            write(io, UInt32(length(bytes)))
+            write(io, bytes)
+        end
+        Tree.write!(b, store.docvecs, Tree.number_file(base + sp, "dv"), take!(io))
     end
     for (token, newids) in postings
-        raw = RocksDB.get(store.db, _be_key(token); cf=store.postings)
+        name = Tree.number_file(token, "u32")
+        raw = Tree.read_file(store.postings, name)
         merged = raw === nothing ? Vector{UInt32}(newids) : vcat(_decode_ids(raw), UInt32.(newids))
-        RocksDB.put!(b, _be_key(token), _encode_ids(merged); cf=store.postings)
+        Tree.write!(b, store.postings, name, _encode_ids(merged))
     end
     return b
 end
@@ -690,37 +525,48 @@ docvec_nnz(v) = length(v.nzind)
 """
     load_invfile_docvecs(store::InvertedIndexStore) -> Vector{DocVec}
 
-Every persisted document vector, in document-id order.
+Every saved document vector, in the order of the document ids.
 
-Kept resident, unlike the posting lists, and that asymmetry is the measured heart of this
-design rather than an accident. `TextSearch.jl` scores a candidate by reading its term vector
-(`bm25score(..., idx.db[docID])` in `onmatch!`), and the merge makes *every* document holding
-*any* query token a candidate -- so a query containing a frequent token turns a lazy `db` into
-one point read per document in the collection. Measured on 265k Gutenberg paragraphs
-(2026-09-11): 66.8 ms per query with the vectors resident, 1771.9 ms with them read on
-demand, for the same query and the same index. The posting lists, read once per query *term*,
-cost 1.8% (see [`LazyPostings`](@ref)).
+The vectors stay in memory, and the posting lists do not. `TextSearch.jl` scores a candidate
+by reading its vector (`bm25score(..., idx.db[docID])` in `onmatch!`), and every document that
+holds a token of the query is a candidate. So a query with a frequent token would read one
+vector from storage for each document of the collection. Measured on 2026-09-11 on 265,000
+paragraphs of Project Gutenberg, with the storage of that date: one query took 66.8 ms with
+the vectors in memory, and 1,771.9 ms with the vectors read when needed. The posting lists are
+read once for each term of a query, and they cost 1.8 % (see [`LazyPostings`](@ref)).
 
-Loading them back costs 0.76s for that corpus, against 20.4s to recompute the index from the
-raw objects.
+The files are read in the order of their names. A file that does not start at the document
+after the last one of the file before raises `CorruptedStorage`: a vector under the wrong id
+would change every score without an error.
 """
 function load_invfile_docvecs(store::InvertedIndexStore)
-    ids = Int[]
-    out = nothing
-    for (k, v) in RocksDB.DBIterator(store.db; cf=store.docvecs)
-        d = _decode_docvec(v)
-        # The element type follows the first value's tag rather than being passed in: the store
-        # says what it holds, so a project cannot be reassembled under the wrong backend by
-        # mistake -- the index it builds would simply not accept the vectors.
-        out === nothing && (out = Vector{typeof(d)}())
-        push!(ids, Int(_decode_be_key(k)))
-        push!(out, d)
+    out = Ref{Any}(nothing)
+    next = Ref(1)
+    Tree.each_file(store.docvecs) do name, bytes
+        first_id = Tree.parse_number_file(name, "dv")
+        first_id == next[] || corrupted_storage("the file docvecs/", name, " starts at document ", first_id,
+            ", and the files before it end at document ", next[] - 1)
+        decoded = _decode_docvec_file(bytes)
+        # The element type follows the tag of the first value: the store says what it holds, so
+        # a project is not assembled with the vectors of another backend.
+        out[] === nothing ? (out[] = decoded) : append!(out[], decoded)
+        next[] += length(decoded)
     end
-    out === nothing && return DocVec[]
-    # Placed by the id in the key, not by the order the iteration produced them. Those agree
-    # under big-endian keys, and a document vector filed under the wrong id would corrupt every
-    # score rather than fail -- see [`load_object_blocks`](@ref) for the same reasoning.
-    issorted(ids) ? out : out[sortperm(ids)]
+    return out[] === nothing ? DocVec[] : out[]
+end
+
+# The vectors of one file of `docvecs/`.
+function _decode_docvec_file(bytes::Vector{UInt8})
+    io = IOBuffer(bytes)
+    n = Int(read(io, UInt32))
+    n >= 1 || corrupted_storage("a file of docvecs/ holds no document vector")
+    first = _decode_docvec(read(io, read(io, UInt32)))
+    out = Vector{typeof(first)}(undef, n)
+    out[1] = first
+    for i in 2:n
+        out[i] = _decode_docvec(read(io, read(io, UInt32)))
+    end
+    return out
 end
 
 # ---------------------------------------------------------
@@ -728,37 +574,22 @@ end
 # ---------------------------------------------------------
 
 """
-    PARTITION_TABLE_CF
-    PARTITION_MEMBERS_CF
-    PARTITION_POSTINGS_CF
-
-The three column families of a partition follower (CHANGELOG.md §5.9, §5.11). A *partition* is the
-set of items of the leader that have a given key.
-
-- `PARTITION_TABLE_CF`: key the partition name (UTF-8), value its number (`UInt32`) and the
-  number of items appended to it (`Int64`). Numbers start at 1, are assigned in the order the
-  names first appear, and are never reused.
-- `PARTITION_MEMBERS_CF`: key an item's `_id` (big-endian), value the numbers of its
-  partitions. An item without a key has no entry.
-- `PARTITION_POSTINGS_CF`: key `[partition number][token id]`, both big-endian, value the
-  ascending ids of the documents of that partition that hold the token, for a text leader. The
-  encoding is the one of [`INVFILE_POSTINGS_CF`](@ref). The lists of one partition are
-  contiguous. A dense leader leaves it empty: its partitions are scanned.
-"""
-const PARTITION_TABLE_CF = "partition_table"
-
-"See [`PARTITION_TABLE_CF`](@ref)."
-const PARTITION_MEMBERS_CF = "partition_members"
-
-"See [`PARTITION_TABLE_CF`](@ref)."
-const PARTITION_POSTINGS_CF = "partition_postings"
-
-"""
     PartitionStore
 
-The partitions of one partition follower: its three column families, the partition table held
-in memory, and one cache of decoded partition lists for every [`PartitionPostings`](@ref) built
-from it.
+The partitions of one partition follower (CHANGELOG.md §5.9, §5.11): its three directories, the
+partition table held in memory, and one cache of decoded partition lists for every
+[`PartitionPostings`](@ref) built from it. A partition is the set of items of the leader that
+have a given key. The directories are under the directory of the follower:
+
+- `table/<name>.part`: one file for each partition, named by its escaped name
+  (`Tree.escape_name`) and the extension `.part`. It holds the number of the partition (`UInt32`), the number of items
+  appended to it (`Int64`), and the name as it is. Numbers start at 1, are assigned in the
+  order in which the names first appear, and are never reused.
+- `members/<_id>.u32`: the numbers of the partitions of an item. An item without a key has no
+  file.
+- `postings/<partition>/<token>.u32`: the ascending ids of the documents of the partition that
+  hold the token, for a text leader, as `UInt32`. A dense leader has no such files: its
+  partitions are scanned.
 
 `field` is a label of the key source of the follower. `names[i]` is the name of partition
 `i`, `numbers` maps a name back to it, and `counts[i]` is the number of items appended to
@@ -769,10 +600,9 @@ The cache follows the rule of [`LazyPostings`](@ref): a read never evicts, and
 [`trim_partition_cache!`](@ref) runs only after a query has resolved.
 """
 mutable struct PartitionStore
-    db::RocksDB.DB
-    table::RocksDB.ColumnFamily
-    members::RocksDB.ColumnFamily
-    postings::RocksDB.ColumnFamily
+    table::Tree.Dir
+    members::Tree.Dir
+    postings::Tree.Dir
     field::String
     numbers::Dict{String,UInt32}
     names::Vector{String}
@@ -784,39 +614,41 @@ mutable struct PartitionStore
     baselists::Int
 end
 
-_encode_table_row(number::UInt32, count::Integer) =
-    vcat(Vector{UInt8}(reinterpret(UInt8, [number])), Vector{UInt8}(reinterpret(UInt8, [Int64(count)])))
+_encode_table_row(number::UInt32, count::Integer, name::AbstractString) =
+    vcat(Vector{UInt8}(reinterpret(UInt8, [number])), Vector{UInt8}(reinterpret(UInt8, [Int64(count)])),
+         Vector{UInt8}(codeunits(String(name))))
 
 # The cache key of a partition list: the partition number in the high half, the token in the
 # low one. Both are `UInt32`, so the pair is one integer and the cache is one flat `Dict`.
 _partition_cache_key(number::Integer, token::Integer) = (UInt64(number) << 32) | UInt64(UInt32(token))
 
-_partition_postings_key(number::Integer, token::Integer) = vcat(_be_key(number), _be_key(token))
+# The directory of the lists of one partition, and the name of the list of a token in it.
+_partition_postings_dir(store::PartitionStore, number::Integer) = Tree.child(store.postings, Tree.number_name(number))
 
 """
-    open_partition_store(db::RocksDB.DB, field::String, maxlists::Integer, baselists::Integer) -> PartitionStore
+    open_partition_store(dir::Tree.Dir, field::String, maxlists::Integer, baselists::Integer) -> PartitionStore
 
-The partitions of the follower whose RocksDB connection is `db`, with the label `field`. Reads
-the partition table into memory. `maxlists` and `baselists` bound the cache of partition
-lists, as for [`LazyPostings`](@ref).
+The partitions of the follower in `dir`, with the label `field`. Reads the partition table into
+memory. `maxlists` and `baselists` bound the cache of partition lists, as for
+[`LazyPostings`](@ref).
 """
-function open_partition_store(db::RocksDB.DB, field::String, maxlists::Integer, baselists::Integer)
+function open_partition_store(dir::Tree.Dir, field::String, maxlists::Integer, baselists::Integer)
     baselists <= maxlists ||
         invalid_option(:postings_cache_base, "the posting cache's base size ($baselists) cannot exceed its maximum ($maxlists)")
-    table = db.column_families[PARTITION_TABLE_CF]
+    table = Tree.child(dir, "table")
     rows = Tuple{UInt32,String,Int}[]
-    for (k, v) in RocksDB.DBIterator(db; cf=table)
-        length(v) == 12 ||
-            corrupted_storage("a row of $(PARTITION_TABLE_CF) holds $(length(v)) bytes; it should hold 12")
+    Tree.each_file(table) do _, v
+        length(v) >= 12 ||
+            corrupted_storage("a file of table/ of a partition follower holds $(length(v)) bytes; it holds at least 12")
         number = reinterpret(UInt32, v[1:4])[1]
         count = Int(reinterpret(Int64, v[5:12])[1])
-        push!(rows, (number, String(copy(k)), count))
+        push!(rows, (number, String(v[13:end]), count))
     end
     sort!(rows)
     all(i -> rows[i][1] == i, eachindex(rows)) ||
-        corrupted_storage("the partition numbers in $(PARTITION_TABLE_CF) are not 1 to $(length(rows))")
+        corrupted_storage("the partition numbers in table/ of a partition follower are not 1 to $(length(rows))")
     names = String[r[2] for r in rows]
-    PartitionStore(db, table, db.column_families[PARTITION_MEMBERS_CF], db.column_families[PARTITION_POSTINGS_CF],
+    PartitionStore(table, Tree.child(dir, "members"), Tree.child(dir, "postings"),
                    field, Dict{String,UInt32}(n => UInt32(i) for (i, n) in enumerate(names)), names,
                    Int[r[3] for r in rows], Dict{UInt64,Vector{UInt32}}(), Dict{UInt64,Int}(),
                    Threads.ReentrantLock(), Int(maxlists), Int(baselists))
@@ -841,8 +673,8 @@ partition_counts(store::PartitionStore) = lock(() -> copy(store.counts), store.l
 
 Records the partitions of the items `first_id`, `first_id + 1`, ...: `values[i]` holds the
 partition names of item `first_id + i - 1`, possibly none. Adds the names the table does not
-hold yet, writes [`PARTITION_MEMBERS_CF`](@ref) and the counts in one `WriteBatch`, and returns
-the partition numbers of each item.
+hold yet, writes the files of `members/` and the counts in one batch, and returns the partition
+numbers of each item.
 
 The table in memory changes only after the batch is written, so a failed write leaves the
 store as it was.
@@ -853,29 +685,29 @@ function assign_partitions!(store::PartitionStore, first_id::Integer, values::Ab
         provisional = Dict{String,UInt32}()
         delta = Dict{UInt32,Int}()
         numbers_of = Vector{Vector{UInt32}}(undef, length(values))
-        b = RocksDB.WriteBatch()
-        for (i, names) in enumerate(values)
-            nums = UInt32[]
-            for name in names
-                num = get(store.numbers, name, get(provisional, name, UInt32(0)))
-                if num == 0
-                    push!(newnames, name)
-                    num = UInt32(length(store.names) + length(newnames))
-                    provisional[name] = num
+        Tree.batch(store.table) do b
+            for (i, names) in enumerate(values)
+                nums = UInt32[]
+                for name in names
+                    num = get(store.numbers, name, get(provisional, name, UInt32(0)))
+                    if num == 0
+                        push!(newnames, name)
+                        num = UInt32(length(store.names) + length(newnames))
+                        provisional[name] = num
+                    end
+                    delta[num] = get(delta, num, 0) + 1
+                    push!(nums, num)
                 end
-                delta[num] = get(delta, num, 0) + 1
-                push!(nums, num)
+                numbers_of[i] = nums
+                isempty(nums) || Tree.write!(b, store.members, Tree.number_file(first_id + i - 1, "u32"), _encode_ids(nums))
             end
-            numbers_of[i] = nums
-            isempty(nums) || RocksDB.put!(b, _be_key(first_id + i - 1), _encode_ids(nums); cf=store.members)
+            nold = length(store.names)
+            for (num, d) in delta
+                name = num <= nold ? store.names[num] : newnames[num - nold]
+                count = (num <= nold ? store.counts[num] : 0) + d
+                Tree.write!(b, store.table, string(Tree.escape_name(name), ".part"), _encode_table_row(num, count, name))
+            end
         end
-        nold = length(store.names)
-        for (num, d) in delta
-            name = num <= nold ? store.names[num] : newnames[num - nold]
-            count = (num <= nold ? store.counts[num] : 0) + d
-            RocksDB.put!(b, Vector{UInt8}(codeunits(name)), _encode_table_row(num, count); cf=store.table)
-        end
-        RocksDB.write!(store.db, b)
         append!(store.names, newnames)
         append!(store.counts, zeros(Int, length(newnames)))
         merge!(store.numbers, provisional)
@@ -893,7 +725,7 @@ The partition numbers of each item in `ids`, empty for an item without a key.
 """
 function _load_members(store::PartitionStore, ids::AbstractUnitRange)
     map(ids) do id
-        raw = RocksDB.get(store.db, _be_key(id); cf=store.members)
+        raw = Tree.read_file(store.members, Tree.number_file(id, "u32"))
         raw === nothing ? UInt32[] : _decode_ids(raw)
     end
 end
@@ -902,15 +734,15 @@ end
     load_partition_membership(store::PartitionStore, maxid::Integer) -> Dict{UInt32,Vector{UInt32}}
 
 The members of each partition among the items `1:maxid`, by partition number, each list
-ascending. Reads [`PARTITION_MEMBERS_CF`](@ref) once, in key order, which is `_id` order because
-the keys are big-endian. Used to rebuild the partitions of a dense leader when the follower is opened.
+ascending. Reads the files of `members/` once, in the order of their names, which is the order
+of the `_id`. Used to rebuild the partitions of a dense leader when the follower is opened.
 """
 function load_partition_membership(store::PartitionStore, maxid::Integer)
     out = Dict{UInt32,Vector{UInt32}}()
-    for (k, v) in RocksDB.DBIterator(store.db; cf=store.members)
-        id = _decode_be_key(k)
-        id > maxid && break
-        for num in _decode_ids(copy(v))
+    Tree.each_file(store.members) do name, v
+        id = Tree.parse_number_file(name, "u32")
+        id > maxid && return nothing
+        for num in _decode_ids(v)
             push!(get!(Vector{UInt32}, out, num), UInt32(id))
         end
     end
@@ -920,8 +752,7 @@ end
 """
     assign_new_partitions!(store::PartitionStore, first_id::Integer, values::AbstractVector) -> Vector{Vector{UInt32}}
 
-[`assign_partitions!`](@ref) for the items that have no entry in [`PARTITION_MEMBERS_CF`](@ref)
-yet. An item that has one keeps it, its count is not added again, and its numbers are returned
+[`assign_partitions!`](@ref) for the items that have no file in `members/` yet. An item that has one keeps it, its count is not added again, and its numbers are returned
 as they are stored. A partition follower repeats a block after an interruption (CHANGELOG.md §5.11),
 and this makes the repetition leave the table and the counts as they were.
 """
@@ -936,24 +767,25 @@ end
     append_partition_postings!(store::PartitionStore, lists::Dict{UInt64,Vector{UInt32}}) -> Int
 
 Appends to each partition list the ascending ids in `lists`, keyed by
-`_partition_cache_key(number, token)`, in one `WriteBatch`, and drops those lists from the
+`_partition_cache_key(number, token)`, in one batch, and drops those lists from the
 cache. An id that is not larger than the last id of the stored list is skipped, so appending the
 same ids twice leaves the list as it was. Returns the number of ids written.
 """
 function append_partition_postings!(store::PartitionStore, lists::Dict{UInt64,Vector{UInt32}})
-    b = RocksDB.WriteBatch()
     total = 0
-    for (ck, ids) in lists
-        key = _partition_postings_key(ck >> 32, ck & 0xffffffff)
-        raw = RocksDB.get(store.db, key; cf=store.postings)
-        old = raw === nothing ? UInt32[] : _decode_ids(raw)
-        last_id = isempty(old) ? UInt32(0) : old[end]
-        fresh = UInt32[id for id in ids if id > last_id]
-        isempty(fresh) && continue
-        RocksDB.put!(b, key, _encode_ids(vcat(old, fresh)); cf=store.postings)
-        total += length(fresh)
+    Tree.batch(store.postings) do b
+        for (ck, ids) in lists
+            dir = _partition_postings_dir(store, ck >> 32)
+            name = Tree.number_file(ck & 0xffffffff, "u32")
+            raw = Tree.read_file(dir, name)
+            old = raw === nothing ? UInt32[] : _decode_ids(raw)
+            last_id = isempty(old) ? UInt32(0) : old[end]
+            fresh = UInt32[id for id in ids if id > last_id]
+            isempty(fresh) && continue
+            Tree.write!(b, dir, name, _encode_ids(vcat(old, fresh)))
+            total += length(fresh)
+        end
     end
-    RocksDB.write!(store.db, b)
     lock(store.lk) do
         for ck in keys(lists)
             delete!(store.cache, ck)
@@ -967,8 +799,8 @@ end
     PartitionPostings(store::PartitionStore, number::UInt32, vocsize::Int)
 
 The posting lists of partition `number`, as an `AbstractAdjList{UInt32}` that a text index
-can be built around in place of its global lists. It reads `[number][token]` from
-[`PARTITION_POSTINGS_CF`](@ref) on demand, through the store's cache.
+can be built around in place of its global lists. It reads `postings/<number>/<token>.u32` of the
+follower on demand, through the store's cache.
 
 A search over it evaluates only the documents of the partition. Each document gets the score
 the global index gives it, because the index built around these lists keeps the global
@@ -989,7 +821,7 @@ function SimilaritySearch.neighbors(a::PartitionPostings, i)
         cached
     end
     hit === nothing || return hit
-    raw = RocksDB.get(store.db, _partition_postings_key(a.number, i); cf=store.postings)
+    raw = Tree.read_file(_partition_postings_dir(store, a.number), Tree.number_file(i, "u32"))
     ids = raw === nothing ? UInt32[] : _decode_ids(raw)
     lock(store.lk) do
         store.cache[ck] = ids
@@ -1035,8 +867,8 @@ end
 """
     LazyPostings(store::InvertedIndexStore, vocsize::Int, maxlists::Int, baselists::Int, with_block)
 
-A `BM25InvertedFile`'s posting lists, read from RocksDB on demand instead of held in memory,
-with a bounded cache in front.
+The posting lists of a text index, read from the files `postings/<token>.u32` of the project on
+demand instead of held in memory, with a bounded cache in front.
 
 This is the extension point `SimilaritySearch.jl` documents: an `AbstractAdjList{UInt32}`
 needs only `neighbors`/`neighbors_length`/`eachindex`, so the search code neither knows nor
@@ -1066,9 +898,9 @@ re-reading and re-decoding, and that cost tracks the number of lookups, not thei
 # Writing a block with the records of its documents
 
 `with_block` is `nothing` or a function `(batch, base, n) -> nothing`. `persist_block!` calls it
-with the `WriteBatch` that holds a block of `n` documents after document `base`, before it
-writes the batch. The handle of a text project uses it to add the records of those documents,
-so that the block and its records are written together or not at all (PLAN.md §5.18).
+with the batch that holds a block of `n` documents after document `base`, before the batch is
+written. The handle of a text project uses it to add the records of those documents,
+so that the block and its records are written together or not at all (CHANGELOG.md §5.18).
 """
 mutable struct LazyPostings <: SimilaritySearch.AbstractAdjList{UInt32}
     store::InvertedIndexStore
@@ -1098,7 +930,7 @@ function SimilaritySearch.neighbors(a::LazyPostings, i)
     end
     hit === nothing || return hit
 
-    raw = RocksDB.get(a.store.db, _be_key(token); cf=a.store.postings)
+    raw = Tree.read_file(a.store.postings, Tree.number_file(token, "u32"))
     ids = raw === nothing ? UInt32[] : _decode_ids(raw)
     lock(a.lk) do
         a.cache[token] = ids
@@ -1145,12 +977,12 @@ end
 
 # The two hooks `IndexEngine` leaves open for an adjacency list that lives somewhere other than
 # memory (see its `persist_block!`/`maybe_trim_cache!`): this module is loaded after that one
-# precisely so it can add these methods without `IndexEngine` ever naming RocksDB.
+# so that it adds these methods and `IndexEngine` never names the storage.
 function IndexEngine.persist_block!(a::LazyPostings, base::Int, docvecs, postings::Dict{UInt32,Vector{UInt32}})
-    b = RocksDB.WriteBatch()
-    _add_invfile_block!(b, a.store, base, docvecs, postings)
-    a.with_block === nothing || a.with_block(b, base, length(docvecs))
-    RocksDB.write!(a.store.db, b)
+    Tree.batch(a.store.postings) do b
+        _add_invfile_block!(b, a.store, base, docvecs, postings)
+        a.with_block === nothing || a.with_block(b, base, length(docvecs))
+    end
     invalidate_postings!(a, keys(postings))
     return nothing
 end

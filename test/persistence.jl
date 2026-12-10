@@ -108,7 +108,7 @@ end
             for chunk in Iterators.partition(dense_items(items), 10)
                 append_items!(h, collect(chunk))
             end
-            path = joinpath(workdir, name, "dense_vectors.mmapdb")
+            path = mapped_file(workdir, name, "dense_vectors.mmapdb")
             @test isfile(path)
             before = [(r._id, r.distance) for r in search(h, q, 5)]
             @test length(before) == 5
@@ -235,22 +235,6 @@ end
     end
 end
 
-@testset "integer storage keys sort the way their numbers do" begin
-    P = SimilaritySearchEngine.Persistence
-    S = SimilaritySearchEngine.Schema
-    ids = [1, 2, 255, 256, 257, 1000, 65535, 65536, 2^20]
-    keys = [P._be_key(i) for i in ids]
-    @test [Int(P._decode_be_key(k)) for k in keys] == ids
-    # One encoding for the whole package: the metadata column families key their records
-    # the same way the index does (they used to differ, little-endian against big-endian).
-    @test keys == [S.be_key(i) for i in ids]
-    @test [SimilaritySearchEngine.Project._id_key(Int32(i)) for i in ids] == keys
-    # RocksDB compares keys bytewise, so the encoding is what decides iteration order. This
-    # is the property the loaders used to depend on implicitly (and that a little-endian
-    # key silently breaks past 255 -- [65536, 256, 1, 257, ...] rather than sorted).
-    @test sortperm(keys) == sortperm(ids)
-end
-
 @testset "documents past the first 256 keep their identity across a reopen" begin
     mktempworkdir() do workdir
         # 300 documents on purpose: a one-byte id is where a key-encoding mistake hides, and
@@ -278,39 +262,5 @@ end
         end
         @test [it.doc_id for it in fetch_items(h2, [256, 257])] == ["w256", "w257"]
         close_project!(h2)
-    end
-end
-
-@testset "the records of a dump bundle are JSON lines" begin
-    # CHANGELOG.md §5.16, phase 9c: `dataset.jsonl` replaced `dataset.avro` on 2026-11-23.
-    P = SimilaritySearchEngine.Persistence
-    mktempdir() do dir
-        path = joinpath(dir, "dataset.jsonl")
-        records = [P.DumpRecord(Int32(1), "d1", ["gato", "título=línea \"uno\"\nsegunda"], false),
-                   P.DumpRecord(Int32(2), nothing, String[], true)]
-        P.write_dump_records(path, records)
-        lines = readlines(path)
-        @test length(lines) == 2
-        # Each line is a JSON object.
-        @test JSON.parse(lines[1]).keywords == ["gato", "título=línea \"uno\"\nsegunda"]
-        @test JSON.parse(lines[2]).doc_id === nothing && JSON.parse(lines[2]).deleted === true
-
-        back = P.read_dump_records(path)
-        @test [r._id for r in back] == Int32[1, 2] && back[2].doc_id === nothing
-        @test back[1].keywords == records[1].keywords && back[2].deleted && !back[1].deleted
-
-        # A line edited by hand, and a blank line.
-        write(path, """{"_id":1,"doc_id":"d1","keywords":["a"]}\n\n""")
-        edited = only(P.read_dump_records(path))
-        @test edited.doc_id == "d1" && edited.keywords == ["a"] && !edited.deleted
-
-        # An empty project writes an empty file, which reads as no records.
-        P.write_dump_records(path, P.DumpRecord[])
-        @test filesize(path) == 0 && isempty(P.read_dump_records(path))
-
-        for bad in ("not json", """{"doc_id":"x"}""", "[1, 2]", """{"_id":1,"meta":{"year":1999}}""")
-            write(path, bad * "\n")
-            @test_throws InvalidOption P.read_dump_records(path)
-        end
     end
 end

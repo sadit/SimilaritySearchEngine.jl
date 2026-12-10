@@ -9,6 +9,9 @@
 /docs/build/
 /docs/Manifest.toml
 
+# The environment of the storage benchmark is resolved by whoever runs it.
+/benchmarks/Manifest.toml
+
 # Quarto site build output/cache (manual/ -- description, architecture, tutorial)
 #
 # `manual/docs/` is deliberately NOT ignored, unlike every other build product here. The

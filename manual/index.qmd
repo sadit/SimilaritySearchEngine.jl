@@ -11,7 +11,7 @@ released together. The division between them is the following:
 | :--- | :--- | :--- |
 | location | the repository root | `server/` |
 | function | an embedded, in-process library: storage, indexing and search | a REST API, two command lines, and an asynchronous job queue |
-| defined concepts | RocksDB column families, inverted files, proximity graphs | HTTP status codes, exit codes, job spools |
+| defined concepts | a tree of `RocksDB.RocksFS`, inverted files, proximity graphs | HTTP status codes, exit codes, job spools |
 | undefined concepts | HTTP, processes | index construction and storage |
 
 Storage, indexing and search are implemented in the engine. The server calls the engine's
@@ -84,7 +84,7 @@ of the README lists what to change in a program written for 0.2.
 
 ## Engine functionality
 
-- **Project lifecycle**: `create_project`, `open_project` and `close_project!` manage the on-disk RocksDB directory and the associated search engine.
+- **Project lifecycle**: `create_project`, `open_project`, `close_project!` and `delete_project!` manage a project and its search engine. A project is a directory of a tree of `RocksDB.RocksFS`, which is one RocksDB database whose keys are paths. In a tree, the name of a file has an extension and the name of a directory has no dot (RocksDB.jl 1.2). `create_project(workdir, dataset, spec)` opens a tree for one project. `create_project(fs, dir, spec)` puts the project in a directory of a tree that the caller opened, which can hold many projects and the files of the caller.
 - **Project specifications**: `create_project` takes one value that describes the project (issue #2):
   - What it holds: `DenseVectors`, `SparseVectors` or `TextDocuments`.
   - Its index: `Graph` or `Exhaustive` for dense vectors, `BM25` or `VectorSpace` for text.
@@ -109,7 +109,7 @@ of the README lists what to change in a program written for 0.2.
 - **Logical deletion**: `delete_item!` marks a document as deleted without modifying the index. Queries return such candidates with an explicit `deleted` field.
 - **Recall calibration**: `calibrate!` optimizes the beam search parameters for a set of target recall values, which `minrecall` then selects. It reports the recall each configuration reaches on queries that took no part in the tuning, with a bootstrap interval. `SearchStats` reports the number of distance computations a query performed.
 - **Operations over an entire collection**: in-process execution of all-pairs nearest neighbors (`allknn`), center selection (`fft`), closest pairs (`closestpairs`), and closest pairs between two collections (`bichromatic_kclosestpairs`).
-- **Persistence**: RocksDB column families for the records of the items and for the index structures, and memory-mapped files for dense vectors (`dense_vectors.mmapdb`).
+- **Persistence**: the directory of a project in its tree holds the records of the items and the index structures, and memory-mapped files outside the tree hold the dense vectors (`dense_vectors.mmapdb`). The [architecture guide](architecture.qmd#persistence-architecture) has the layout.
 - **Typed errors**: a failure raised by the engine is an `EngineError` in one of four categories (`InvalidRequest`, `NotFound`, `ConflictingState`, `StorageFailure`), so that a caller can act on a failure without interpreting its message.
 
 ## Server functionality

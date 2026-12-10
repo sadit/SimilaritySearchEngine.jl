@@ -13,9 +13,10 @@ using SimilaritySearchEngine: Errors, Schema, Project, IndexEngine, Persistence
 # deployment writes its own redirect at the branch root, which is where the manual's landing
 # page lives now. publish-docs.sh is the one publishing path.
 makedocs(;
-    modules=[SimilaritySearchEngine, Errors, Schema, Project, IndexEngine, Persistence,
+    modules=[SimilaritySearchEngine, Errors, Schema, SimilaritySearchEngine.Tree, Project, IndexEngine, Persistence,
              SimilaritySearchServer, SimilaritySearchServer.Server, SimilaritySearchServer.Jobs,
              SimilaritySearchServer.Executors, SimilaritySearchServer.Telemetry,
+             SimilaritySearchServer.DatasetTree,
              SimilaritySearchClient],
     authors="Eric S. Tellez",
     # A `Remotes.Remote`, not the equivalent URL template. Both produce the same "Edit on

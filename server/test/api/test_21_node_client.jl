@@ -2,7 +2,7 @@ using Test
 using HTTP
 using JSON
 
-# The Node.js client (node/, PLAN.md §5.17) against the suite's server. The tests are TypeScript, in
+# The Node.js client (node/, CHANGELOG.md §5.17) against the suite's server. The tests are TypeScript, in
 # node/test/server.test.ts. This file builds the client, runs that file with `node --test`, and
 # reads the counts that the TAP reporter prints.
 #

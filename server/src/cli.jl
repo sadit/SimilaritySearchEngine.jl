@@ -316,9 +316,6 @@ function build_settings()
         "--workdir"
             help = "Working directory for the database"
             default = "data"
-        "--rebuild-followers"
-            help = "Also build every follower of the dataset again. Without it, the followers stay attached and stale until follower-rebuild"
-            action = :store_true
     end
 
     @add_arg_table! s["dump"] begin

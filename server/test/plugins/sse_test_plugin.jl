@@ -38,8 +38,8 @@ mutable struct KeyCountsState
     items::Dict{Int,Vector{String}}
 end
 
-SSE.create_follower_state(spec::KeyCounts, leader, store, db) = KeyCountsState(store, spec.min_count, Dict{Int,Vector{String}}())
-SSE.open_follower_state(spec::KeyCounts, leader, store, db) =
+SSE.create_follower_state(spec::KeyCounts, leader, store, dir) = KeyCountsState(store, spec.min_count, Dict{Int,Vector{String}}())
+SSE.open_follower_state(spec::KeyCounts, leader, store, dir) =
     KeyCountsState(store, spec.min_count, SSE.Persistence.load_field(store, :key_counts_items, Dict{Int,Vector{String}}()))
 
 function SSE.process_items!(st::KeyCountsState, leader, ids, keys)

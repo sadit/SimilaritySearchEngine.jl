@@ -62,7 +62,7 @@ using JSON
     @test desc_lex.vocab.vocsize > 0
     @test desc_lex.vocab.trainsize == 724
     @test length(desc_lex.vocab.top_tokens) > 0
-    # The report has the counters of the queries. A text dataset keeps no text (PLAN.md §5.18),
+    # The report has the counters of the queries. A text dataset keeps no text (CHANGELOG.md §5.18),
     # so `describe` measures no documents.
     @test desc_lex.vocab.queries == 0 && desc_lex.vocab.query_oov_rate == 0.0
     @test !any(k -> startswith(String(k), "live_") || startswith(String(k), "texts_"), keys(desc_lex.vocab))

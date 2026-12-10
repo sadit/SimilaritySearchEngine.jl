@@ -4,7 +4,8 @@ using HTTP
 using Oxygen
 using JSON
 using Dates
-using RocksDB
+import TOML
+import RocksDB.RocksFS
 # The two base libraries, module-only: every name this file takes from them is written
 # `SimilaritySearch.X`/`TextSearch.X`, for the same reason `SSE` is qualified below -- a
 # reader can see which package owns a type without knowing what 153 and 149 exported names
@@ -21,6 +22,7 @@ using ..Jobs
 using ..Executors
 using ..Persistence
 using ..Telemetry
+using ..DatasetTree
 
 # The engine's *public* surface, qualified rather than `using`-ed: `search`, `index!` and
 # `append_items!` are exported by SimilaritySearch too, and a bare import would make every
@@ -321,7 +323,7 @@ end
 Runs the handler of a route. Every `/api/v1` route is registered through this function in
 `run_server`.
 
-The server has no authentication (PLAN.md §5.18): it answers every request that reaches its
+The server has no authentication (CHANGELOG.md §5.18): it answers every request that reaches its
 port. It is meant to listen on `127.0.0.1`, behind an application or a reverse proxy that
 decides who can call it. Until version 0.3.0 this function was `_guard`, which checked the
 token of the request and its permission.
@@ -366,9 +368,9 @@ Prometheus text-format metrics (CHANGELOG.md §5.8), limited to what's actually 
 today: dataset/job counts and per-loaded-dataset doc/tombstone counts. `op_log`-derived
 counters (`distance_evaluations_total`, `query_latency_seconds`) are still omitted here —
 `Telemetry.log_operation` is now wired into `search`/`ftsearch`/`append`/`delete` (see
-`_run_search`/`handle_append`/`handle_delete_item`), so `cf_op_log` has real data to
+`_run_search`/`handle_append`/`handle_delete_item`), so the operation log has real data to
 aggregate, but scraping/summarizing it into Prometheus counters (across however many
-loaded datasets, without re-scanning the whole CF on every `/metrics` poll) is its own
+loaded datasets, without re-scanning the whole log on every `/metrics` poll) is its own
 separate design question, not attempted in this pass.
 """
 function handle_metrics(req::HTTP.Request, app::AppState)
@@ -425,14 +427,27 @@ end
 # ==========================================
 
 """
-    descriptor_path(app, id) -> String
+    stored_descriptor(app, id) -> Union{Dict{String,Any}, Nothing}
 
-Path of the `descriptor.json` of a dataset. It holds `index_kind`, `distance`, `created_at`,
-`edit_correction` and `max_k`, written at creation. `GET /api/v1/datasets` and
-`GET /api/v1/datasets/{id}` read it to list a dataset that is not in `app.handles`.
-`reload_datasets!` reads it to reopen each dataset when the server starts.
+The descriptor of a dataset: the file `/descriptor.json` of its tree (PLAN.md §5.19, see
+`DatasetTree`). It holds `index_kind`, `distance`, `created_at`, `edit_correction` and `max_k`,
+written at creation, and the calibration. A loaded dataset is read through the tree of its
+handle. A dataset that is not loaded is read with a read-only open of its tree, which
+`GET /api/v1/datasets`, `GET /api/v1/datasets/{id}` and `reload_datasets!` need. `nothing` when
+`id` is not a dataset, or when its tree has no descriptor.
 """
-descriptor_path(app::AppState, id::String) = joinpath(app.workdir, "datasets", id, "descriptor.json")
+function stored_descriptor(app::AppState, id::String)
+    handle = lock(() -> get(app.handles, id, nothing), app.lock)
+    if handle !== nothing
+        try
+            return read_descriptor(tree_of(handle))
+        catch e
+            # The handle was closed after it was taken: the dataset is read as one that is not loaded.
+            e isa RocksFS.FSError || rethrow()
+        end
+    end
+    return read_descriptor(datasets_root(app), id)
+end
 
 """
 The dataset fields of the join groups, removed on 2026-11-10 (CHANGELOG.md §0, item 11).
@@ -444,7 +459,7 @@ const REMOVED_DATASET_FIELDS = ("join_group", "holds_metadata", "key")
 """
     REMOVED_FIELDS
 
-The request fields that version 0.3.0 removed (PLAN.md §5.18), each with what replaces it. A
+The request fields that version 0.3.0 removed (CHANGELOG.md §5.18), each with what replaces it. A
 request that sends one of them is refused with a `400` of the kind `InvalidOption`, as any field
 that a route does not read ([`check_fields`](@ref)). The message of a removed field says what
 replaces it, so that a caller of an earlier version sees the change.
@@ -580,23 +595,25 @@ function handle_create_dataset(req::HTTP.Request, app::AppState)
         return engine_error_response(e)
     end
 
+    # A dataset is created once. The engine refuses a directory that holds a project (PLAN.md
+    # §5.19), and a loaded dataset is refused here in the same way: its tree is open, and its
+    # descriptor is not written again.
     try
         lock(app.lock) do
-            haskey(app.handles, id) && return
-            app.handles[id] = SSE.create_project(datasets_root(app), id, spec;
+            haskey(app.handles, id) && SSE.Errors.invalid_option(:id, "the dataset '", id, "' exists, and a dataset is ",
+                "created once. Delete it first with DELETE /api/v1/datasets/", id, ", or use another id")
+            handle = SSE.create_project(datasets_root(app), id, spec;
                 runtime=SSE.Runtime(maxbatches=app.batch_cap, edit_correction=edit_correction))
+            write_descriptor!(tree_of(handle), Dict(
+                "id" => id, "index_kind" => index_type, "distance" => distance, "created_at" => string(now(UTC)),
+                "edit_correction" => edit_correction, "max_k" => max_k))
+            app.handles[id] = handle
             app.max_k[id] = max_k
         end
     catch e
         e isa SSE.EngineError || rethrow()
         return engine_error_response(e)
     end
-
-    descriptor = Dict(
-        "id" => id, "index_kind" => index_type, "distance" => distance, "created_at" => string(now(UTC)),
-        "edit_correction" => edit_correction, "max_k" => max_k
-    )
-    write(descriptor_path(app, id), JSON.json(descriptor))
 
     return json_response(201, Dict("status" => "created", "id" => id))
 end
@@ -608,13 +625,11 @@ Reopens exactly one dataset from disk into `app.handles`, unconditionally
 (overwriting any existing entry for `id`) -- the shared piece both `reload_datasets!`
 (cold-start, every dataset, skip-if-already-loaded) and `handle_reload_dataset`
 (one dataset, on purpose, always overwrite) build on. Returns `false` without touching
-`app` if `id` has no `descriptor.json` (not a real dataset directory).
+`app` if `id` has no descriptor (it is not a dataset of the server).
 """
 function _reload_one_dataset!(app::AppState, id::String)
-    path = joinpath(app.workdir, "datasets", id)
-    dpath = descriptor_path(app, id)
-    isfile(dpath) || return false
-    descriptor = JSON.parse(read(dpath); dicttype=Dict{String,Any})
+    descriptor = read_descriptor(datasets_root(app), id)
+    descriptor === nothing && return false
 
     index_type = get(descriptor, "index_kind", "searchgraph")
     distance = get(descriptor, "distance", "L2")
@@ -626,7 +641,7 @@ function _reload_one_dataset!(app::AppState, id::String)
     # its contents unless someone had remembered to snapshot it.
     #
     # `edit_correction` is the exception: the engine does not persist it, because it is decided
-    # at each open, so this sidecar is where a dataset keeps it. A descriptor written before the
+    # at each open, so the descriptor is where a dataset keeps it. A descriptor written before the
     # field existed has no entry, and reads as `false`.
     handle = SSE.open_project(datasets_root(app), id;
                              runtime=SSE.Runtime(maxbatches=app.batch_cap,
@@ -643,8 +658,8 @@ end
     reload_datasets!(app::AppState) -> Vector{String}
 
 Scans `<workdir>/datasets/` and reopens every dataset found there into `app.handles` -- the fix for the previously-documented gap where a restarted
-`similarity-search-serve` could `list`/`describe` existing datasets (their `descriptor.json`
-sidecar is enough for that) but not `search`/`append`/`ftsearch`/`calibrate` them until
+`similarity-search-serve` could `list`/`describe` existing datasets (their descriptor
+is enough for that) but not `search`/`append`/`ftsearch`/`calibrate` them until
 they were recreated, since nothing ever called `IndexEngine.restore_engine` from the HTTP
 startup path. Meant to be called once, right after `AppState` is constructed and before
 `run_server` starts accepting requests.
@@ -667,10 +682,10 @@ function reload_datasets!(app::AppState)
 
     reloaded = String[]
     for id in sort(readdir(base))
-        isdir(joinpath(base, id)) || continue
-        # A name that is not a dataset id is not a dataset: `<leader>.followers` holds the
-        # followers of a leader (CHANGELOG.md §5.11).
+        # A name that is not a dataset id is not a dataset: `<id>.mapped` holds the memory-mapped
+        # files of the dataset `<id>` (PLAN.md §5.19).
         valid_project_id(id) || continue
+        is_dataset_dir(base, id) || continue
         haskey(app.handles, id) && continue
         _reload_one_dataset!(app, id) && push!(reloaded, id)
     end
@@ -681,13 +696,12 @@ end
     handle_delete_dataset(req, app, id)
 
 Really deletes the dataset: closes its handle with `close_project!`, drops it from the in-memory
-caches, and removes its on-disk directory.
+caches, and removes its tree and its memory-mapped files (`SSE.delete_project!`).
 """
 function handle_delete_dataset(req::HTTP.Request, app::AppState, id::String)
     valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
     # A leader with followers is not deleted (CHANGELOG.md §5.12): its followers are deleted first.
-    names = haskey(app.handles, id) ? [s.name for s in SSE.followers(app.handles[id])] :
-            (d = joinpath(datasets_root(app), id * ".followers"); isdir(d) ? ["$id/$n" for n in readdir(d)] : String[])
+    names = haskey(app.handles, id) ? [s.name for s in SSE.followers(app.handles[id])] : _unloaded_follower_names(app, id)
     isempty(names) || return engine_error_response(SSE.HasFollowers(id, names,
         "the dataset '$id' has the followers $(join(repr.(names), ", ")); delete each one first with " *
         "DELETE /api/v1/datasets/$id/followers/{name} or `similarity-search follower-delete`"))
@@ -702,13 +716,32 @@ function handle_delete_dataset(req::HTTP.Request, app::AppState, id::String)
         end
     end
 
-    path = joinpath(app.workdir, "datasets", id)
-    isdir(path) && rm(path; force=true, recursive=true)
-    # The directory of its followers, empty at this point (checked above).
-    followers_dir = path * ".followers"
-    isdir(followers_dir) && rm(followers_dir; force=true, recursive=true)
+    try
+        SSE.delete_project!(datasets_root(app), id)
+    catch e
+        # A dataset that does not exist is deleted already.
+        e isa SSE.UnknownProject || rethrow()
+    end
 
     return json_response(200, Dict("status" => "deleted", "id" => id))
+end
+
+# The canonical names of the followers of a dataset that is not loaded, read from its project
+# with a read-only open. A dataset that does not exist, or that the engine does not open, has
+# none here: it can still be deleted.
+function _unloaded_follower_names(app::AppState, id::String)
+    is_dataset_dir(datasets_root(app), id) || return String[]
+    handle = try
+        SSE.open_project(datasets_root(app), id; read_only=true)
+    catch e
+        e isa SSE.EngineError || rethrow()
+        return String[]
+    end
+    try
+        return String[s.name for s in SSE.followers(handle)]
+    finally
+        SSE.close_project!(handle; compact=false)
+    end
 end
 
 """
@@ -740,10 +773,10 @@ end
 the deliberate counterpart to `reload_datasets!`'s cold-start skip-if-already-loaded
 guard. Closes the current in-memory handle first if `id` happens to still be loaded (so
 this also works as a plain "refresh this dataset's engine from its snapshot" op, not only
-after an explicit `unload`). `404` if `id` has no `descriptor.json` on disk at all.
+after an explicit `unload`). `404` if `id` has no descriptor at all.
 
 The body is optional. `{"edit_correction": true}` or `false` changes that setting of a text
-dataset: it is written to `descriptor.json` and the dataset is reopened with it. A value
+dataset: it is written to the descriptor and the dataset is reopened with it. A value
 that is not a boolean, or `true` for a dataset that does not hold text, is a `400`, and the
 dataset stays loaded as it was. `{"max_k": n}` changes the largest `k` that a search of the
 dataset can ask for (CHANGELOG.md §5.16) in the same way; `n` is a positive integer.
@@ -756,16 +789,15 @@ function handle_reload_dataset(req::HTTP.Request, app::AppState, id::String)
     if haskey(data, "max_k")
         max_k = _parse_max_k(data["max_k"])
         max_k === nothing && return json_response(400, Dict("error" => "'max_k' must be a positive integer"))
-        isfile(descriptor_path(app, id)) || return json_response(404, Dict("error" => "dataset_not_found"))
+        stored_descriptor(app, id) === nothing && return json_response(404, Dict("error" => "dataset_not_found"))
         _update_descriptor!(app, id, Dict("max_k" => max_k))
     end
     if haskey(data, "edit_correction")
         edit_correction = data["edit_correction"]
         edit_correction isa Bool ||
             return json_response(400, Dict("error" => "'edit_correction' must be true or false"))
-        dpath = descriptor_path(app, id)
-        isfile(dpath) || return json_response(404, Dict("error" => "dataset_not_found"))
-        descriptor = JSON.parse(read(dpath); dicttype=Dict{String,Any})
+        descriptor = stored_descriptor(app, id)
+        descriptor === nothing && return json_response(404, Dict("error" => "dataset_not_found"))
         # Checked here, before the loaded handle is closed: the engine would refuse it too, but
         # only on the reopen, which would leave the dataset unloaded.
         kind = try
@@ -778,8 +810,7 @@ function handle_reload_dataset(req::HTTP.Request, app::AppState, id::String)
             return json_response(400, Dict("error" => "'edit_correction' only applies to a text dataset; " *
                                                       "'$id' is $(descriptor["index_kind"])"))
         end
-        descriptor["edit_correction"] = edit_correction
-        write(dpath, JSON.json(descriptor))
+        _update_descriptor!(app, id, Dict("edit_correction" => edit_correction))
     end
 
     if haskey(app.handles, id)
@@ -798,22 +829,20 @@ end
 """
     dataset_descriptor(app, id) -> Union{Dict, Nothing}
 
-Merges the persistent sidecar (`index_kind`/`distance`/`created_at`/`edit_correction`) with live stats from `app.handles` when the dataset happens to be
+Merges the descriptor (`index_kind`/`distance`/`created_at`/`edit_correction`) with live stats from `app.handles` when the dataset happens to be
 currently loaded (`doc_count`, `tombstone_count`/`_ratio`, and `storage` and `encoder`, which
 [`storage_dict`](@ref) and [`encoder_dict`](@ref) read from the project) — `reload_datasets!` populates
 `app.handles` for every on-disk dataset right at server startup, so in the normal case the
 two sources agree; `loaded == false` still shows up for the brief window before that
 startup reload runs, or if a dataset was explicitly unloaded some other way. Returns
-`nothing` if `id` isn't a real dataset directory. A descriptor written before the join
+`nothing` if `id` is not a dataset. A descriptor written before the join
 groups were removed loses their three fields here (`REMOVED_DATASET_FIELDS`).
 """
 function dataset_descriptor(app::AppState, id::String)
-    path = joinpath(app.workdir, "datasets", id)
-    isdir(path) || return nothing
+    is_dataset_dir(datasets_root(app), id) || return nothing
 
-    dpath = descriptor_path(app, id)
-    base = isfile(dpath) ? JSON.parse(read(dpath); dicttype=Dict{String,Any}) :
-        Dict{String, Any}("id" => id, "index_kind" => "unknown", "distance" => "unknown", "created_at" => nothing)
+    base = something(stored_descriptor(app, id),
+        Dict{String, Any}("id" => id, "index_kind" => "unknown", "distance" => "unknown", "created_at" => nothing))
 
     foreach(f -> delete!(base, f), REMOVED_DATASET_FIELDS)
     get!(base, "beamsearch_baseline", nothing)
@@ -841,7 +870,7 @@ function dataset_descriptor(app::AppState, id::String)
         # The live, in-memory `algo[]` is authoritative over whatever's in the on-disk
         # descriptor (which only gets rewritten on an explicit POST .../calibrate) --
         # report the real current baseline (§5.6), including the DEFAULT_BEAMSEARCH
-        # bootstrap value before calibrate has ever run, not a possibly-stale sidecar.
+        # bootstrap value before calibrate has ever run, not a possibly-stale descriptor.
         bs = IndexEngine.current_beamsearch(engine)
         base["beamsearch_baseline"] = bs === nothing ? nothing :
             Dict("bsize" => Int(bs.bsize), "delta" => Float64(bs.Δ), "maxvisits" => Int(bs.maxvisits))
@@ -852,15 +881,15 @@ end
 """
     handle_list_datasets(req, app) -> HTTP.Response
 
-`GET /api/v1/datasets?offset=&limit=` (CHANGELOG.md §5.7/§5.4): lists every dataset directory
+`GET /api/v1/datasets?offset=&limit=` (CHANGELOG.md §5.7/§5.4): lists every dataset
 found under `<workdir>/datasets/`, not just the ones currently cached in
-`app.handles` — this listing works purely off each dataset's `descriptor.json`
-sidecar and doesn't need `reload_datasets!` to have run first (see `dataset_descriptor`'s
-note). Paginated with plain `offset`/`limit` (§5.4), which is cheap to recompute per request.
+`app.handles` — this listing works off the descriptor of each dataset
+and doesn't need `reload_datasets!` to have run first (see `dataset_descriptor`'s
+note). A directory whose name is not a dataset id, such as `<id>.mapped`, is not a dataset. Paginated with plain `offset`/`limit` (§5.4), which is cheap to recompute per request.
 """
 function handle_list_datasets(req::HTTP.Request, app::AppState)
     base = joinpath(app.workdir, "datasets")
-    ids = isdir(base) ? sort(filter(n -> isdir(joinpath(base, n)), readdir(base))) : String[]
+    ids = isdir(base) ? sort(filter(n -> valid_project_id(n) && is_dataset_dir(base, n), readdir(base))) : String[]
     total = length(ids)
 
     params = read_query(req, "the list of datasets", "offset", "limit")
@@ -898,7 +927,7 @@ Reports the size of the vocabulary, the documents it was fitted from, its most f
 tokens, and the out-of-vocabulary counters of the queries: how many queries this dataset has
 answered, how many tokens they had, and what fraction of those the vocabulary did not have.
 
-A text dataset keeps the index of its texts and not the texts (PLAN.md §5.18), so the report
+A text dataset keeps the index of its texts and not the texts (CHANGELOG.md §5.18), so the report
 measures no documents. The query parameters `scan` and `sample`, which read the stored
 documents until version 0.3.0, answer `400` with the kind `InvalidOption`. A vocabulary is
 fitted once, at the first `append`. To fit another one, the caller creates a dataset and appends
@@ -927,20 +956,17 @@ end
 `GET /api/v1/datasets/{id}/log?offset=&limit=` (CHANGELOG.md §1's admin `log` command --
 backs `similarity-search-ctl log`, the one command from that section's enumeration left
 unimplemented until now, see chunk 15's note): a paginated, newest-first dump of `id`'s
-`op_log` column family. Real content as of this chunk -- `Telemetry.log_operation` is now
+operation log, the files of `/oplog` of its tree (see `DatasetTree`). `Telemetry.log_operation` is
 wired into `search`/`ftsearch`/`append`/`delete` (`_run_search`/`handle_append`/
 `handle_delete_item`). Cheap-enough-to-recompute full scan + plain `offset`/`limit`
 (`_parse_offset_limit`, same as `handle_list_jobs`/`handle_list_datasets`). `404`
-if `id` isn't a currently-loaded dataset (its `op_log` CF is only reachable through a live
-`RocksDB.DB` handle, same constraint every other loaded-dataset-only endpoint already has).
+if `id` isn't a currently-loaded dataset, as every other endpoint of a loaded dataset.
 """
 function handle_get_op_log(req::HTTP.Request, app::AppState, id::String)
     valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
     haskey(app.handles, id) || return json_response(404, Dict("error" => "dataset_not_found"))
-    dataset = app.handles[id].project
-
-    entries = Any[JSON.parse(v; dicttype=Dict{String,Any}) for (_, v) in RocksDB.DBIterator(dataset.db; cf=dataset.cf_op_log)]
-    reverse!(entries) # newest first -- op_log keys are time_ns()-ordered ascending
+    # The newest first: the names of the files are in the order of the time (`DatasetTree.oplog_name`).
+    entries = read_oplog(tree_of(app.handles[id]))
 
     params = read_query(req, "the operation log", "offset", "limit")
     params isa HTTP.Response && return params
@@ -1030,7 +1056,7 @@ const _KIND_INDEXES = Dict{Symbol,String}(:dense => "dense vectors ('vector')", 
 One wire item as the engine's own item type, for a dataset that holds `kind` (`:dense`, `:text`
 or `:sparse`).
 
-An item is a row of an index (PLAN.md §5.18): `doc_id`, `keywords` and what its dataset
+An item is a row of an index (CHANGELOG.md §5.18): `doc_id`, `keywords` and what its dataset
 indexes, which is `vector` of a dense dataset, `text` of a text dataset, and `indices`, `values`
 and `dimension` of a sparse dataset. The function raises `SSE.InvalidOption` for an item that is
 not that:
@@ -1085,7 +1111,7 @@ end
 An item of the engine's `fetch_items` in the shape of a wire item: `_id`, `doc_id`, `keywords`
 and the vector that was indexed, under the name that `append` reads (`vector`, or `indices`,
 `values` and `dimension`). An item whose payload the project does not keep has no payload
-field: an item of a text dataset, which keeps the index of a text and not the text (PLAN.md
+field: an item of a text dataset, which keeps the index of a text and not the text (CHANGELOG.md
 §5.18), and an item of a quantized or sketched dataset without `keep_vectors`.
 """
 function wire_stored_item(item::SSE.StoredItem)
@@ -1138,7 +1164,7 @@ function handle_append(req::HTTP.Request, app::AppState, index::String)
             SSE.index!(handle)
         end
     catch e
-        # A text project keeps the appended items in memory until `index!` writes them (PLAN.md
+        # A text project keeps the appended items in memory until `index!` writes them (CHANGELOG.md
         # §5.18). A request that failed stores none of its items, so the ones that an `index!`
         # that failed left in the handle are dropped.
         SSE.discard_pending!(handle)
@@ -1354,15 +1380,14 @@ end
 """
     _update_descriptor!(app, id, updates::Dict)
 
-Reads a dataset's persistent sidecar, merges `updates` in, and writes it back — the same
-read-merge-write shape `handle_create_dataset` uses at creation time, but for a
-post-creation update (currently only `handle_calibrate`'s `beamsearch_baseline`).
+Reads the descriptor of a dataset, merges `updates` in, and writes it back: the update of a
+dataset after its creation (`max_k`, `edit_correction`, the calibration). A loaded dataset is
+written through the tree of its handle. A dataset that is not loaded is opened for the write.
 """
 function _update_descriptor!(app::AppState, id::String, updates::Dict)
-    dpath = descriptor_path(app, id)
-    current = isfile(dpath) ? JSON.parse(read(dpath); dicttype=Dict{String,Any}) : Dict{String, Any}("id" => id)
-    merge!(current, updates)
-    write(dpath, JSON.json(current))
+    handle = lock(() -> get(app.handles, id, nothing), app.lock)
+    handle === nothing || return update_descriptor!(tree_of(handle), id, updates)
+    return with_dataset_tree(fs -> update_descriptor!(fs, id, updates), datasets_root(app), id; readonly=false)
 end
 
 # The `baseline` and the `calibration` of a calibration response.
@@ -1640,8 +1665,8 @@ function build_heavy_job_command(kind::String, data::AbstractDict, output_path::
         # `dataset` here is the source dataset being exported. `output_path` (computed by
         # the caller, guaranteed not to already exist) doubles as the bundle *directory*
         # `execute_dump` creates -- unlike every other HEAVY_JOB_KINDS result, this one is
-        # a directory holding `dataset.jsonl`, `manifest.json` and a copy of the project
-        # directory, not a single file (see `handle_get_job_result`'s `isdir` branch).
+        # a directory holding `manifest.toml`, `tree/` and `mapped/` (PLAN.md §5.19), not a
+        # single file (see `handle_get_job_result`'s `isdir` branch).
         return ["dump", "--dataset", dataset, "--workdir", workdir, "--output", output_path]
     elseif kind == "load"
         # `dataset` here is the *target* dataset id being created (must not already exist
@@ -1702,12 +1727,16 @@ function handle_submit_job(req::HTTP.Request, app::AppState, kind::String)
     command = build_heavy_job_command(kind, data, output_path, app.workdir)
     command === nothing && return json_response(400, Dict("error" => "missing required params for job kind '$kind'"))
 
-    # `load`'s real result is the new dataset directory it creates, not `output_path`
-    # (which `build_heavy_job_command` never even puts in the `load` command) -- point
-    # `result_ref` at its `descriptor.json` so `GET .../result` can confirm what landed.
-    result_ref = kind == "load" ? joinpath(app.workdir, "datasets", string(data["dataset"]), "descriptor.json") : output_path
+    # The result of `load` is the dataset that it creates, not `output_path`, which
+    # `build_heavy_job_command` does not put in the command of `load`. `result_ref` is the
+    # directory of its tree, and `result_dataset` its id: `GET .../result` answers its descriptor.
+    extra = Dict{String,Any}("result_ref" => output_path)
+    if kind == "load"
+        extra["result_ref"] = joinpath(datasets_root(app), string(data["dataset"]))
+        extra["result_dataset"] = string(data["dataset"])
+    end
 
-    Jobs.create_job!(app.job_mgr, kind, command; id=job_id, extra=Dict("result_ref" => result_ref))
+    Jobs.create_job!(app.job_mgr, kind, command; id=job_id, extra)
 
     return json_response(202, Dict("status" => "accepted", "job_id" => job_id))
 end
@@ -1772,14 +1801,11 @@ gzip when the request accepts it (`file_response`, CHANGELOG.md §5.16) (see `ha
 `409` if the job hasn't reached `completed` yet, `404` if there's no `result_ref` at all
 (e.g. a job submitted via the raw `"command"` escape hatch, which doesn't set one).
 
-A `dump` job's `result_ref` is a bundle *directory* (`dataset.jsonl`, `manifest.json` and a
-copy of the project directory), not a single file -- unlike every other
-`HEAVY_JOB_KINDS` result, it can't be streamed back as one HTTP body (and the bundle is
-meant to stay on the shared local filesystem the `LocalCLIExecutor`/operator already has
-access to, not leave it over HTTP). For that case this returns a small JSON pointer
-(`bundle_dir` + the parsed `manifest.json`) instead of raw bytes; a `load` job's
-`result_ref` (the new dataset's `descriptor.json`) is a plain file and falls through to
-the normal byte-streaming path unchanged.
+The `result_ref` of a `dump` job is a bundle directory (`manifest.toml`, `tree/` and
+`mapped/`, PLAN.md §5.19), not a single file. It is not sent as one HTTP body: the bundle stays
+on the file system that the server and the operator share. This answers a small JSON object,
+`bundle_dir` and the parsed `manifest.toml`. The result of a `load` job is the dataset that it
+created: this answers its descriptor, as JSON.
 """
 function handle_get_job_result(req::HTTP.Request, app::AppState, job_id::String)
     state, record = Jobs.get_job(app.job_mgr, job_id)
@@ -1789,9 +1815,15 @@ function handle_get_job_result(req::HTTP.Request, app::AppState, job_id::String)
     result_ref = get(record, "result_ref", nothing)
     (result_ref === nothing || !ispath(result_ref)) && return json_response(404, Dict("error" => "result not found"))
 
+    loaded_id = get(record, "result_dataset", nothing)
+    if loaded_id !== nothing
+        descriptor = stored_descriptor(app, String(loaded_id))
+        descriptor === nothing && return json_response(404, Dict("error" => "result not found"))
+        return json_response(200, descriptor)
+    end
     if isdir(result_ref)
-        manifest_path = joinpath(result_ref, "manifest.json")
-        manifest = isfile(manifest_path) ? JSON.parse(read(manifest_path); dicttype=Dict{String,Any}) : nothing
+        manifest_path = joinpath(result_ref, "manifest.toml")
+        manifest = isfile(manifest_path) ? TOML.parsefile(manifest_path) : nothing
         return json_response(200, Dict("bundle_dir" => result_ref, "manifest" => manifest))
     end
 

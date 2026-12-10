@@ -11,7 +11,7 @@ using JSON
     w = ("--workdir", workdir)
     data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
     rows = [JSON.parse(l; dicttype=Dict{String,Any}) for l in readlines(data_path)[1:150]]
-    # The values of the field `repo` of an item go in its keywords, as `repo=<value>` (PLAN.md §5.18).
+    # The values of the field `repo` of an item go in its keywords, as `repo=<value>` (CHANGELOG.md §5.18).
     repo_of(i) = i % 5 == 0 ? ["norte", "sur"] : i % 2 == 0 ? ["norte"] : ["sur"]
     in_part(i, p) = p in repo_of(i)
     item(i) = Dict{String,Any}("doc_id" => rows[i]["doc_id"], "text" => rows[i]["text"],
@@ -106,9 +106,9 @@ using JSON
     @test first(cli("follower-sync", "--dataset", "fl", "--name", "repo=norte", w...)) == 2
 
     # --- rebuild of a text dataset -------------------------------------------------------
-    # A text dataset keeps no text (PLAN.md §5.18), so `rebuild` is refused: exit code 2. The
+    # A text dataset keeps no text (CHANGELOG.md §5.18), so `rebuild` is refused: exit code 2. The
     # dataset and its followers stay as they were.
-    code, out = cli("rebuild", "--dataset", "fl", "--rebuild-followers", w...)
+    code, out = cli("rebuild", "--dataset", "fl", w...)
     @test code == 2 && occursin("rebuild does not apply to the text dataset 'fl'", out) && occursin("`build`", out)
     for name in ("kw", "repo")
         code, out = cli("follower-sync", "--dataset", "fl", "--name", name, w...)
@@ -125,11 +125,12 @@ using JSON
     # --- dump and load -------------------------------------------------------------------
     bundle = joinpath(workdir, "bundle")
     @test first(cli("dump", "--dataset", "fl", "--output", bundle, w...)) == 0
-    @test isdir(joinpath(bundle, "followers", "kw"))
-    @test sort(collect(JSON.parse(read(joinpath(bundle, "manifest.json"), String)).followers)) == ["kw", "m", "repo"]
+    # The followers are inside the project, so they are in `tree/` of the bundle (PLAN.md §5.19).
+    @test sort(readdir(bundle)) == ["manifest.toml", "mapped", "tree"] || sort(readdir(bundle)) == ["manifest.toml", "tree"]
+    @test sort(TOML.parsefile(joinpath(bundle, "manifest.toml"))["followers"]) == ["kw", "m", "repo"]
     code, out = cli("load", "--bundle", bundle, "--dataset", "fl2", w...)
     @test code == 0 && count("synchronized", out) == 3
-    @test isdir(joinpath(workdir, "datasets", "fl2.followers", "kw"))
+    @test !ispath(joinpath(workdir, "datasets", "fl2.followers"))
     code, out = cli("follower-list", "--dataset", "fl2", w...)
     @test sort([f.name for f in json_line(out).followers]) == ["fl2/kw", "fl2/m", "fl2/repo"]
     @test all(f -> !f.stale && f.synchronized, json_line(out).followers)
@@ -140,7 +141,8 @@ using JSON
     for f in ("kw", "m", "repo")
         @test first(cli("follower-delete", "--dataset", "fl2", "--name", f, w...)) == 0
     end
-    @test !isdir(joinpath(workdir, "datasets", "fl2.followers", "kw"))
+    code, out = cli("follower-list", "--dataset", "fl2", w...)
+    @test code == 0 && isempty(json_line(out).followers)
     @test first(cli("follower-delete", "--dataset", "fl2", "--name", "kw", w...)) == 4
 
     # --- a partition follower of a dense dataset -----------------------------------------
@@ -174,18 +176,30 @@ using JSON
     E.delete_item!(h, 7)
     E.close_project!(h)
     old(j) = j < 7 ? j : j + 1
+    # A follower is inside the project of its leader (PLAN.md §5.19), so the new project has none:
+    # `rebuild` creates each follower again, with its spec and its policy, and it processes every item.
     code, out = cli("rebuild", "--dataset", "dn", w...)
-    @test code == 0 && occursin("99 item(s) reindexed", out)
-    @test occursin("follower dn/grp: stale; build it again with similarity-search follower-rebuild --dataset dn --name grp", out)
-    # A stale follower is not searched: a conflicting state, exit code 5.
-    @test dense_ids("grp=odd") == 5
-    code, out = cli("follower-rebuild", "--dataset", "dn", "--name", "grp", w...)
-    @test code == 0 && json_line(out).synchronized && json_line(out).position == 99
+    @test code == 0 && occursin("99 item(s) reindexed", out) && count("synchronized", out) == 2
+    @test !ispath(joinpath(workdir, "dn.old")) && !ispath(joinpath(workdir, "dn.old.mapped"))
     odd_left = [i for i in 1:2:99 if i != 7]
     @test [old.(ids) for ids in dense_ids("grp=odd")] == [nearest(q, odd_left) for q in (3, 8)]
-    # `--rebuild-followers` builds every follower again in the same command. Nothing was deleted
-    # since the last rebuild, so the ids stay.
-    code, out = cli("rebuild", "--dataset", "dn", "--rebuild-followers", w...)
+    code, out = cli("follower-list", "--dataset", "dn", w...)
+    @test sort([f.name for f in json_line(out).followers]) == ["dn/grp", "dn/ids"]
+    @test all(f -> !f.stale && f.synchronized && f.position == 99, json_line(out).followers)
+    # A follower that `rebuild` cannot open stops it before anything changes. A stale follower
+    # is a conflicting state, exit code 5; here the generation of the leader is changed by hand.
+    h = E.open_project(workdir, "dn")
+    generation = E.Persistence.load_field(h.store, :generation, nothing)
+    E.Persistence.save_field!(h.store, :generation, "another numbering")
+    E.close_project!(h)
+    code, out = cli("rebuild", "--dataset", "dn", w...)
+    @test code == 5 && occursin("Nothing was rebuilt", out) && occursin("follower-rebuild --dataset dn --name", out)
+    @test dense_ids("grp=odd") == 5                       # a stale follower is not searched
+    h = E.open_project(workdir, "dn")
+    E.Persistence.save_field!(h.store, :generation, generation)
+    E.close_project!(h)
+    # Nothing was deleted since the last rebuild, so a second rebuild keeps the ids.
+    code, out = cli("rebuild", "--dataset", "dn", w...)
     @test code == 0 && count("synchronized", out) == 2
     @test [old.(ids) for ids in dense_ids("grp=even")] == [nearest(q, 2:2:100) for q in (3, 8)]
     code, out = cli("postings", "--dataset", "dn", "--follower", "ids", "--key", rows[9]["doc_id"], w...)
@@ -240,7 +254,7 @@ using JSON
         SimilaritySearchEngine.register_plugin!(plugin_module)
     end
 
-    # `rebuild --rebuild-followers` of a dense dataset builds a follower of the plugin again.
+    # `rebuild` of a dense dataset creates a follower of the plugin again.
     plugin_dense = tempname() * ".jsonl"
     write(plugin_dense, join([JSON.json(Dict("doc_id" => rows[i]["doc_id"], "vector" => rows[i]["vector"],
                                                "keywords" => ["year=$(year(i))"])) for i in 1:60], "\n"))
@@ -248,6 +262,17 @@ using JSON
     code, out = pc("follower-create", "--dataset", "pld", "--name", "decade", "--kind", "partition",
                    "--source", "SSETestPlugin.decade", "--source-options", "{\"field\": \"year\"}", w...)
     @test code == 0 && json_line(out).stats.partitions == 7
-    code, out = pc("rebuild", "--dataset", "pld", "--rebuild-followers", w...)
+    code, out = pc("rebuild", "--dataset", "pld", w...)
     @test code == 0 && count("synchronized", out) == 1
+    code, out = pc("follower-list", "--dataset", "pld", w...)
+    @test only(json_line(out).followers).plugin == "SSETestPlugin"
+    # Without the plugin, `rebuild` cannot read the spec of the follower: exit code 4, and the
+    # dataset stays as it was.
+    delete!(SimilaritySearchEngine._PLUGINS, "SSETestPlugin")
+    try
+        code, out = cli("--config", joinpath(workdir, "missing.toml"), "rebuild", "--dataset", "pld", w...)
+        @test code == 4 && occursin("Nothing was rebuilt", out) && isdir(joinpath(workdir, "pld")) && !ispath(joinpath(workdir, "pld.old"))
+    finally
+        SimilaritySearchEngine.register_plugin!(plugin_module)
+    end
 end

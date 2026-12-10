@@ -36,7 +36,7 @@ julia --project=tutorials tutorials/prepare.jl --force
 
 1. **`corpora`**: Downloads raw texts and segments documents into paragraph-delimited JSONL files under `data/`.
 2. **`profiles`**: Executes `textsearch fit` to construct `TextProfile` models with LSI embeddings and query-expansion networks under `profiles/`.
-3. **`projects`**: Indexes paragraph corpora into persistent `SimilaritySearchEngine` project databases under `projects/`. A project holds the index of its corpus and the `doc_id` of each paragraph. It does not hold the text or the other fields of a paragraph: the tutorial page reads them from the JSONL files under `data/`, by the `doc_id` of each result.
+3. **`projects`**: Indexes paragraph corpora into persistent `SimilaritySearchEngine` projects under `projects/`. Each project is a tree of `RocksDB.RocksFS` in its own directory, `projects/<corpus>`, and it needs RocksDB.jl 1.2. A project holds the index of its corpus and the `doc_id` of each paragraph. It does not hold the text or the other fields of a paragraph: the tutorial page reads them from the JSONL files under `data/`, by the `doc_id` of each result.
 
 Each stage caches intermediate artifacts to disk, allowing interrupted runs to resume without re-downloading or re-fitting data.
 

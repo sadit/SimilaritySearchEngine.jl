@@ -46,6 +46,7 @@ const TEST_FILES = [
     TestFile("projects", "projects.jl"; tags=["dense", "sparse", "text"]),
     TestFile("text", "text.jl"; tags=["text", "vocabulary"]),
     TestFile("persistence", "persistence.jl"; tags=["persistence", "dense", "text"]),
+    TestFile("tree", "tree.jl"; tags=["persistence", "tree", "dense", "text", "followers"]),
     TestFile("doc_ids", "doc_ids.jl"; tags=["doc_ids"]),
     TestFile("filters", "filters.jl"; tags=["filter"]),
     TestFile("search", "search.jl"; tags=["search", "dense"]),

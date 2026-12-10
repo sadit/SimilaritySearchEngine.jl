@@ -54,10 +54,15 @@ using JSON
     # --- _discover_project_ids: both on-disk layouts, and non-datasets excluded ---
 
     tmp = mktempdir()
+    # A dataset is a directory with the file `CURRENT` of the database of its tree. The directory
+    # of its mapped files, `<id>.mapped`, is not a dataset (PLAN.md §5.19).
     mkpath(joinpath(tmp, "datasets", "http_ds"))
+    touch(joinpath(tmp, "datasets", "http_ds", "CURRENT"))
+    mkpath(joinpath(tmp, "datasets", "http_ds.mapped", "project"))
     mkpath(joinpath(tmp, "cli_ds"))
     touch(joinpath(tmp, "cli_ds", "CURRENT"))
-    mkpath(joinpath(tmp, "not_a_dataset")) # no snapshot -> must be excluded
+    mkpath(joinpath(tmp, "cli_ds.mapped", "project"))
+    mkpath(joinpath(tmp, "not_a_dataset")) # no database -> must be excluded
     mkpath(joinpath(tmp, "datasets")) # already covered above; sanity no crash on re-scan
 
     discovered = SimilaritySearchServer._discover_project_ids(tmp)

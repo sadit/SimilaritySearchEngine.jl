@@ -1,4 +1,4 @@
-// The client against a running server (PLAN.md §5.17, phase 10b). `api/21` of the server's full
+// The client against a running server (CHANGELOG.md §5.17, phase 10b). `api/21` of the server's full
 // suite runs this file with SSE_TEST_URL, the root of the shared test server. Without it, every
 // test is skipped. The routes themselves are tested by the server's own files; this file checks
 // that the client sends what they accept and reads what they answer.

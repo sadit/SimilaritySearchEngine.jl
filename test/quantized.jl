@@ -29,8 +29,8 @@ _ids(res) = [r._id for r in res]
             perbyte = 8 ÷ storage.quantizer.bits
             @test info.bytes_per_vector == 128 ÷ perbyte + (storage.quantizer.range isa PerVectorRange ? 8 : 0)
             # keep_vectors=false: the Float32 vectors are gone once encoded.
-            @test !isfile(joinpath(workdir, "q", "dense_vectors.mmapdb"))
-            @test isfile(joinpath(workdir, "q", "dense_codes.mmapdb"))
+            @test !isfile(mapped_file(workdir, "q", "dense_vectors.mmapdb"))
+            @test isfile(mapped_file(workdir, "q", "dense_codes.mmapdb"))
             @test fetch_items(h, ["frankenstein_5"])[1].payload === nothing
             before = [_ids(search(h, items[i].vector, 10)) for i in 1:20:400]
             @test all(b -> length(b) == 10, before)
@@ -110,7 +110,7 @@ end
         @test all(r -> r._id <= 100, search(h, items[150].vector, 30))
         index!(h)
         @test first(search(h, items[150].vector, 1)).doc_id == "frankenstein_150"
-        @test isfile(joinpath(workdir, "keep", "dense_vectors.mmapdb"))
+        @test isfile(mapped_file(workdir, "keep", "dense_vectors.mmapdb"))
         knn = allknn(h; k=3)
         @test length(knn) == 200
         close_project!(h)
@@ -123,7 +123,7 @@ end
         append_items!(h, items[1:100])
         index!(h)
         # The file of staged vectors is removed, and the encoder gives the dimension of an append.
-        @test !isfile(joinpath(workdir, "nokeep", "dense_vectors.mmapdb"))
+        @test !isfile(mapped_file(workdir, "nokeep", "dense_vectors.mmapdb"))
         @test_throws WrongDimension append_items!(h, [DenseItem(rand(Float32, 3))])
         append_items!(h, items[101:200])
         @test fetch_items(h, ["frankenstein_150"])[1].payload == items[150].vector
@@ -133,7 +133,7 @@ end
         @test fetch_items(h, ["frankenstein_150"])[1].payload == items[150].vector
         index!(h)
         @test first(search(h, items[150].vector, 1)).doc_id == "frankenstein_150"
-        @test !isfile(joinpath(workdir, "nokeep", "dense_vectors.mmapdb"))
+        @test !isfile(mapped_file(workdir, "nokeep", "dense_vectors.mmapdb"))
         delete_item!(h, 150)
         @test all(r -> r.doc_id != "frankenstein_150", search(h, items[150].vector, 10))
         close_project!(h)

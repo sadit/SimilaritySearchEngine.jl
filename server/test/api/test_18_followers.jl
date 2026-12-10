@@ -9,7 +9,7 @@ using JSON
     with_test_server() do base_url, workdir
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         # The values of the field `repo` of an item go in its keywords, as `repo=<value>`
-        # (PLAN.md §5.18). An item of the second half also has the keyword `half=2`, for a filter.
+        # (CHANGELOG.md §5.18). An item of the second half also has the keyword `half=2`, for a filter.
         repo_of(i) = i % 5 == 0 ? ["norte", "sur"] : i % 2 == 0 ? ["norte"] : ["sur"]
         docs = map(enumerate(readlines(data_path)[1:120])) do (i, line)
             d = JSON.parse(line; dicttype=Dict{String,Any})
@@ -42,7 +42,7 @@ using JSON
         resp = failed(() -> HTTP.post("$base_url/datasets/fl_txt/followers", [],
                                       JSON.json(Dict("name" => "repo", "kind" => "partition", "source" => "keyword_field:repo"))))
         @test resp.status == 400 && JSON.parse(String(resp.body)).kind == "InvalidOption"
-        # What 0.3.0 removed from a follower request (PLAN.md §5.18) is refused: `graph_min`, the
+        # What 0.3.0 removed from a follower request (CHANGELOG.md §5.18) is refused: `graph_min`, the
         # policy `on_write`, and the sources `refs` and `meta:<field>`.
         for (removed, word) in ((Dict("graph_min" => 100), "graph_min"), (Dict("policy" => "on_write"), "on_write"),
                                 (Dict("source" => "refs"), "refs"), (Dict("source" => "meta:repo"), "meta:repo"))
@@ -76,7 +76,7 @@ using JSON
         end
         parts = get_("datasets/fl_txt/followers/repo/partitions").partitions
         @test Dict(p.name => p.items for p in parts) == Dict(p => count(i -> in_part(i, p), 1:120) for p in ("norte", "sur"))
-        # A partition has its name and its number of items, and no `graph` (PLAN.md §5.18).
+        # A partition has its name and its number of items, and no `graph` (CHANGELOG.md §5.18).
         @test all(p -> sort!(collect(String.(keys(p)))) == ["items", "name"], parts)
         # An unknown value is a 404 that names the closest ones, not an empty result.
         resp = failed(() -> HTTP.post("$base_url/datasets/fl_txt/followers/repo=nortee/ftsearch", [],
@@ -98,7 +98,7 @@ using JSON
         for route in ("datasets/fl_txt/ftsearch", "datasets/fl_txt/followers/repo=sur/ftsearch")
             @test failed(() -> HTTP.post("$base_url/$route", [], JSON.json(Dict("text" => ["the", "monster"])))).status == 400
         end
-        # A dataset has no partitions of its own (PLAN.md §5.18): `partition` in a search is
+        # A dataset has no partitions of its own (CHANGELOG.md §5.18): `partition` in a search is
         # refused with a message that names the route of a follower, and the listing of the
         # partitions of a dataset does not exist.
         resp = failed(() -> HTTP.post("$base_url/datasets/fl_txt/ftsearch", [], JSON.json(Dict("text" => query, "partition" => "sur"))))
@@ -167,7 +167,7 @@ using JSON
         vecs = [Float32[sin(i * j) for j in 1:8] for i in 1:60]
         group_of(i) = isodd(i) ? "odd" : "even"
         items = [Dict{String,Any}("doc_id" => "v$i", "vector" => vecs[i], "keywords" => ["group=$(group_of(i))"]) for i in 1:60]
-        # `partition_by` and `partition_graph_min` of a dataset were removed (PLAN.md §5.18).
+        # `partition_by` and `partition_graph_min` of a dataset were removed (CHANGELOG.md §5.18).
         for removed in (Dict("partition_by" => "group"), Dict("partition_graph_min" => 10))
             resp = failed(() -> HTTP.post("$base_url/datasets", [], JSON.json(merge(
                 Dict{String,Any}("id" => "fl_gone", "index_type" => "searchgraph"), removed))))

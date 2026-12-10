@@ -6,7 +6,8 @@ using SimilaritySearch
 # was exported without this import, so `using SimilaritySearchEngine` did not define it.
 import SimilaritySearch: ParallelExhaustiveSearch
 using TextSearch
-using RocksDB
+import RocksDB
+import RocksDB.RocksFS
 using Random: Random, AbstractRNG
 # For the sparse half of the public surface: a sparse project's items and its queries are
 # `SparseVector{Float32,Int32}`, so the names have to be in scope where that surface is defined.
@@ -23,21 +24,16 @@ using SparseArrays: SparseArrays, SparseVector, AbstractSparseVector, sparsevec
 include("errors.jl")
 using .Errors
 include("schema.jl")
+# Tree before Project and Persistence: both keep their files through it (PLAN.md §5.19).
+include("tree.jl")
 include("project.jl")
 include("index_engine.jl")
 include("persistence.jl")
 
 using .Schema
 using .Persistence
-# open_project/close_project deliberately excluded: embedded.jl below defines its own
-# EmbeddedEngine-returning open_project (identical (String, String) positional signature to
-# Project.open_project's 2-arg form) and a distinctly-named close_project!. Bringing
-# Project's raw open_project bare into this same scope would make embedded.jl's unqualified
-# `function open_project(...)` silently extend/overwrite Project.open_project itself --
-# corrupting the one every other qualified call site (`Project.open_project(...)` in
-# cli_handlers.jl/server.jl) actually depends on, since Julia methods are owned by the
-# generic function they extend, not by the module doing the extending. embedded.jl
-# references `Project.open_project`/`Project.close_project` qualified instead.
+# `close_project` of `Project` is not brought here: embedded.jl defines `close_project!` and calls
+# `Project.close_project` qualified.
 using .Project: ProjectManager, put_metadata!, get_metadata, find_all_by_doc_id, generate_id
 using .IndexEngine
 
@@ -56,7 +52,7 @@ include("partition_followers.jl")
 # The second kind: an inverted file over the keywords, or other keys, of the items of a leader.
 include("keyword_followers.jl")
 
-export EmbeddedEngine, create_project, open_project, close_project!, compact_project!,
+export EmbeddedEngine, create_project, open_project, close_project!, compact_project!, delete_project!,
        append_items!, index!, discard_pending!,
        search, searchbatch, ftsearch, ftexplain, delete_item!, fetch_items, exists, calibrate!,
        allknn, fft, dnet, neardup, closestpairs, bichromatic_kclosestpairs,
@@ -118,7 +114,7 @@ export EngineError, InvalidRequest, NotFound, ConflictingState, StorageFailure
 export PayloadMismatch, WrongDimension, UnknownBackend, InvalidOption, UnsupportedOperation
 export ProfileNotInstalled, UnknownPartition, PendingBacklog, NothingStaged, NotTrained
 export EmptyProject, ProjectClosed, CorruptedStorage
-export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers
+export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers, UnknownProject
 
 # Leader and follower datasets (CHANGELOG.md §5.11, issue #5). The functions that a kind of follower
 # implements (`create_follower_state`, `process_items!`, ...) are not exported: a kind extends
@@ -126,7 +122,7 @@ export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers
 export KeySource, Keywords, KeywordField, DocId, keys_of, needs_payload
 export FollowerSpec, SyncPolicy, OnIndex, Periodic, Manual
 export Follower, FollowerView, FollowerStatus, create_follower, open_follower, close_follower!, open_followers, sync!,
-       rebuild_follower!, delete_follower!, attach_follower!, follower_status, followers, follower_dir, register_plugin!,
+       rebuild_follower!, delete_follower!, follower_status, followers, register_plugin!,
        FOLLOWER_SYNC_BLOCK
 export PartitionFollower, KeywordFollower, posting_list
 

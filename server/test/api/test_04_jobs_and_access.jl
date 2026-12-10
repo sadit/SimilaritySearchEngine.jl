@@ -124,7 +124,7 @@ using JSON
         # execute_dump/execute_load CLI functions from chunk 10, now reachable without a
         # CLI subprocess of their own. dump's result is a bundle *directory*, unlike every
         # other HEAVY_JOB_KINDS result (a single file) -- GET .../result reports it as a
-        # JSON pointer (bundle_dir + parsed manifest.json) instead of streaming bytes.
+        # JSON pointer (bundle_dir + parsed manifest.toml) instead of streaming bytes.
         resp = HTTP.post("$base_url/jobs/dump", [], JSON.json(Dict("dataset" => "ops_dataset")))
         @test resp.status == 202
         dump_job_id = JSON.parse(String(resp.body)).job_id
@@ -135,6 +135,10 @@ using JSON
         dump_result = JSON.parse(String(resp.body))
         @test isdir(dump_result.bundle_dir)
         @test dump_result.manifest.index_kind == "searchgraph"
+        # The bundle of PLAN.md §5.19: the tree of the dataset and its mapped files.
+        @test dump_result.manifest.format == "similarity-search-bundle" && dump_result.manifest.version == 1
+        @test sort(readdir(dump_result.bundle_dir)) == ["manifest.toml", "mapped", "tree"]
+        @test only(dump_result.manifest.mapped).path == "project/dense_vectors.mmapdb"
 
         # 10. load job, targeting a brand-new dataset id from the bundle above --
         # composes with chunk 9's admin reload to bring the freshly loaded dataset live,

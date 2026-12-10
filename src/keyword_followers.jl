@@ -8,14 +8,8 @@
 
 const _InvertedFiles = SimilaritySearch.InvertedFiles
 
-"""
-    KEYWORD_ITEMS_CF
-
-The column family of a keyword follower that holds the keys of each item of the leader: key the
-`_id` (big-endian), value the keys. The follower rebuilds its inverted file from it when it is
-opened.
-"""
-const KEYWORD_ITEMS_CF = "keyword_items"
+# A keyword follower keeps the keys of each item of its leader in the files `items/<_id>.keys` of
+# its directory. It builds its inverted file again from them when it is opened.
 
 """
     KeywordFollower(source=Keywords(); distance=Dist.Sets.Jaccard())
@@ -40,19 +34,16 @@ KeywordFollower(source::KeySource=Keywords(); distance::SimilaritySearch.PreMetr
 
 Base.show(io::IO, s::KeywordFollower) = print(io, "KeywordFollower(", repr(s.source), "; distance=", s.distance, ")")
 
-follower_column_families(::KeywordFollower) = [KEYWORD_ITEMS_CF]
-
 """
     KeywordState
 
 The state of an open [`KeywordFollower`](@ref): the inverted file in memory, its insertion
 context, a pool of search contexts, the lock that separates insertions from searches, and the
-column family of the keys of each item.
+directory `items` of the keys of each item.
 """
 mutable struct KeywordState
     spec::KeywordFollower
-    db::RocksDB.DB
-    items::RocksDB.ColumnFamily
+    items::Tree.Dir
     index::Any
     ctx::Any
     pool::IndexEngine.ContextPool
@@ -65,8 +56,8 @@ end
 
 _keyword_context() = _InvertedFiles.InvertedFileContext(; reporters=[], observers=[], scheduler=IndexEngine.BATCH_SCHEDULER)
 
-function _new_keyword_state(spec::KeywordFollower, db::RocksDB.DB)
-    KeywordState(spec, db, db.column_families[KEYWORD_ITEMS_CF], _keyword_index(spec), _keyword_context(),
+function _new_keyword_state(spec::KeywordFollower, dir::Tree.Dir)
+    KeywordState(spec, Tree.child(dir, "items"), _keyword_index(spec), _keyword_context(),
                  IndexEngine.ContextPool(IndexEngine._search_context(_InvertedFiles.InvertedFileContext)),
                  IndexEngine.ReadWriteLock())
 end
@@ -88,17 +79,17 @@ function _decode_keys(bytes::AbstractVector{UInt8})
     [String(read(io, read(io, UInt32))) for _ in 1:n]
 end
 
-create_follower_state(spec::KeywordFollower, leader::EmbeddedEngine, store, db) = _new_keyword_state(spec, db)
+create_follower_state(spec::KeywordFollower, leader::EmbeddedEngine, store, dir) = _new_keyword_state(spec, dir)
 
-function open_follower_state(spec::KeywordFollower, leader::EmbeddedEngine, store, db)
-    st = _new_keyword_state(spec, db)
+function open_follower_state(spec::KeywordFollower, leader::EmbeddedEngine, store, dir)
+    st = _new_keyword_state(spec, dir)
     # The keys of the processed items only: a block that an interruption left unsaved is
     # processed again by the next `sync!`.
     position = Persistence.load_field(store, :position, 0)
     objs = Vector{String}[]
-    for (k, v) in RocksDB.DBIterator(db; cf=st.items)
-        id = Persistence._decode_be_key(k)
-        id > position && break
+    Tree.each_file(st.items) do name, v
+        id = Tree.parse_number_file(name, "keys")
+        id > position && return nothing
         id == length(objs) + 1 ||
             corrupted_storage("the keys of item $(length(objs) + 1) are missing from a keyword follower")
         push!(objs, _decode_keys(v))
@@ -114,11 +105,11 @@ function process_items!(st::KeywordState, leader::EmbeddedEngine, ids::UnitRange
     # skipped: the inverted file numbers its objects in order.
     n = length(st.index)
     first(ids) <= n + 1 || corrupted_storage("a keyword follower holds $n items and was given items from $(first(ids))")
-    b = RocksDB.WriteBatch()
-    for (j, id) in enumerate(ids)
-        RocksDB.put!(b, Persistence._be_key(id), _encode_keys(keys[j]); cf=st.items)
+    Tree.batch(st.items) do b
+        for (j, id) in enumerate(ids)
+            Tree.write!(b, st.items, Tree.number_file(id, "keys"), _encode_keys(keys[j]))
+        end
     end
-    RocksDB.write!(st.db, b)
     fresh = [keys[j] for (j, id) in enumerate(ids) if id > n]
     isempty(fresh) && return nothing
     IndexEngine.write_lock(st.lock) do

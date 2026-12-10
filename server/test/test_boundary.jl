@@ -165,7 +165,7 @@ end
         @test e isa SSE.InvalidOption && e.option === Symbol(field) && occursin("an item has no field '$field'", e.msg)
         @test occursin("\"$field=value\"", e.msg)
     end
-    # The fields that 0.3.0 removed say what replaces them (PLAN.md §5.18).
+    # The fields that 0.3.0 removed say what replaces them (CHANGELOG.md §5.18).
     for (field, value) in (("meta", Dict("lang" => "es")), ("refs", ["d2"]), ("ref", String[]), ("schema_version", 1))
         e = thrown(() -> _typed_item(:text, Dict{String, Any}("text" => "hola", field => value)))
         @test e isa SSE.InvalidOption && e.option === Symbol(field) && occursin("'$field' was removed in version 0.3.0", e.msg)
@@ -237,7 +237,7 @@ end
 
 
 # ---------------------------------------------------------------------------------------
-# The server has no authentication (PLAN.md §5.18): no tokens, no permissions, and every route
+# The server has no authentication (CHANGELOG.md §5.18): no tokens, no permissions, and every route
 # answers whoever reaches the port.
 # ---------------------------------------------------------------------------------------
 
@@ -403,7 +403,7 @@ end
 
 
 # ---------------------------------------------------------------------------------------
-# The filter of a request (CHANGELOG.md §5.4, PLAN.md §5.18): a JSON object over the fields of a
+# The filter of a request (CHANGELOG.md §5.4, CHANGELOG.md §5.18): a JSON object over the fields of a
 # record, as the function `record -> Bool` that the engine takes.
 # ---------------------------------------------------------------------------------------
 
@@ -525,7 +525,7 @@ import SimilaritySearchClient as Client
 end
 
 
-# The Node.js client (node/, PLAN.md §5.17) declares the same classes in TypeScript. This test reads
+# The Node.js client (node/, CHANGELOG.md §5.17) declares the same classes in TypeScript. This test reads
 # its source, so it needs no Node.js: each engine error is a class that extends its category, and
 # it is in ERROR_KINDS, the map that selects the class of a response by its `kind`.
 @testset "the Node.js client has every engine error, in the same category" begin
@@ -581,7 +581,7 @@ end
                 Dict("name" => "x", "kind" => "partition", "source" => "keyword_field:a=b"),
                 Dict("name" => "x", "kind" => "partition", "source" => "keywords", "distance" => "dice"),
                 Dict("name" => "x", "kind" => "keyword", "source" => "keywords", "disjoint" => false),
-                # Removed in 0.3.0 (PLAN.md §5.18): the sources `refs` and `meta:<field>`, the
+                # Removed in 0.3.0 (CHANGELOG.md §5.18): the sources `refs` and `meta:<field>`, the
                 # policy `on_write`, and `graph_min`.
                 Dict("name" => "x", "kind" => "keyword", "source" => "refs"),
                 Dict("name" => "x", "kind" => "partition", "source" => "meta:repo"),

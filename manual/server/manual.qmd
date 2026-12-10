@@ -26,7 +26,8 @@ are described here.
 | `followers_api.jl` | the routes of followers, and the task of `serve` that processes the periodic followers |
 | `plugins.jl` | loading the plugins of `[plugins]`, and the wire names of their key sources and kinds of follower |
 | `jobs.jl`, `executors.jl` | the job spool: an atomic directory tree (`queued/`, `running/`, `completed/`, `failed/`) of `.job.toml` files, dispatched as independent Julia subprocesses |
-| `telemetry.jl` | the `op_log` operation history |
+| `dataset_tree.jl` | what the server keeps in the tree of a dataset: the descriptor and the operation log |
+| `telemetry.jl` | the records of the operation log, and the counters of `/metrics` |
 | `compression.jl` | the compression of responses with gzip, and the result of a job sent in parts |
 | `interactive.jl` | guided invocation through `REPL.TerminalMenus` |
 | `apps/` | the three installable app entry points |
@@ -42,10 +43,34 @@ package. They are `SimilaritySearchEngine.Schema`, `.Persistence`, `.IndexEngine
 ## 2. How a dataset is held
 
 The server holds one `SimilaritySearchEngine.EmbeddedEngine` per dataset identifier, in
-`AppState.handles`. That handle contains the two parts of a project, the RocksDB store of its
+`AppState.handles`. That handle contains the two parts of a project, the store of its
 records and its search engine, which keeps them consistent across a restart. `reload_datasets!` opens
 every dataset under `<workdir>/datasets/` with `open_project`, and a reopened dataset preserves
 its index, its text profile and its deletion marks.
+
+**A dataset is a tree.** Since version 0.4.0, on 2026-12-10, the dataset `<id>` is a tree of
+`RocksDB.RocksFS` at `<workdir>/datasets/<id>`. A tree is one RocksDB database whose keys are
+paths, and the [architecture guide](../architecture.qmd) describes how the engine uses it. In
+a tree, the name of a file has an extension and the name of a directory has no dot (RocksDB.jl
+1.2, which the server requires). The tree of a dataset holds three things:
+
+| path in the tree | contents |
+| :--- | :--- |
+| `/project` | the project of the engine: its rows, its index and its followers |
+| `/descriptor.json` | the settings that the server keeps and the project does not save: `id`, `index_kind`, `distance`, `created_at`, `edit_correction`, `max_k`, and the calibration |
+| `/oplog/<name>.json` | one file for each record of the operation log (see "Telemetry") |
+
+The memory-mapped files of a dense project are outside the tree, in
+`<workdir>/datasets/<id>.mapped/`. A dataset id has no `.`, so that directory is not taken for
+a dataset. The server reads and writes the descriptor and the log of a loaded dataset through
+the tree that the engine opened. For a dataset that is not loaded, it opens the tree for the
+call, read-only when it only reads.
+
+The directory of a dataset has no `descriptor.json` file and no `<id>.followers` directory.
+Until version 0.3.0 a dataset was a RocksDB database with column families, with those two
+beside it. Version 0.4.0 does not open such a dataset: `open_project` raises
+`CorruptedStorage`, and `serve` stops at startup with that error, which names the directory.
+Move the directory out of `<workdir>/datasets`, create the dataset again and append its items.
 
 **A text dataset keeps the index of its texts, and not the texts.** The application keeps the
 texts in its own storage, and it reads them with the `doc_id` of a result. The engine stores
@@ -55,11 +80,11 @@ not indexed. Until version 0.3.0, on 2026-12-09, a text dataset also stored each
 
 There is no snapshot file. Earlier versions of this package wrote one JLD2 snapshot per dataset
 and read it on demand, because the engine did not store its own index. The engine stores it
-now, and a dataset is the directory that contains it.
+now, and a dataset is the tree that contains it.
 
 **A job that operates on an entire dataset runs as a subprocess and opens its project in
-read-only mode**, because the serving process may hold the project open, and the RocksDB write
-lock is exclusive per process.
+read-only mode**, because the serving process may hold the dataset open, and the write lock of
+a tree is exclusive per process. A read-only open sees the tree as it was when it was opened.
 
 ## 3. Kinds of project
 
@@ -132,15 +157,18 @@ At the top level of a response, `id` is the dataset: `{"status":"appended","id":
 The counters cover the running process and start at zero when it starts, which is what a
 Prometheus counter is expected to do; `simsearch_process_start_time_seconds` reports when
 that was. They are accumulated as each request is recorded, not read back from the operation
-log: a collector polls every few seconds, and reading a column family that grows with every
-request would cost more than the requests it measures. The log remains the durable record and
+log: a collector polls every few seconds, and reading a directory of the tree that grows with
+every request would cost more than the requests it measures. The log remains the durable record and
 is read through `GET /api/v1/datasets/{id}/log`.
 
 ### Datasets
 
 - `POST /api/v1/datasets` — creates one. Accepts `id`, `index_kind` (see section 3),
   `distance`, `dimension`, `edit_correction` for a text dataset, `storage` for a dense dataset,
-  and `max_k`, the largest `k` of a search (see "Size of a Response"). Answers `201`. The fields
+  and `max_k`, the largest `k` of a search (see "Size of a Response"). Answers `201`. A dataset
+  is created once: since version 0.4.0 a request with the id of a dataset that exists, loaded
+  or not, answers `400` with the kind `InvalidOption`, and the dataset does not change. Until
+  version 0.3.0 such a request answered `201` and wrote the descriptor again. The fields
   `join_group`, `holds_metadata` and `key` were removed on 2026-11-10, and a request that
   contains one of them answers `400` (see "Searching Several Text Fields"). The fields
   `meta_schema`, `partition_by` and `partition_graph_min` were removed in version 0.3.0, on
@@ -149,11 +177,11 @@ is read through `GET /api/v1/datasets/{id}/log`.
 - `GET /api/v1/datasets?offset=&limit=` — every dataset on disk, loaded or not.
 - `GET /api/v1/datasets/{id}` — one of them. A dataset with followers also has `followers`,
   the status of each one (see "Followers").
-- `DELETE /api/v1/datasets/{id}` — destroys it. A dataset with followers answers `409` with
-  the kind `HasFollowers`: its followers are deleted first.
+- `DELETE /api/v1/datasets/{id}` — destroys it: its tree and its memory-mapped files. A dataset
+  with followers answers `409` with the kind `HasFollowers`: its followers are deleted first.
 - `POST /api/v1/admin/datasets/{id}/unload` and `/reload` — closes or reopens a dataset
   without restarting the server. The `rebuild` subcommand of the command line requires this,
-  because the RocksDB write lock is exclusive per process. `/reload` accepts an optional body
+  because the write lock of a tree is exclusive per process. `/reload` accepts an optional body
   `{"edit_correction": true}` or `false`, which changes that setting and reopens the dataset
   with it, and `{"max_k": n}`, which changes `max_k`.
 
@@ -199,12 +227,12 @@ s with one thread, and it used 81 MiB. A query with one token absent from the vo
 18.7 ms to resolve instead of 7.3 µs. A query whose tokens are all in the vocabulary is not
 slower.
 
-The value is stored in `descriptor.json`, next to the project, and it travels with `dump` and
+The value is stored in the descriptor of the dataset, and it travels with `dump` and
 `load`. `true` for a dataset that does not hold text is refused with `400`, at creation and at
 `/reload`; a refused `/reload` leaves the dataset loaded as it was.
 
 The command line has the same option for a batch of queries:
-`similarity-search searchbatch --edit-correction`. It does not read `descriptor.json`: the
+`similarity-search searchbatch --edit-correction`. It does not read the descriptor: the
 flag decides it for that run. On a dataset without text the command exits with code 2.
 
 ### Storage of Dense Vectors
@@ -267,7 +295,7 @@ A field that is absent takes the default of the engine. `GET /api/v1/datasets/{i
 - `staged` is the number of appended vectors that are not encoded yet.
 - A sketched dataset also reports `bytes_on_disk_per_vector`, which includes the kept vectors.
 
-The storage and the encoder are saved inside the project, not in `descriptor.json`. `dump`,
+The storage and the encoder are saved inside the project, not in the descriptor. `dump`,
 `load` and `rebuild` keep the storage, and `dump` and `load` also keep the fitted encoder.
 
 **Measurements.** Measured on 2026-11-23 on SISAP 2025 `ccnews` (dev): 603,664 vectors of
@@ -510,7 +538,7 @@ so a cursor divided the response and saved no computation. A request with `page_
 `400` with the kind `InvalidOption`.
 
 **`max_k`** is the largest `k` that a search of a dataset can ask for. It is 100 when the
-dataset is created without it. It is a setting of the dataset, kept in `descriptor.json`:
+dataset is created without it. It is a setting of the dataset, kept in its descriptor:
 
 - `POST /api/v1/datasets` with `"max_k": 1000` sets it when the dataset is created.
 - `POST /api/v1/admin/datasets/{id}/reload` with the body `{"max_k": 1000}` changes it.
@@ -546,9 +574,10 @@ into memory, and compresses it as it is read when the request accepts gzip.
 ### Followers
 
 A **follower** is a dataset that organizes the items of another dataset, its **leader**. It
-reads the items of the leader and does not copy them. It is stored in
-`<workdir>/datasets/<leader>.followers/<name>/`, outside the directory of the leader, and it is
-created and deleted without a change to the items of the leader. There are two kinds:
+reads the items of the leader and does not copy them. It is stored inside the project of the
+leader, in the directory `/project/followers/<name>` of the tree of the leader, and it is
+created and deleted without a change to the items of the leader. Until version 0.3.0 it was a
+database of its own in `<workdir>/datasets/<leader>.followers/<name>/`. There are two kinds:
 
 - A **partition follower** divides the items of a text or a dense dataset into partitions, one
   per key. A search in one partition evaluates only the items of that partition. Each result
@@ -742,26 +771,35 @@ arguments, and calls the routes above.
 
 `similarity-search rebuild --dataset <id>` creates a dense or a sparse dataset again from its
 items that are not deleted. It reads their vectors from the project, so the deleted items are
-not in the new project, and the `_id`s of the items can change. It attaches the followers to
-the new project and prints the state of each one. A follower of the new project is stale until
-it is rebuilt, and `--rebuild-followers` rebuilds every one in the same command:
+not in the new project, and the `_id`s of the items can change. The followers of a dataset are
+inside its project, so the new project has none: `rebuild` creates each follower again, with
+the spec and the policy that it had, and the new follower processes every item. It prints the
+state of each one:
 
 ```text
 Rebuild completed for 'vec': 99 item(s) reindexed into ./workdir/datasets/vec
-  follower vec/by_group: stale; build it again with similarity-search follower-rebuild --dataset vec --name by_group
-  follower vec/ids: stale; build it again with similarity-search follower-rebuild --dataset vec --name ids
+  follower vec/by_group: synchronized
+  follower vec/ids: synchronized
 ```
+
+`rebuild` reads the spec of each follower before it changes anything. A follower that it
+cannot open stops the command, and the dataset stays as it was: a stale follower gives exit
+code 5, and a follower whose plugin is not loaded gives exit code 4. Build that follower again
+with `follower-rebuild`, or delete it, and run `rebuild` again. While it works, `rebuild` keeps
+the old tree as `<id>.old` and its mapped files as `<id>.old.mapped`, and it removes them at
+the end. Until version 0.3.0 `rebuild` attached the followers to the new project and left them
+stale, and the option `--rebuild-followers` built them again. That option is removed.
 
 `rebuild` of a text dataset is refused with exit code 2: it is an unsupported operation. A
 text dataset keeps no text, so `rebuild` has no texts to index again. Create the dataset again
 with `build`, from the texts that the application keeps. Until version 0.3.0, `rebuild` of a
 text dataset read the stored texts and fitted a new vocabulary.
 
-`dump` copies the followers to `followers/` of the bundle, and `manifest.json` lists them. It
-copies them before the project. A server can append items during a `dump`, and this order
-ensures that a follower in the bundle has not processed an item that the project in the bundle
-does not have. `load` copies the followers next to the new dataset and attaches them to it. The
-project and its followers come from the same bundle, so the followers are not stale.
+`dump` and `load` carry the followers with their leader. The followers are inside the project,
+so they are in `tree/` of the bundle, and `manifest.toml` lists their names. The tree of a
+bundle is the tree at one moment, so a follower in the bundle has not processed an item that
+the project in the bundle does not have. After `load` the followers have the generation of
+their leader, so they are not stale.
 
 ### Plugins
 
@@ -874,7 +912,7 @@ GET /api/v1/plugins
 
 `similarity-search` loads the plugins of the file of `--config`, `config.toml` by default, before
 the commands that open a follower: `follower-create`, `follower-sync`, `follower-rebuild`,
-`rebuild --rebuild-followers`, and `searchbatch` and `postings` with `--follower`. The other
+`rebuild`, and `searchbatch` and `postings` with `--follower`. The other
 commands do not load them, because loading a plugin compiles its code. A missing file is not an
 error; a follower that needs a plugin then fails with exit code 4, and the message names the
 file. `follower-create` takes the options of a plugin type as JSON:
@@ -940,8 +978,16 @@ for that. `describe` of the command line reports the same fields as this route.
 
 ### Telemetry
 
-- `GET /api/v1/datasets/{id}/log?offset=&limit=` — the dataset's `op_log`: one record per
-  `search`, `ftsearch`, `append` or `delete`.
+- `GET /api/v1/datasets/{id}/log?offset=&limit=` — the operation log of the dataset: one
+  record per `search`, `ftsearch`, `append` or `delete`, the newest first. Each record is a
+  file of `/oplog` in the tree of the dataset. Its name is the UTC time, to the millisecond,
+  a counter of the server process and the extension `.json`, for example
+  `20261210T153012123-0000000042.json`, so the
+  records are in the order of the time also after the server starts again. Until version 0.3.0
+  the key of a record was the reading of a clock that starts again with the machine, and the
+  records of two runs of the server could be out of order. The log is not bounded: the server
+  removes no record. The log is part of the tree, so `dump` and `load` carry it, and deleting
+  the dataset deletes it.
 
 ```json
 {"status":"ok","total":4,"offset":0,"limit":1,
@@ -989,7 +1035,9 @@ POST /api/v1/admin/jobs/gc
 
 A job's state is `queued`, `running`, `blocked`, `completed` or `failed`.
 `GET /api/v1/jobs/{job_id}/result` sends the file the job wrote, in parts, except for `dump`, whose
-result is a directory: for that one it answers `{"bundle_dir": ..., "manifest": {...}}`.
+result is a directory: for that one it answers `{"bundle_dir": ..., "manifest": {...}}`, with
+the `manifest.toml` of the bundle as a JSON object. The result of `load` is the descriptor of
+the dataset that it created.
 
 Each job runs a command of `similarity-search` in a new Julia process. The package image of the
 server holds the compiled code of these commands: the precompilation of the package runs each
@@ -998,27 +1046,65 @@ command on 300 items (`server/src/precompile_workload.jl`). Measured on 2026-11-
 took 3.0 to 5.0 s on the same dataset. The precompilation of the package takes 46 s, once after
 each installation or update.
 
-A **bundle** of `dump` is a directory with `project/`, a copy of the project, `followers/`,
-`manifest.json`, and `dataset.jsonl`. `dataset.jsonl` holds the record of each item as one
-JSON line, in the order of `_id`:
+A **bundle** of `dump` is a directory with three entries:
 
-```json
-{"_id":1,"doc_id":"d1","keywords":["gato","year=2001"],"deleted":false}
+| entry | contents |
+| :--- | :--- |
+| `tree/` | the tree of the dataset, as `RocksFS.dump` writes it: parts named `part-0000.tar.zst`, `part-0001.tar.zst`, ..., and a `manifest.toml` with the SHA-256 of each part |
+| `mapped/` | the memory-mapped files of the project, at their paths under `<id>.mapped` |
+| `manifest.toml` | what describes the bundle |
+
+```toml
+format = "similarity-search-bundle"
+version = 1
+project_id = "vec"
+index_kind = "searchgraph"
+distance = "L2"
+edit_correction = false
+max_k = 100
+record_count = 724
+followers = ["by_group"]
+dumped_at = "2026-12-10T15:30:12.123"
+
+[[mapped]]
+path = "project/dense_vectors.mmapdb"
+rows = 724
+bytes = 135168
+sha256 = "..."
 ```
 
-A program in any language reads it with a JSON parser. It holds no vectors and no texts.
-`load` restores the dataset from `project/`. Then it writes the `doc_id` and the `keywords` of
-each line over the copy, so keywords edited in `dataset.jsonl` with a text editor or `jq` take
-effect. `load` reads every line before it copies anything. A line that is not a JSON object
-with `_id`, and a line with a field other than these four, stop it with exit code 2 and the
-number of the line. A bundle without `dataset.jsonl` is loaded from
-`project/` alone, and a dataset without items gives an empty `dataset.jsonl`.
+A part of `tree/` is a tar file compressed with zstd, and each file of the tree is a file of
+the tar: `tar` and `zstd` read a bundle without the engine. A row of the dataset is the JSON
+file `project/rows/<_id>.json`, with `_id`, `doc_id` and `keywords`. The tree also holds the
+descriptor, the operation log and the followers. A dataset without a distance, such as a BM25
+dataset, has no `distance` in the manifest. A text dataset has no mapped file.
 
-A bundle holds a copy of the project, so version 0.3.0 loads the bundles that version 0.3.0
-wrote. The engine of 0.3.0 does not open a project written by an earlier version, and `load`
-of such a bundle fails with exit code 70 and the kind `CorruptedStorage`. Create the dataset
-again and append its items. Until version 0.3.0 a line also had `schema_version`, `refs` and
-`meta`, and `load` ignored the `dataset.avro` of a bundle written before 2026-11-23.
+`load` creates a dataset with a new id. It checks the SHA-256 of each file of `mapped/`, and
+`RocksFS.load` checks the SHA-256 of each part of `tree/`, before anything is written. Then it
+makes the tree from the parts, writes the new id and the date of the load in the descriptor,
+and copies the mapped files. A bundle that fails a check, a manifest with a key that `load`
+does not know, and a dataset that the engine does not open leave nothing at the target, and
+`load` exits with code 70, or with the code of the engine error.
+
+**A dump of a dataset that a server holds.** `dump` opens the dataset read-only, so it runs
+while a server serves the dataset, and the bundle holds the tree as it was at that moment. The
+mapped files are outside the tree, and a server can append items during the dump. So `dump`
+copies from each mapped file the rows that it had when the dump opened it, and after the copy
+it reads the dataset again: the number of rows of the tree, and the mapped files with the
+number of rows of each one. An `append` writes the rows of its batch before what it indexes, so
+`dump` also checks that a dataset that keeps a `Float32` vector for each item has one row in
+the file of the vectors for each row of the tree, and that a sparse dataset has one item in its
+index for each row. When a check fails, `dump` removes the bundle and exits with code 5, and
+the message says what changed. Run `dump` again when nothing writes to the dataset, or unload
+the dataset first. One case is not detected: a quantized or sketched dataset without
+`keep_vectors`, when an `append` wrote its rows before the dump opened the tree and wrote its
+vectors after the dump finished.
+
+Version 0.4.0 loads the bundles that version 0.4.0 wrote. Until version 0.3.0 a bundle had
+`project/`, a copy of the database of the project, `followers/`, `manifest.json` and
+`dataset.jsonl`, with the record of each item as one JSON line, and `load` wrote the lines over
+the copy, so a line edited by hand took effect. `load` of such a bundle exits with code 70. To
+change the `doc_id` or the `keywords` of an item, delete the item and append it again.
 
 The result of `allknn` has one line per item: `{"id", "neighbors", "dists"}`. The result of
 `fft` is one object with `centers`, `assign`, `dists`, `covering`, `separation`, `costdists`
@@ -1075,6 +1161,16 @@ An error response contains two fields: `error`, the message, intended for a pers
 the concrete engine type, intended for a client that selects a behavior. Failures detected by a
 command line itself, such as a dataset directory that does not exist or an input file that
 cannot be read, return exit code `1`. They are detected before the engine is called.
+
+Since version 0.4.0 the engine has the kind `UnknownProject`, of the category `NotFound`:
+`open_project` of a directory that holds no project. Until version 0.3.0 `open_project` created
+a project there. The server answers `404` for a dataset that does not exist before it calls
+the engine, so a client of the routes sees this kind rarely. A command of `similarity-search`
+finds a dataset by the database of its tree. For a directory without a database it exits with
+code 1. For a tree without a project it exits with code 4, the kind `UnknownProject`. For a
+database of version 0.3 or earlier it exits with code 70, the kind `CorruptedStorage`. `build`
+of a dataset that exists exits with code 2, the kind `InvalidOption`: `create_project` writes
+over nothing.
 
 ## 6. Configuration
 

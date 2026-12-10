@@ -96,7 +96,7 @@ using JSON
 
         search_entry = log_body.entries[1]
         @test search_entry.details.index_uuid == "admin_test_ds"
-        # The server has no tokens (PLAN.md §5.18): it does not read the `Authorization` header
+        # The server has no tokens (CHANGELOG.md §5.18): it does not read the `Authorization` header
         # of that request, and a record does not say who made the request.
         @test !haskey(search_entry.details, :token_fingerprint) && !haskey(search_entry.details, :user)
         @test !occursin("admin-log-test-token", String(copy(resp.body)))

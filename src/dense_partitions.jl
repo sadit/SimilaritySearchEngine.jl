@@ -3,7 +3,7 @@
 #
 # A partition is a `SubDatabase` of the vectors of the index of the leader: its `map` is the
 # sorted list of the `_id`s of its members. A search scans that `SubDatabase`. A partition has no
-# graph (PLAN.md §5.18): a collection that needs one has it over all its items.
+# graph (CHANGELOG.md §5.18): a collection that needs one has it over all its items.
 
 export DensePartitions, new_partitions, restore_partition!, add_new_partition_members!, search_partition_live
 

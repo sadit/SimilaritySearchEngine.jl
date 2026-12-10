@@ -3,6 +3,7 @@ using JSON
 using TOML
 using HTTP
 using Dates
+import SHA
 using SparseArrays: SparseArrays
 
 # The value of `build --storage`: a JSON object, as the `storage` field of `POST /api/v1/datasets`.
@@ -84,17 +85,20 @@ function execute_build(cmd_args::Dict)
     kind = Server.parse_index_kind(index_kind)
     items = @cli_engine_call _read_items(kind, input_file)
     items isa Cint && return items
-    handle = SSE.create_project(workdir, project_id, spec)
+    # `create_project` writes over nothing: a dataset that exists is refused, with exit code 2.
+    handle = @cli_engine_call SSE.create_project(workdir, project_id, spec)
+    handle isa Cint && return handle
 
     inserted = isempty(items) ? 0 : SSE.append_items!(handle, items)
     inserted > 0 && SSE.index!(handle)
     # The project persists itself, which is also why `search`, `describe` and every job below
-    # reopen it instead of reading a separate file. The sidecar of the server holds what the
-    # project does not: `max_k` (CHANGELOG.md §5.16), which `dump` and `load` carry to a server.
-    SSE.close_project!(handle)
-    write(joinpath(workdir, project_id, "descriptor.json"), JSON.json(Dict(
+    # reopen it instead of reading a separate file. The descriptor, in the tree of the dataset
+    # (PLAN.md §5.19), holds what the project does not: `max_k` (CHANGELOG.md §5.16), which `dump`
+    # and `load` carry to a server.
+    DatasetTree.write_descriptor!(DatasetTree.tree_of(handle), Dict(
         "id" => project_id, "index_kind" => index_kind, "distance" => distance,
-        "created_at" => string(now(UTC)), "edit_correction" => false, "max_k" => max_k)))
+        "created_at" => string(now(UTC)), "edit_correction" => false, "max_k" => max_k))
+    SSE.close_project!(handle)
 
     println("Successfully built index with $inserted items. Saved to $(joinpath(workdir, project_id))")
     return 0
@@ -163,7 +167,10 @@ end
 
 Reopens a dataset by id, whichever of this codebase's two layouts it lives under --
 `<workdir>/datasets/<id>` for one created over HTTP, `<workdir>/<id>` for one built by the
-CLI. Prints an error and returns `nothing` when neither exists.
+CLI. Prints an error and returns `nothing` when neither holds a database. The engine raises
+its own error for a database that is not a dataset of this version, and for a tree without a
+project (`UnknownProject`): a command wraps this call in `@cli_engine_call`, which gives each
+one its exit code.
 
 This replaced a snapshot file per dataset, written by `build` and by every HTTP append, and
 read by each command that operated on a whole dataset. The engine persists its own index, so
@@ -172,11 +179,26 @@ that ran before a snapshot had been written failed with "snapshot not found". Th
 that wrote and read it were removed on 2026-09-13, together with the `JLD2` dependency.
 """
 function _open_handle(project_id::String, workdir::String; read_only::Bool=false, edit_correction::Bool=false)
-    for root in (joinpath(workdir, "datasets"), workdir)
-        isdir(joinpath(root, project_id)) || continue
-        return SSE.open_project(root, project_id; read_only, runtime=SSE.Runtime(; edit_correction))
+    root = _dataset_root(project_id, workdir)
+    if root === nothing
+        println("Error: dataset '$project_id' not found under $workdir")
+        return nothing
     end
-    println("Error: dataset '$project_id' not found under $workdir")
+    return SSE.open_project(root, project_id; read_only, runtime=SSE.Runtime(; edit_correction))
+end
+
+"""
+    _dataset_root(project_id, workdir) -> Union{Nothing, String}
+
+The directory that holds the tree of the dataset `project_id`: `<workdir>/datasets` for a
+dataset of the server, `<workdir>` for one that `build` wrote, or `nothing` when neither holds
+it. The tree is at `<root>/<id>` and its memory-mapped files at `<root>/<id>.mapped` (PLAN.md
+§5.19).
+"""
+function _dataset_root(project_id::String, workdir::String)
+    for root in (joinpath(workdir, "datasets"), workdir)
+        DatasetTree.is_dataset_dir(root, project_id) && return root
+    end
     return nothing
 end
 
@@ -206,8 +228,9 @@ function execute_allknn(cmd_args::Dict)
     println("Running allknn on dataset '$project_id' (k=$k)")
     # Read-only: a heavy job runs as a subprocess and the server may still hold this
     # project open for writing, and RocksDB's write lock is exclusive per process.
-    handle = _open_handle(project_id, workdir; read_only=true)
+    handle = @cli_engine_call _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
+    handle isa Cint && return handle
     rows = @cli_engine_call SSE.allknn(handle; k=k)
     rows isa Cint && return rows
 
@@ -233,8 +256,9 @@ function execute_fft(cmd_args::Dict)
     println("Running fft on dataset '$project_id' (k=$k)")
     # Read-only: a heavy job runs as a subprocess and the server may still hold this
     # project open for writing, and RocksDB's write lock is exclusive per process.
-    handle = _open_handle(project_id, workdir; read_only=true)
+    handle = @cli_engine_call _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
+    handle isa Cint && return handle
     R = @cli_engine_call SSE.fft(handle, k)
     R isa Cint && return R
 
@@ -265,8 +289,9 @@ function execute_neardup(cmd_args::Dict)
     println("Running neardup on dataset '$project_id' (epsilon=$epsilon)")
     # Read-only: a heavy job runs as a subprocess and the server may still hold this
     # project open for writing, and RocksDB's write lock is exclusive per process.
-    handle = _open_handle(project_id, workdir; read_only=true)
+    handle = @cli_engine_call _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
+    handle isa Cint && return handle
     R = @cli_engine_call SSE.neardup(handle, epsilon)
     R isa Cint && return R
 
@@ -299,8 +324,9 @@ function execute_hsp(cmd_args::Dict)
     println("Running hsp on dataset '$project_id' (k=$k)")
     # Read-only: a heavy job runs as a subprocess and the server may still hold this
     # project open for writing, and RocksDB's write lock is exclusive per process.
-    handle = _open_handle(project_id, workdir; read_only=true)
+    handle = @cli_engine_call _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
+    handle isa Cint && return handle
 
     # A line of the queries file is `{"vector": [...]}`, and nothing else.
     query_vecs = @cli_engine_call begin
@@ -427,8 +453,9 @@ function execute_closestpair(cmd_args::Dict)
     println("Running closestpair on dataset '$project_id' (min_k=$min_k)")
     # Read-only: a heavy job runs as a subprocess and the server may still hold this
     # project open for writing, and RocksDB's write lock is exclusive per process.
-    handle = _open_handle(project_id, workdir; read_only=true)
+    handle = @cli_engine_call _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
+    handle isa Cint && return handle
     pairs = @cli_engine_call SSE.closestpairs(handle; k=1, min_k=min_k)
     pairs isa Cint && return pairs
     isempty(pairs) && (println("closestpair: the project has no pair to report"); SSE.close_project!(handle); return 1)
@@ -503,8 +530,9 @@ function execute_describe(cmd_args::Dict)
     workdir = cmd_args["workdir"]
     out_file = get(cmd_args, "output", nothing)
 
-    handle = _open_handle(project_id, workdir; read_only=true)
+    handle = @cli_engine_call _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
+    handle isa Cint && return handle
     ds = handle.project
     engine = handle.engine
 
@@ -520,14 +548,13 @@ function execute_describe(cmd_args::Dict)
         "tombstone_ratio" => doc_count == 0 ? 0.0 : tombstones / doc_count,
     )
     # The largest k of a search when a server serves the dataset (CHANGELOG.md §5.16), from the
-    # sidecar of the server; a dataset without one has the default.
-    descriptor_file = joinpath(handle.dir, "descriptor.json")
-    desc["max_k"] = isfile(descriptor_file) ?
-        Server._descriptor_max_k(JSON.parse(read(descriptor_file); dicttype=Dict{String,Any})) : Server.DEFAULT_MAX_K
+    # descriptor of the dataset; a dataset without one has the default.
+    descriptor = DatasetTree.read_descriptor(DatasetTree.tree_of(handle))
+    desc["max_k"] = descriptor === nothing ? Server.DEFAULT_MAX_K : Server._descriptor_max_k(descriptor)
 
     if is_text
         # The vocabulary and the out-of-vocabulary counters of the queries. The project keeps
-        # no text (PLAN.md §5.18), so the report measures no documents.
+        # no text (CHANGELOG.md §5.18), so the report measures no documents.
         desc["vocab"] = SSE.vocabulary_report(handle)
     else
         # The distance of the dataset: a quantized or sketched index searches with the distance
@@ -584,30 +611,27 @@ end
 """
     _live_items(handle) -> (total::Int, live::Vector{SSE.AbstractItem}, without_payload::Int)
 
-Reads the records of the dense or sparse project of `handle` once, in the order of `_id`.
-`total` is the number of records. `live` holds one item per record that is not deleted, with
-its `doc_id`, its `keywords` and its vector, as `append_items!` takes it. `without_payload`
-counts the records that are not deleted and have no vector to index again, which are left out
-of `live`. The index of a quantized or sketched project holds codes, so its vectors are the
-ones it keeps (`keep_vectors`), read with `fetch_items`.
+Reads the items of the dense or sparse project of `handle` once, in the order of `_id`, with
+`fetch_items`. `total` is the number of rows. `live` holds one item per row that is not
+deleted, with its `doc_id`, its `keywords` and its vector, as `append_items!` takes it.
+`without_payload` counts the rows that are not deleted and have no vector to index again, which
+are left out of `live`. The index of a quantized or sketched project holds codes, so its vectors
+are the ones it keeps (`keep_vectors`).
 """
 function _live_items(handle)
-    ds, engine = handle.project, handle.engine
-    quantized = IndexEngine.isquantized(engine)
-    total, without_payload = 0, 0
+    engine = handle.engine
+    total = DatasetTree.row_count(DatasetTree.tree_of(handle), handle.project.rows.path)
+    without_payload = 0
     live = SSE.AbstractItem[]
-    # The keys of `cf_records` are big-endian `_id`s, so the records come in the order of `_id`.
-    for (_, v) in RocksDB.DBIterator(ds.db; cf=ds.cf_records)
-        record = JSON.parse(v, Schema.MetadataRecord)
-        total += 1
-        record._id in engine.deleted_ids && continue
-        payload = quantized ? only(SSE.fetch_items(handle, [record._id])).payload :
-                              IndexEngine.stored_payload(engine, record._id)
-        if payload === nothing
-            without_payload += 1
-            continue
+    for block in Iterators.partition(1:total, 10_000)
+        for item in SSE.fetch_items(handle, collect(block))
+            item._id in engine.deleted_ids && continue
+            if item.payload === nothing
+                without_payload += 1
+                continue
+            end
+            push!(live, _item(item.payload, item))
         end
-        push!(live, _item(payload, record))
     end
     return total, live, without_payload
 end
@@ -621,12 +645,18 @@ _item(payload::AbstractVector, record) = SSE.DenseItem(payload; doc_id=record.do
 `rebuild` (CHANGELOG.md §1): creates the dense or sparse dataset again from the items that are
 not deleted. It reads their vectors from the project, creates a new project with the same spec,
 and appends and indexes them. The deleted items are not in the new project, and the items get
-new `_id`s, from 1, in the order of the old ones. The old directory is kept as `<dir>.old`
-until the new project is complete. The followers are attached to the new project and are stale
-until they are rebuilt, which `--rebuild-followers` does in the same command.
+new `_id`s, from 1, in the order of the old ones. The old tree is kept as `<id>.old`, with its
+memory-mapped files as `<id>.old.mapped`, until the new project is complete.
+
+The followers of a dataset are inside its project (PLAN.md §5.19), so the new project has none.
+`rebuild` creates each follower again, with the spec and the policy that it had, and the new
+follower processes every item. A follower that cannot be opened, because it is stale or because
+its plugin is not loaded, stops the command before anything changes, with the exit code of the
+error. A follower whose directory is missing is not kept. The descriptor of the dataset is
+written to the new tree.
 
 A text dataset is refused with `SSE.UnsupportedOperation`, exit code 2: a text project keeps
-the index of a text and not the text (PLAN.md §5.18), so `rebuild` has no texts to index again.
+the index of a text and not the text (CHANGELOG.md §5.18), so `rebuild` has no texts to index again.
 The caller creates the dataset again with `build`, from its own texts, which also fits a new
 vocabulary. A quantized or sketched dataset without `keep_vectors` is refused in the same way,
 because it does not keep the vectors.
@@ -635,11 +665,15 @@ function execute_rebuild(cmd_args::Dict)
     project_id = cmd_args["dataset"]
     workdir = cmd_args["workdir"]
 
+    root = _dataset_root(project_id, workdir)
+    if root === nothing
+        println("Error: dataset '$project_id' not found under $workdir")
+        return 1
+    end
     # Read-only: a heavy job runs as a subprocess and the server may still hold this
-    # project open for writing, and RocksDB's write lock is exclusive per process.
-    handle = _open_handle(project_id, workdir; read_only=true)
-    handle === nothing && return 1
-    dir = handle.dir
+    # project open for writing, and the write lock of a tree is exclusive per process.
+    handle = @cli_engine_call SSE.open_project(root, project_id; read_only=true)
+    handle isa Cint && return handle
     engine = handle.engine
 
     # The fresh project has the spec of the old one.
@@ -651,55 +685,61 @@ function execute_rebuild(cmd_args::Dict)
         return cli_exit_code(refused)
     end
 
-    # The followers stay in `<dir>.followers`, beside the project, and are attached to the new
-    # project (CHANGELOG.md §5.12). A follower whose directory is missing is not kept.
-    old_followers = SSE.followers(handle)
-    follower_names = [_follower_short_name(st.name) for st in old_followers if !st.missing]
-    for st in old_followers
-        st.missing && println("The follower '$(st.name)' has no directory and is not kept.")
+    # The spec and the policy of each follower, read before anything changes.
+    kept = Tuple{String,Any,Any}[]
+    for st in SSE.followers(handle)
+        name = _follower_short_name(st.name)
+        if st.missing
+            println("The follower '$(st.name)' has no directory and is not kept.")
+            continue
+        end
+        f = @cli_engine_call SSE.open_follower(handle, name)
+        if f isa Cint
+            SSE.close_project!(handle; compact=false)
+            println("Nothing was rebuilt: `rebuild` creates each follower again from its spec, and it cannot read the ",
+                    "spec of '$(st.name)'. Build that follower again with similarity-search follower-rebuild ",
+                    "--dataset $project_id --name $name, or delete it with follower-delete, and run `rebuild` again.")
+            return f
+        end
+        push!(kept, (name, f.spec, f.policy))
     end
 
+    descriptor = DatasetTree.read_descriptor(DatasetTree.tree_of(handle))
     total, items, without_payload = _live_items(handle)
 
     println("Rebuilding dataset '$project_id': $total total record(s), $(length(engine.deleted_ids)) tombstoned, $(length(items)) will be reindexed" *
         (without_payload > 0 ? " ($without_payload live record(s) without a payload, also dropped)" : ""))
-    SSE.close_project!(handle)
+    SSE.close_project!(handle; compact=false)
 
     # A rebuild is a fresh project written from the live items, not an edit of the old one:
-    # the deleted rows disappear, and the ids are numbered again from 1. The old directory is
-    # moved aside rather than deleted until the new one is complete, so an interrupted rebuild
-    # leaves the previous project intact under `<dir>.old`.
-    root, name = dirname(dir), basename(dir)
-    stale = dir * ".old"
-    ispath(stale) && rm(stale; recursive=true)
-    mv(dir, stale)
+    # the deleted rows disappear, and the ids are numbered again from 1. The old tree and its
+    # mapped files are moved aside rather than deleted until the new project is complete, so an
+    # interrupted rebuild leaves the previous dataset intact under `<id>.old`.
+    path = joinpath(root, project_id)
+    stale = path * ".old"
+    for old in (stale, stale * ".mapped")
+        ispath(old) && rm(old; recursive=true)
+    end
+    mv(path, stale)
+    ispath(path * ".mapped") && mv(path * ".mapped", stale * ".mapped")
 
-    fresh = SSE.create_project(root, name, spec)
+    fresh = SSE.create_project(root, project_id, spec)
     reindexed = isempty(items) ? 0 : SSE.append_items!(fresh, items)
     reindexed > 0 && SSE.index!(fresh)
-    # The new project has a new generation: an attached follower is stale until it is rebuilt,
-    # here with --rebuild-followers or later with `follower-rebuild`.
     code = Cint(0)
-    for fname in follower_names
-        r = @cli_engine_call SSE.attach_follower!(fresh, fname)
-        r isa Cint && (code = r; continue)
-        if get(cmd_args, "rebuild-followers", false)
-            r = @cli_engine_call SSE.rebuild_follower!(fresh, fname)
-            r isa Cint && (code = r)
-        end
+    for (name, fspec, policy) in kept
+        r = @cli_engine_call SSE.create_follower(fresh, name, fspec; policy)
+        r isa Cint && (code = r)
     end
     statuses = SSE.followers(fresh)
+    # The descriptor holds what the project does not save (index kind, distance, `max_k`). The
+    # new tree gets it, so that a server reloads the rebuilt dataset.
+    descriptor === nothing || DatasetTree.write_descriptor!(DatasetTree.tree_of(fresh), descriptor)
     SSE.close_project!(fresh)
-    # `descriptor.json` is the HTTP server's own sidecar (index kind, distance, `max_k`),
-    # written next to the project rather than inside it, and `create_project`
-    # above knows nothing about it. Carrying it over is what lets a live server reload the
-    # rebuilt dataset -- without it, `POST /admin/datasets/{id}/reload` answers 404 for a
-    # dataset that is sitting right there on disk.
-    stale_descriptor = joinpath(stale, "descriptor.json")
-    isfile(stale_descriptor) && cp(stale_descriptor, joinpath(dir, "descriptor.json"); force=true)
     rm(stale; recursive=true)
+    rm(stale * ".mapped"; recursive=true, force=true)
 
-    println("Rebuild completed for '$project_id': $reindexed item(s) reindexed into $dir")
+    println("Rebuild completed for '$project_id': $reindexed item(s) reindexed into $path")
     _report_followers(project_id, statuses)
     return code
 end
@@ -709,7 +749,7 @@ end
 
 The error of a `rebuild` of a dataset whose project does not keep what was indexed, or `nothing`
 when the dataset can be rebuilt: a text dataset, which keeps the index of a text and not the
-text (PLAN.md §5.18), and a quantized or sketched dataset without `keep_vectors` (CHANGELOG.md
+text (CHANGELOG.md §5.18), and a quantized or sketched dataset without `keep_vectors` (CHANGELOG.md
 §5.14).
 """
 function _rebuild_refusal(project_id::AbstractString, spec)
@@ -730,28 +770,98 @@ end
     _dense_index_kind_name(index) -> String
 
 Best-effort `index_kind` string for a dense index instance, matching the strings
-`IndexEngine.create_engine`/the HTTP API's `index_type` accept -- used by `execute_dump`
-only when a dataset has no `descriptor.json` to read the *original* creation-time string
-back from (CLI-built datasets never write one, see the two-layout watch-out elsewhere in
-this file).
+`IndexEngine.create_engine`/the HTTP API's `index_type` accept.
 """
 _dense_index_kind_name(::SimilaritySearch.SearchGraph) = "searchgraph"
 _dense_index_kind_name(::SimilaritySearch.ExhaustiveSearch) = "exhaustive_search"
 _dense_index_kind_name(::SimilaritySearch.ParallelExhaustiveSearch) = "parallel_exhaustive_search"
 
+"The value of `format` in the `manifest.toml` of a bundle."
+const BUNDLE_FORMAT = "similarity-search-bundle"
+
+"The value of `version` in the `manifest.toml` of a bundle. It changes when the layout of a bundle changes."
+const BUNDLE_VERSION = 1
+
+"The keys of the `manifest.toml` of a bundle. `load` refuses a manifest with another key."
+const BUNDLE_MANIFEST_KEYS = ("format", "version", "project_id", "index_kind", "distance", "edit_correction", "max_k",
+                              "record_count", "followers", "dumped_at", "mapped")
+
+"The keys of an entry of `mapped` in the manifest of a bundle."
+const BUNDLE_MAPPED_KEYS = ("path", "rows", "bytes", "sha256")
+
+_mapped_shape(::SimilaritySearch.MMapMatrixDatabase{Dim,T}) where {Dim,T} = (Dim, T)
+
+"""
+    _copy_mapped(src, dst) -> Int
+
+Writes the rows of the memory-mapped file `src` to a new file `dst`, and returns their number.
+`src` is opened read-only, so it can be a file that a server has open. The copy holds the rows
+that `src` had when it was opened, and no row that was appended later. Its capacity is the
+smallest one that holds them.
+"""
+function _copy_mapped(src::AbstractString, dst::AbstractString)
+    db = SimilaritySearch.MMapMatrixDatabase(src; read_only=true)
+    try
+        n = length(db)
+        dim, T = _mapped_shape(db)
+        mkpath(dirname(dst))
+        out = SimilaritySearch.MMapMatrixDatabase(dst, dim, T; capacity_bits=max(8, ceil(Int, log2(max(n, 1)))))
+        try
+            for block in Iterators.partition(1:n, 65_536)
+                SimilaritySearch.append_items!(out, (db[i] for i in block))
+            end
+            flush(out)
+        finally
+            close(out)
+        end
+        return n
+    finally
+        close(db)
+    end
+end
+
+# The number of rows of the memory-mapped file `path`, as its header says now.
+function _mapped_rows(path::AbstractString)
+    db = SimilaritySearch.MMapMatrixDatabase(path; read_only=true)
+    try
+        return length(db)
+    finally
+        close(db)
+    end
+end
+
+# The memory-mapped files of a dataset, as paths under its `<id>.mapped` directory, sorted.
+function _mapped_files(mapped_root::AbstractString)
+    files = String[]
+    isdir(mapped_root) || return files
+    for (dir, _, names) in walkdir(mapped_root), name in names
+        push!(files, relpath(joinpath(dir, name), mapped_root))
+    end
+    return sort!(files)
+end
+
 """
     execute_dump(cmd_args::Dict) -> Int
 
-`dump` (CHANGELOG.md §4.4/§1): exports a dataset as a portable bundle directory --
-`dataset.jsonl` (the record of every item, deleted or not, one `Persistence.DumpRecord` per
-line, CHANGELOG.md §5.16), `project/` (a copy of the project directory, which is the index: `load`
-restores it as it is and never rebuilds it from the lines, so the bundle comes back with the
-same graph topology and posting lists it had when it was written), `followers/`, and
-`manifest.json` (index_kind/distance/edit_correction/max_k -- everything `load` needs to
-recreate a descriptor.json at the target). A dataset without items writes an empty
-`dataset.jsonl`.
-It opens the dataset read-only so it can run concurrently with a live server serving the
-same dataset (see `describe`'s identical `read_only=true` reasoning).
+`dump` (CHANGELOG.md §4.4/§1, PLAN.md §5.19): writes a dataset as a bundle directory.
+
+- `tree/` is the output of `RocksFS.dump` of the tree of the dataset: parts in tar and zstd,
+  and a manifest with the SHA-256 of each part. It holds the project, its followers, the
+  descriptor and the operation log. Each row is a JSON file inside a part.
+- `mapped/` holds the memory-mapped files of the project, at their paths under `<id>.mapped`.
+- `manifest.toml` has `format`, `version`, what `load` needs to write a descriptor
+  (`index_kind`, `distance`, `edit_correction`, `max_k`), `record_count`, `followers`,
+  `dumped_at`, and one `[[mapped]]` entry for each mapped file, with its `path`, its `rows`, its
+  `bytes` and its `sha256`.
+
+The dataset is opened read-only, so the command runs while a server holds the dataset. The
+bundle holds the tree as it was when the command opened it. A server can append to the dataset
+in the meantime, and the mapped files are outside the tree, so the command checks after the
+copy that the dataset did not change: the number of rows, and the files of `<id>.mapped` and
+their numbers of rows. For a project that keeps a `Float32` vector for each item, it also checks
+that the file of the vectors has one row for each row of the tree, and for a sparse project that
+the index has one item for each row. When a check fails, the bundle is removed and the command
+exits with code 5: the caller runs it again.
 """
 function execute_dump(cmd_args::Dict)
     project_id = cmd_args["dataset"]
@@ -763,167 +873,256 @@ function execute_dump(cmd_args::Dict)
         return 1
     end
 
-    handle = _open_handle(project_id, workdir; read_only=true)
-    handle === nothing && return 1
-    dir = handle.dir
-    ds = handle.project
+    root = _dataset_root(project_id, workdir)
+    if root === nothing
+        println("Error: dataset '$project_id' not found under $workdir")
+        return 1
+    end
+    handle = @cli_engine_call SSE.open_project(root, project_id; read_only=true)
+    handle isa Cint && return handle
     engine = handle.engine
+    fs = DatasetTree.tree_of(handle)
+    rows_path = handle.project.rows.path
+    mapped_root = joinpath(root, project_id * ".mapped")
 
-    records = Persistence.DumpRecord[]
-    # The keys of `cf_records` are big-endian `_id`s, so the lines come in the order of `_id`.
-    for (_, v) in RocksDB.DBIterator(ds.db; cf=ds.cf_records)
-        record = JSON.parse(v, Schema.MetadataRecord)
-        push!(records, Persistence.DumpRecord(record, record._id in engine.deleted_ids))
+    try
+        record_count = DatasetTree.row_count(fs, rows_path)
+        descriptor = DatasetTree.read_descriptor(fs)
+        follower_names = [_follower_short_name(st.name) for st in SSE.followers(handle) if !st.missing]
+        spec = SSE.project_spec(handle)
+
+        is_text = SSE.payload_kind(engine) === :text
+        if descriptor !== nothing
+            index_kind = get(descriptor, "index_kind", "unknown")
+            distance = get(descriptor, "distance", nothing)
+        elseif is_text
+            index_kind = wire_kind(engine)
+            distance = nothing
+        else
+            index_kind = wire_kind(engine)
+            distance = string(nameof(typeof(SimilaritySearch.distance(engine.backend.index))))
+        end
+
+        mkpath(output_dir)
+        # The tree, as this handle sees it: the moment at which the handle was opened.
+        RocksFS.dump(fs, joinpath(output_dir, "tree"))
+
+        mapped = Dict{String,Any}[]
+        for rel in _mapped_files(mapped_root)
+            dst = joinpath(output_dir, "mapped", rel)
+            rows = _copy_mapped(joinpath(mapped_root, rel), dst)
+            push!(mapped, Dict{String,Any}("path" => replace(rel, '\\' => '/'), "rows" => rows,
+                                           "bytes" => filesize(dst), "sha256" => bytes2hex(open(SHA.sha256, dst))))
+        end
+
+        indexed = engine.backend.index === nothing ? 0 : length(engine.backend.index)
+        problem = _dump_inconsistency(root, project_id, rows_path, record_count, mapped_root, mapped, spec, indexed)
+        if problem !== nothing
+            rm(output_dir; recursive=true, force=true)
+            println("Error: the dataset '$project_id' changed while it was dumped: $problem. Nothing was saved. ",
+                    "Run `dump` again, when nothing writes to the dataset.")
+            return Cint(5)
+        end
+
+        manifest = Dict{String,Any}(
+            "format" => BUNDLE_FORMAT,
+            "version" => BUNDLE_VERSION,
+            "project_id" => project_id,
+            "index_kind" => index_kind,
+            "edit_correction" => descriptor === nothing ? false : get(descriptor, "edit_correction", false) === true,
+            "max_k" => descriptor === nothing ? Server.DEFAULT_MAX_K : Server._descriptor_max_k(descriptor),
+            "record_count" => record_count,
+            "followers" => follower_names,
+            "dumped_at" => string(now(UTC)),
+            "mapped" => mapped,
+        )
+        # TOML has no null: a dataset without a distance, such as a BM25 one, has no `distance`.
+        distance === nothing || (manifest["distance"] = string(distance))
+        open(io -> TOML.print(io, manifest; sorted=true), joinpath(output_dir, "manifest.toml"), "w")
+
+        println("Dump completed: $record_count record(s), $(length(follower_names)) follower(s) and $(length(mapped)) mapped file(s) ",
+                "from '$project_id'. Saved to $output_dir")
+        return 0
+    finally
+        SSE.close_project!(handle; compact=false)
     end
+end
 
-    descriptor_file = joinpath(dir, "descriptor.json")
-    descriptor = isfile(descriptor_file) ? JSON.parse(read(descriptor_file); dicttype=Dict{String,Any}) : nothing
-    follower_names = [_follower_short_name(st.name) for st in SSE.followers(handle) if !st.missing]
+"""
+    _dump_inconsistency(root, project_id, rows_path, record_count, mapped_root, mapped, spec, indexed) -> Union{Nothing, String}
 
-    is_text = SSE.payload_kind(engine) === :text
-    if descriptor !== nothing
-        index_kind = get(descriptor, "index_kind", "unknown")
-        distance = get(descriptor, "distance", nothing)
-    elseif is_text
-        index_kind = wire_kind(engine)
-        distance = nothing
-    else
-        index_kind = wire_kind(engine)
-        distance = string(nameof(typeof(SimilaritySearch.distance(engine.backend.index))))
+What changed in a dataset while `dump` copied it, or `nothing`. The tree is opened again,
+read-only, and its number of rows is compared with `record_count`. The files of `mapped_root`
+and the number of rows of each one are compared with `mapped`, the entries of the manifest.
+
+An `append` writes the rows of its batch before what it indexes, so a dump that opens the tree
+in the middle sees more rows than items. Two specs are checked for it. A spec that keeps a
+`Float32` vector for each item has `record_count` rows in the file of the vectors. A sparse
+spec has `record_count` items in its index: `indexed` is the number of items of the index that
+the dump opened.
+"""
+function _dump_inconsistency(root, project_id, rows_path, record_count, mapped_root, mapped, spec, indexed)
+    now_count = DatasetTree.with_dataset_tree(fs -> DatasetTree.row_count(fs, rows_path), root, project_id; readonly=true)
+    now_count == record_count || return "it had $record_count row(s) and now it has $now_count"
+    files = [replace(rel, '\\' => '/') for rel in _mapped_files(mapped_root)]
+    files == [m["path"] for m in mapped] ||
+        return "its mapped files were $(join([m["path"] for m in mapped], ", ")) and now they are $(join(files, ", "))"
+    for m in mapped
+        rows = _mapped_rows(joinpath(mapped_root, m["path"]))
+        rows == m["rows"] || return "the mapped file $(m["path"]) had $(m["rows"]) row(s) and now it has $rows"
     end
-    SSE.close_project!(handle; compact=false)
-
-    mkpath(output_dir)
-    Persistence.write_dump_records(joinpath(output_dir, "dataset.jsonl"), records)
-
-    # The followers are copied before the project (CHANGELOG.md §5.12). A server can append to the
-    # dataset while this runs. A follower copied first has processed at most the items of the
-    # copied project, and processes the rest after `load`. A follower copied after the project
-    # could hold items that the copy of the project does not have.
-    isempty(follower_names) || mkpath(joinpath(output_dir, "followers"))
-    for fname in follower_names
-        cp(SSE.follower_dir(dirname(dir), project_id, fname), joinpath(output_dir, "followers", fname))
+    if spec isa SSE.DenseVectors && (spec.storage isa SSE.Float32Vectors || spec.storage.keep_vectors)
+        vectors = findfirst(m -> basename(m["path"]) == Persistence.DENSE_VECTORS_FILENAME, mapped)
+        have = vectors === nothing ? 0 : mapped[vectors]["rows"]
+        have == record_count || return "the tree has $record_count row(s) and the file of the vectors has $have: an append was in progress"
     end
+    if spec isa SSE.SparseVectors
+        indexed == record_count || return "the tree has $record_count row(s) and the index has $indexed item(s): an append was in progress"
+    end
+    return nothing
+end
 
-    # The project directory, copied whole: it is the index (posting lists, document vectors,
-    # the adjacency of the graph, the dense vector file). A bundle therefore restores only into
-    # an engine that reads this on-disk layout, and `dataset.jsonl` beside it is the part that
-    # any program reads, with a JSON parser.
-    project_copy = joinpath(output_dir, "project")
-    ispath(project_copy) && rm(project_copy; recursive=true)
-    cp(dir, project_copy)
+"""
+    _read_bundle_manifest(bundle_dir) -> Union{Dict{String,Any}, Cint}
 
-    manifest = Dict(
-        "project_id" => project_id,
-        "index_kind" => index_kind,
-        "distance" => distance,
-        "edit_correction" => descriptor === nothing ? false : get(descriptor, "edit_correction", false),
-        "max_k" => descriptor === nothing ? Server.DEFAULT_MAX_K : Server._descriptor_max_k(descriptor),
-        "record_count" => length(records),
-        "followers" => follower_names,
-        "dumped_at" => string(now(UTC)),
-    )
-    write(joinpath(output_dir, "manifest.json"), JSON.json(manifest))
-
-    println("Dump completed: $(length(records)) record(s) and $(length(follower_names)) follower(s) from '$project_id'. Saved to $output_dir")
-    return 0
+The `manifest.toml` of a bundle, checked, or the exit code of the refusal, which is printed. A
+bundle without a manifest exits with 1. A bundle of an earlier version, which has
+`manifest.json` and `project/`, a manifest of another format or version, and a manifest with a
+key that this version does not write exit with 70: no earlier layout is read (PLAN.md §5.19).
+"""
+function _read_bundle_manifest(bundle_dir::AbstractString)
+    path = joinpath(bundle_dir, "manifest.toml")
+    if !isfile(path)
+        if isfile(joinpath(bundle_dir, "manifest.json"))
+            println("Error: bundle '$bundle_dir' was written by an earlier version: it has manifest.json, and this version ",
+                    "reads manifest.toml, tree/ and mapped/. No earlier layout is read. Dump the dataset again with this version.")
+            return Cint(70)
+        end
+        println("Error: bundle '$bundle_dir' is missing manifest.toml")
+        return Cint(1)
+    end
+    manifest = try
+        TOML.parsefile(path)
+    catch e
+        e isa TOML.ParserError || rethrow()
+        println("Error: $path is not TOML: ", sprint(showerror, e))
+        return Cint(70)
+    end
+    if get(manifest, "format", nothing) != BUNDLE_FORMAT || get(manifest, "version", nothing) != BUNDLE_VERSION
+        println("Error: $path has the format $(repr(get(manifest, "format", nothing))) and the version ",
+                "$(repr(get(manifest, "version", nothing))); this version reads $(repr(BUNDLE_FORMAT)), version $BUNDLE_VERSION")
+        return Cint(70)
+    end
+    for key in sort!(collect(keys(manifest)))
+        key in BUNDLE_MANIFEST_KEYS && continue
+        println("Error: $path has the key $(repr(key)); a manifest has $(join(BUNDLE_MANIFEST_KEYS, ", "))")
+        return Cint(70)
+    end
+    for entry in get(manifest, "mapped", Any[])
+        ok = entry isa AbstractDict && all(k -> k in BUNDLE_MAPPED_KEYS, keys(entry)) && all(k -> haskey(entry, k), BUNDLE_MAPPED_KEYS) &&
+             entry["path"] isa AbstractString && !isabspath(entry["path"]) && !(".." in splitpath(entry["path"]))
+        ok && continue
+        println("Error: $path has an entry of `mapped` that is not {$(join(BUNDLE_MAPPED_KEYS, ", "))} with a relative path")
+        return Cint(70)
+    end
+    return manifest
 end
 
 """
     execute_load(cmd_args::Dict) -> Int
 
-`load` (CHANGELOG.md §4.4/§1): the inverse of `execute_dump` -- always targets the HTTP-layout
-directory (`<workdir>/datasets/{id}/`), so a subsequently-(re)started `serve` picks it up
-via `Server.reload_datasets!` with no extra step, regardless of which layout the original
-dump came from. Refuses to overwrite an existing target (`--dataset` must be a fresh id).
-Copies `project/` back as it is (see `execute_dump` for why this is a copy and not a
-reconstruction from the lines). When the bundle has `dataset.jsonl`, it then writes the
-record of each line (`doc_id` and `keywords`) over the copy, so that a record edited in the
-bundle with a text editor or `jq` takes effect (CHANGELOG.md §5.16). The lines are read before
-anything is copied, so a line that cannot be read leaves no dataset behind. The deleted items
-come from the copy of the project, not from `deleted`. A bundle without `dataset.jsonl` is
-loaded from `project/` alone. `Persistence.read_dump_records` refuses a line with a field that a record does
-not have, which stops `load` with exit code 2 and the number of the line. An edited `doc_id`
-replaces the earlier one: `Project.replace_metadata!` removes the entry of the earlier `doc_id`,
-so a fetch by it does not find the item. A bundle whose project the engine does not open, such as one
-written by an earlier version, exits with the code of the engine error and leaves no dataset.
+`load` (CHANGELOG.md §4.4/§1, PLAN.md §5.19): the inverse of `execute_dump`. It always writes the
+dataset of a server, `<workdir>/datasets/{id}`, so a server picks it up when it starts or with
+`reload`. It refuses a target that exists: `--dataset` is a new id.
+
+It checks the SHA-256 of each file of `mapped/` against the manifest, and `RocksFS.load` checks
+the SHA-256 of each part of `tree/`, before anything is written. Then it makes the tree of the
+dataset from `tree/`, writes the new id and the date in its descriptor, and copies the mapped
+files to `<id>.mapped`. The followers come with the tree, inside the project, with the
+generation of the project, so they are ready. At the end it opens the dataset with the engine.
+A bundle that fails a check, and a dataset that the engine does not open, leave nothing at the
+target, and the command exits with code 70, or with the code of the engine error.
 """
 function execute_load(cmd_args::Dict)
     bundle_dir = cmd_args["bundle"]
     target_id = cmd_args["dataset"]
     workdir = cmd_args["workdir"]
 
-    manifest_path = joinpath(bundle_dir, "manifest.json")
-    project_src = joinpath(bundle_dir, "project")
-    lines_src = joinpath(bundle_dir, "dataset.jsonl")
-    isfile(manifest_path) || (println("Error: bundle '$bundle_dir' is missing manifest.json"); return 1)
-    isdir(project_src) || (println("Error: bundle '$bundle_dir' is missing project/"); return 1)
-    manifest = JSON.parse(read(manifest_path); dicttype=Dict{String,Any})
-    records = isfile(lines_src) ? (@cli_engine_call Persistence.read_dump_records(lines_src)) : Persistence.DumpRecord[]
-    records isa Cint && return records
+    manifest = _read_bundle_manifest(bundle_dir)
+    manifest isa Cint && return manifest
+    tree_src = joinpath(bundle_dir, "tree")
+    isdir(tree_src) || (println("Error: bundle '$bundle_dir' is missing tree/"); return 1)
 
-    target_path = joinpath(workdir, "datasets", target_id)
-    if ispath(target_path)
-        println("Error: target dataset '$target_id' already exists at $target_path")
+    root = joinpath(workdir, "datasets")
+    target_path = joinpath(root, target_id)
+    target_mapped = target_path * ".mapped"
+    for existing in (target_path, target_mapped)
+        ispath(existing) || continue
+        println("Error: target dataset '$target_id' already exists at $existing")
         return 1
     end
-    followers_src = joinpath(bundle_dir, "followers")
-    followers_dst = target_path * ".followers"
-    if isdir(followers_src) && ispath(followers_dst)
-        println("Error: $followers_dst exists. It holds the followers of an earlier dataset '$target_id'; remove it first")
-        return 1
-    end
-    # The project comes back whole, then the lines are written over it: the copy carries the
-    # index, and the lines are what makes a record edited in `dataset.jsonl` take effect.
-    mkpath(dirname(target_path))   # `cp` creates the project directory itself, not its parent
-    cp(project_src, target_path)
-    isdir(followers_src) && cp(followers_src, followers_dst)
 
-    # Opened through the engine, not `Project.open_project`: a restored project carries the
-    # engine's own column families too, and RocksDB refuses an open that does not list every
-    # column family the directory holds.
-    handle = @cli_engine_call SSE.open_project(joinpath(workdir, "datasets"), target_id)
-    if handle isa Cint
-        # The engine does not open the project of the bundle, for example one written by an
-        # earlier version (PLAN.md §5.18). What this command copied is removed, so that the
-        # target id stays free.
-        rm(target_path; recursive=true, force=true)
-        isdir(followers_src) && rm(followers_dst; recursive=true, force=true)
-        println("Nothing was loaded: the copy of the bundle was removed from $target_path")
-        return handle
-    end
-    restored = 0
-    for rec in records
-        Project.replace_metadata!(handle.project, Schema.MetadataRecord(rec._id, rec.doc_id, rec.keywords))
-        restored += 1
-    end
-    # The project lists its followers already. Attaching each one writes the new id of its
-    # leader in it. The project and its followers come from the same bundle, so they have the
-    # same generation and the followers are not stale (CHANGELOG.md §5.12).
-    code = Cint(0)
-    if isdir(followers_dst)
-        for fname in sort(readdir(followers_dst))
-            r = @cli_engine_call SSE.attach_follower!(handle, fname)
-            r isa Cint && (code = r)
+    mapped = get(manifest, "mapped", Any[])
+    for entry in mapped
+        file = joinpath(bundle_dir, "mapped", entry["path"])
+        if !isfile(file)
+            println("Error: bundle '$bundle_dir' is missing the mapped file $(entry["path"])")
+            return Cint(70)
         end
+        if bytes2hex(open(SHA.sha256, file)) != entry["sha256"]
+            println("Error: the SHA-256 of the mapped file $(entry["path"]) of bundle '$bundle_dir' does not match the manifest")
+            return Cint(70)
+        end
+    end
+
+    remove_target() = (rm(target_path; recursive=true, force=true); rm(target_mapped; recursive=true, force=true))
+    mkpath(root)
+    fs = try
+        RocksFS.load(tree_src, target_path)
+    catch e
+        e isa RocksFS.FSError || rethrow()
+        remove_target()
+        println("Error: the tree of bundle '$bundle_dir' was not loaded: ", sprint(showerror, e))
+        return Cint(70)
+    end
+    try
+        # The descriptor came with the tree. It gets the new id and the date of the load, and
+        # what the manifest says for a dataset that had no descriptor.
+        descriptor = something(DatasetTree.read_descriptor(fs), Dict{String,Any}())
+        descriptor["id"] = target_id
+        descriptor["created_at"] = string(now(UTC))
+        get!(descriptor, "index_kind", get(manifest, "index_kind", "unknown"))
+        get!(descriptor, "distance", get(manifest, "distance", nothing))
+        get!(descriptor, "edit_correction", get(manifest, "edit_correction", false))
+        descriptor["max_k"] = Server._descriptor_max_k(haskey(descriptor, "max_k") ? descriptor : manifest)
+        DatasetTree.write_descriptor!(fs, descriptor)
+    finally
+        close(fs)
+    end
+    try
+        for entry in mapped
+            _copy_mapped(joinpath(bundle_dir, "mapped", entry["path"]), joinpath(target_mapped, entry["path"]))
+        end
+    catch
+        # A copy that fails leaves nothing at the target, so that the id stays free.
+        remove_target()
+        rethrow()
+    end
+
+    # Opened through the engine: a project that the engine does not open is not left behind.
+    handle = @cli_engine_call SSE.open_project(root, target_id)
+    if handle isa Cint
+        remove_target()
+        println("Nothing was loaded: what was written to $target_path was removed")
+        return handle
     end
     statuses = SSE.followers(handle)
     SSE.close_project!(handle)
 
-    descriptor = Dict(
-        "id" => target_id,
-        "index_kind" => get(manifest, "index_kind", "unknown"),
-        "distance" => get(manifest, "distance", nothing),
-        "created_at" => string(now(UTC)),
-        "edit_correction" => get(manifest, "edit_correction", false),
-        "max_k" => Server._descriptor_max_k(manifest),
-    )
-    write(joinpath(target_path, "descriptor.json"), JSON.json(descriptor))
-
-    println("Load completed: '$target_id' restored from bundle '$bundle_dir', with $restored line(s) of dataset.jsonl ",
-            "written over its records. Saved to $target_path")
+    println("Load completed: '$target_id' restored from bundle '$bundle_dir', with $(get(manifest, "record_count", 0)) ",
+            "record(s) and $(length(mapped)) mapped file(s). Saved to $target_path")
     _report_followers(target_id, statuses)
-    return code
+    return 0
 end
 
 # --- Followers (CHANGELOG.md §5.12, issue #5, phase 5b) ----------------------------------------
@@ -984,7 +1183,8 @@ end
 
 Opens a dataset for writing, for a command that changes it or its followers. Returns the exit
 code of the failure: `1` when the dataset does not exist, and `5` when another process holds
-it open, such as a server that has it loaded. RocksDB allows one writer per database.
+it open, such as a server that has it loaded. A tree has one writer: `RocksFS.openfs` raises the
+lock error of RocksDB, which is recognised by its message.
 """
 function _open_writable(project_id::String, workdir::String)
     handle = try
@@ -1159,13 +1359,12 @@ end
     needs_plugins(cmd_name, cmd_args) -> Bool
 
 Whether the command opens a follower, whose spec or key source can belong to a plugin:
-`follower-create`, `follower-sync`, `follower-rebuild`, `rebuild --rebuild-followers`, and
-`searchbatch` and `postings` with `--follower`. Loading a plugin compiles its code, so the other
+`follower-create`, `follower-sync`, `follower-rebuild`, `rebuild`, which creates the followers
+of the dataset again, and `searchbatch` and `postings` with `--follower`. Loading a plugin compiles its code, so the other
 commands do not load them.
 """
 function needs_plugins(cmd_name::AbstractString, cmd_args::AbstractDict)
-    cmd_name in ("follower-create", "follower-sync", "follower-rebuild") && return true
-    cmd_name == "rebuild" && return get(cmd_args, "rebuild-followers", false) === true
+    cmd_name in ("follower-create", "follower-sync", "follower-rebuild", "rebuild") && return true
     cmd_name in ("searchbatch", "postings") && return get(cmd_args, "follower", nothing) !== nothing
     return false
 end

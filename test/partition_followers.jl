@@ -32,7 +32,12 @@ pf_dense_corpus(rng) = begin
 end
 pf_exact_ids(X, members, q, k) = members[sortperm([sum(abs2, X[i] .- q) for i in members])[1:min(k, end)]]
 
-pf_lists(f) = Dict(copy(k) => copy(v) for (k, v) in RocksDB.DBIterator(f.state.parts.db; cf=f.state.parts.postings))
+# Every posting list of the partitions of a follower, by its path under `postings/`.
+function pf_lists(f)
+    lists = Dict{String,Vector{UInt8}}()
+    SimilaritySearchEngine.Tree.each_file((name, bytes) -> (lists[String(name)] = bytes), f.state.parts.postings)
+    lists
+end
 
 @testset "partition follower of a text leader equals the restricted global search" begin
     for textindex in (BM25(), VectorSpace())

@@ -68,7 +68,7 @@ using JSON
         @test vocab.queries > 0
         @test vocab.query_tokens > 0
         @test 0.0 <= vocab.query_oov_rate <= 1.0
-        # The report measures the queries. A text dataset keeps no text (PLAN.md §5.18), so it
+        # The report measures the queries. A text dataset keeps no text (CHANGELOG.md §5.18), so it
         # measures no documents.
         @test !any(k -> startswith(String(k), "live_") || startswith(String(k), "texts_"), keys(vocab))
 

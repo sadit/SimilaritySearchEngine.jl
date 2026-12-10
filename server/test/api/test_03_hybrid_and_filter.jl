@@ -9,7 +9,7 @@ using JSON
         lines = readlines(data_path)[1:200]
         docs = [JSON.parse(line; dicttype=Dict{String,Any}) for line in lines]
         # A value that a filter needs goes in the keywords of the item, as `field=value`
-        # (PLAN.md §5.18): here, whether the paragraph is long.
+        # (CHANGELOG.md §5.18): here, whether the paragraph is long.
         words(d) = length(split(d["text"]))
         threshold = sort(words.(docs))[100]
         long(d) = words(d) > threshold

@@ -190,7 +190,7 @@ end
 
 `similarity-search-ctl dump --dataset <id>` -> submits a `dump` job (`POST
 /api/v1/jobs/dump`), blocks until it finishes, then prints its result -- a JSON pointer
-(`bundle_dir` + the parsed `manifest.json`) rather than the bundle's raw file contents,
+(`bundle_dir` + the parsed `manifest.toml`) rather than the bundle's raw file contents,
 since the bundle is a directory on the *server's* filesystem, not something meant to be
 streamed to the CLI's caller (see `handle_get_job_result`'s `isdir` branch).
 """

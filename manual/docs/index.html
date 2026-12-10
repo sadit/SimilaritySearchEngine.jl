@@ -276,7 +276,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 <tr class="odd">
 <td style="text-align: left;">defined concepts</td>
-<td style="text-align: left;">RocksDB column families, inverted files, proximity graphs</td>
+<td style="text-align: left;">a tree of <code>RocksDB.RocksFS</code>, inverted files, proximity graphs</td>
 <td style="text-align: left;">HTTP status codes, exit codes, job spools</td>
 </tr>
 <tr class="even">
@@ -315,7 +315,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <section id="engine-functionality" class="level2">
 <h2 class="anchored" data-anchor-id="engine-functionality">Engine functionality</h2>
 <ul>
-<li><strong>Project lifecycle</strong>: <code>create_project</code>, <code>open_project</code> and <code>close_project!</code> manage the on-disk RocksDB directory and the associated search engine.</li>
+<li><strong>Project lifecycle</strong>: <code>create_project</code>, <code>open_project</code>, <code>close_project!</code> and <code>delete_project!</code> manage a project and its search engine. A project is a directory of a tree of <code>RocksDB.RocksFS</code>, which is one RocksDB database whose keys are paths. In a tree, the name of a file has an extension and the name of a directory has no dot (RocksDB.jl 1.2). <code>create_project(workdir, dataset, spec)</code> opens a tree for one project. <code>create_project(fs, dir, spec)</code> puts the project in a directory of a tree that the caller opened, which can hold many projects and the files of the caller.</li>
 <li><strong>Project specifications</strong>: <code>create_project</code> takes one value that describes the project (issue #2):
 <ul>
 <li>What it holds: <code>DenseVectors</code>, <code>SparseVectors</code> or <code>TextDocuments</code>.</li>
@@ -344,7 +344,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <li><strong>Logical deletion</strong>: <code>delete_item!</code> marks a document as deleted without modifying the index. Queries return such candidates with an explicit <code>deleted</code> field.</li>
 <li><strong>Recall calibration</strong>: <code>calibrate!</code> optimizes the beam search parameters for a set of target recall values, which <code>minrecall</code> then selects. It reports the recall each configuration reaches on queries that took no part in the tuning, with a bootstrap interval. <code>SearchStats</code> reports the number of distance computations a query performed.</li>
 <li><strong>Operations over an entire collection</strong>: in-process execution of all-pairs nearest neighbors (<code>allknn</code>), center selection (<code>fft</code>), closest pairs (<code>closestpairs</code>), and closest pairs between two collections (<code>bichromatic_kclosestpairs</code>).</li>
-<li><strong>Persistence</strong>: RocksDB column families for the records of the items and for the index structures, and memory-mapped files for dense vectors (<code>dense_vectors.mmapdb</code>).</li>
+<li><strong>Persistence</strong>: the directory of a project in its tree holds the records of the items and the index structures, and memory-mapped files outside the tree hold the dense vectors (<code>dense_vectors.mmapdb</code>). The <a href="./architecture.html#persistence-architecture">architecture guide</a> has the layout.</li>
 <li><strong>Typed errors</strong>: a failure raised by the engine is an <code>EngineError</code> in one of four categories (<code>InvalidRequest</code>, <code>NotFound</code>, <code>ConflictingState</code>, <code>StorageFailure</code>), so that a caller can act on a failure without interpreting its message.</li>
 </ul>
 </section>

@@ -274,6 +274,8 @@ window.Quarto = {
   </ul></li>
   <li><a href="#persistence-architecture" id="toc-persistence-architecture" class="nav-link" data-scroll-target="#persistence-architecture">Persistence Architecture</a>
   <ul class="collapse">
+  <li><a href="#the-two-forms-of-a-project" id="toc-the-two-forms-of-a-project" class="nav-link" data-scroll-target="#the-two-forms-of-a-project">The Two Forms of a Project</a></li>
+  <li><a href="#the-layout-of-a-project" id="toc-the-layout-of-a-project" class="nav-link" data-scroll-target="#the-layout-of-a-project">The Layout of a Project</a></li>
   <li><a href="#the-persisted-text-index" id="toc-the-persisted-text-index" class="nav-link" data-scroll-target="#the-persisted-text-index">The Persisted Text Index</a></li>
   <li><a href="#quantized-dense-indexes" id="toc-quantized-dense-indexes" class="nav-link" data-scroll-target="#quantized-dense-indexes">Quantized Dense Indexes</a></li>
   <li><a href="#sketched-dense-indexes" id="toc-sketched-dense-indexes" class="nav-link" data-scroll-target="#sketched-dense-indexes">Sketched Dense Indexes</a></li>
@@ -324,16 +326,17 @@ window.Quarto = {
 </header>
 
 
-<p>This document describes the internal design of <code>SimilaritySearchEngine.jl</code>: the organization of its modules, the engine type hierarchy, the separation between staging and indexing, the concurrency model, and the storage layout, which combines RocksDB column families with memory-mapped files.</p>
+<p>This document describes the internal design of <code>SimilaritySearchEngine.jl</code>: the organization of its modules, the engine type hierarchy, the separation between staging and indexing, the concurrency model, and the storage layout, which combines a tree of <code>RocksDB.RocksFS</code> with memory-mapped files.</p>
 <hr>
 <section id="subsystem-architecture-and-module-map" class="level2">
 <h2 class="anchored" data-anchor-id="subsystem-architecture-and-module-map">Subsystem Architecture and Module Map</h2>
-<p>The package has four submodules, and the files that define its public API:</p>
+<p>The package has five submodules, and the files that define its public API:</p>
 <ul>
 <li><strong><code>Schema</code></strong>: Defines the items that a caller appends (<code>DenseItem</code>, <code>SparseItem</code>, <code>TextItem</code>), the record of an item (<code>Schema.MetadataRecord</code>), and the filter of a JSON request (<code>Schema.matches_filter</code>).</li>
-<li><strong><code>Project</code></strong>: Stores the record of each item, and the index from a <code>doc_id</code> to the <code>_id</code>s of the items that have it (<code>ProjectManager</code>).</li>
+<li><strong><code>Tree</code></strong>: Has the names of the paths of a project in its tree, and the calls that read and write its files. No other module builds a path.</li>
+<li><strong><code>Project</code></strong>: Stores the record of each item, and the index from a <code>doc_id</code> to the <code>_id</code>s of the items that have it, in the directory of the project (<code>ProjectManager</code>).</li>
 <li><strong><code>IndexEngine</code></strong>: Implements the <code>AbstractSearchEngine</code> hierarchy over the indexes of <code>SimilaritySearch.jl</code> and <code>TextSearch.jl</code>. It also defines the project specifications (<code>specs.jl</code>): <code>DenseVectors</code>, <code>SparseVectors</code>, <code>TextDocuments</code> and the types they are built from.</li>
-<li><strong><code>Persistence</code></strong>: Provides storage adapters for RocksDB column families and memory-mapped files.</li>
+<li><strong><code>Persistence</code></strong>: Provides the stores of an index: directories of the tree of the project, and memory-mapped files.</li>
 <li><strong><code>embedded.jl</code></strong>: Implements <code>EmbeddedEngine</code> and exports the public API (<code>create_project</code>, <code>append_items!</code>, <code>search</code>, and others).</li>
 <li><strong><code>events.jl</code>, <code>followers.jl</code>, <code>partition_followers.jl</code> and <code>keyword_followers.jl</code></strong>: Implement the events of a project and the follower datasets, which are part of the public API.</li>
 </ul>
@@ -344,6 +347,7 @@ window.Quarto = {
 <div>
 <pre class="mermaid mermaid-js">flowchart LR
     Schema["Schema&lt;br/&gt;&lt;small&gt;items, MetadataRecord (_id, doc_id,&lt;br/&gt;keywords), filters&lt;/small&gt;"]
+    Tree["Tree&lt;br/&gt;&lt;small&gt;paths of a project,&lt;br/&gt;reads, writes, batches&lt;/small&gt;"]
     Project["Project&lt;br/&gt;&lt;small&gt;ProjectManager: records,&lt;br/&gt;doc_id index&lt;/small&gt;"]
     IndexEngine["IndexEngine&lt;br/&gt;&lt;small&gt;AbstractSearchEngine hierarchy&lt;/small&gt;"]
     Persistence["Persistence&lt;br/&gt;&lt;small&gt;EngineStore, AdjacencyStore, ...&lt;/small&gt;"]
@@ -351,6 +355,8 @@ window.Quarto = {
     Caller(["Host Julia script, or&lt;br/&gt;SimilaritySearchServer"])
 
     Schema --&gt; Project
+    Tree --&gt; Project
+    Tree --&gt; Persistence
     Schema --&gt; Embedded
     Project --&gt; Embedded
     IndexEngine --&gt; Embedded
@@ -364,7 +370,7 @@ window.Quarto = {
 </div>
 <section id="decoupling-of-subsystems" class="level3">
 <h3 class="anchored" data-anchor-id="decoupling-of-subsystems">Decoupling of Subsystems</h3>
-<p><code>IndexEngine</code> and <code>Persistence</code> operate independently of <code>Project</code> and <code>Schema</code>: - <code>IndexEngine</code> does not depend on RocksDB. It communicates with persistence only through callbacks of the form <code>(index, sp, ep) -&gt; nothing</code>. - <code>Persistence</code> stores serialized Julia objects through key-value interfaces, and does not interpret the contents of an index. - <code>embedded.jl</code> combines these components into one engine.</p>
+<p><code>IndexEngine</code> and <code>Persistence</code> operate independently of <code>Project</code> and <code>Schema</code>: - <code>IndexEngine</code> does not depend on the storage. It communicates with persistence only through callbacks of the form <code>(index, sp, ep) -&gt; nothing</code>. - <code>Persistence</code> saves the fields and the blocks of an index as files of the tree, through <code>Tree</code>. It does not interpret the contents of an index. - <code>embedded.jl</code> combines these components into one engine.</p>
 </section>
 <section id="the-record-of-an-item" class="level3">
 <h3 class="anchored" data-anchor-id="the-record-of-an-item">The Record of an Item</h3>
@@ -429,7 +435,7 @@ window.Quarto = {
 <p><code>create_project</code> has one keyword, <code>runtime=Runtime(...)</code>. <code>Runtime</code> holds the options that are not saved with the project (<code>maxbatches</code>, the size of the cache of posting lists, <code>edit_correction</code>), and <code>open_project</code> takes it as well. Everything that is saved with the project is in the spec.</p>
 <p>The engine dispatches on the type of the spec. <code>IndexEngine.create_engine(spec; ...)</code> has one method for each of <code>DenseVectors</code>, <code>SparseVectors</code> and <code>TextDocuments</code>, and <code>open_project</code> chooses how to restore the engine from the type of the saved spec.</p>
 <p><strong>Saved form.</strong> <code>create_project</code> saves the spec in the engine field <code>:spec</code>, as a dictionary with the structure of the JSON form of the HTTP API: <code>{"dense": {"distance": ..., "index": {"graph": {"minrecall": 0.9}}, "storage": {"float32": {}}}}</code>. A dictionary does not depend on the names of the Julia types of the spec. The distance is stored as the <code>SimilaritySearch</code> value. The text model of a <code>DefaultProfile</code> is stored with its options. A <code>BaseProfile</code> and a <code>FitFromCorpus</code> are stored by the engine in the fields <code>:profile</code> and <code>:fitspec</code>, and the dictionary only names which one it is. <code>project_spec(h)</code> returns the spec of an open project.</p>
-<p><strong>A directory without a project.</strong> <code>open_project</code> of a directory that holds no saved spec creates the default project of <code>create_project(workdir, dataset)</code>, and saves it. A project written by an earlier version of the engine is refused (see <a href="#project-reopening-lifecycle">Project Reopening Lifecycle</a>).</p>
+<p><strong>A directory without a project.</strong> <code>open_project</code> creates nothing. It raises <code>UnknownProject</code> for a directory that holds no project. <code>create_project</code> needs a directory that does not exist, and it raises <code>InvalidOption</code> for a directory that holds files. <code>delete_project!</code> removes a project. A project written by an earlier version of the engine is refused (see <a href="#project-reopening-lifecycle">Project Reopening Lifecycle</a>). Before 0.4.0, <code>open_project</code> of a directory without a saved spec created the default project.</p>
 </section>
 <section id="engine-type-hierarchy" class="level2">
 <h2 class="anchored" data-anchor-id="engine-type-hierarchy">Engine Type Hierarchy</h2>
@@ -564,13 +570,13 @@ window.Quarto = {
 <ol type="1">
 <li><strong><code>SearchGraph</code> (Dense Engine)</strong>:
 <ul>
-<li><code>append_items!</code> writes the <code>Vector{Float32}</code> arrays to the memory-mapped file <code>dense_vectors.mmapdb</code>, and the records to RocksDB. The operation is durable and costs <span class="math inline">\(O(1)\)</span> per vector. It does not construct graph edges.</li>
+<li><code>append_items!</code> writes the <code>Vector{Float32}</code> arrays to the memory-mapped file <code>dense_vectors.mmapdb</code>, and the records to the tree of the project. The operation is durable and costs <span class="math inline">\(O(1)\)</span> per vector. It does not construct graph edges.</li>
 <li><code>index!</code> evaluates the backlog range <code>length(index)+1:length(database(index))</code> and builds proximity graph connections via <code>SimilaritySearch.index!</code>.</li>
 </ul></li>
 <li><strong><code>FullTextEngine</code> (Text Engine)</strong>:
 <ul>
 <li><code>append_items!</code> holds the texts and the records of the items in memory. It writes nothing to disk.</li>
-<li><code>index!</code> encodes the pending texts as one block, and inserts the block into the inverted index. It writes the block of the index and the records of its items to RocksDB in one <code>WriteBatch</code>. Then it drops the texts from memory.</li>
+<li><code>index!</code> encodes the pending texts as one block, and inserts the block into the inverted index. It writes the block of the index and the records of its items to the tree of the project in one batch. Then it drops the texts from memory.</li>
 <li>The first <code>index!</code> of a project created with <code>FitFromCorpus</code> or <code>DefaultProfile</code> fits the <code>TextProfile</code> on the pending texts before it indexes them. It saves the profile before it writes the first block, so a project never holds an index without the profile that reads it. A project created with <code>BaseProfile</code> has its profile before its first item.</li>
 </ul></li>
 <li><strong><code>ExhaustiveSearch</code> and <code>InvertedFile</code> (Sparse Engine)</strong>:
@@ -590,7 +596,7 @@ window.Quarto = {
 <p>A text project keeps the index of a text, and it does not keep the text. The caller gives each text once, in <code>append_items!</code>, and the engine holds it in memory until <code>index!</code>. The rules that follow from this are:</p>
 <ul>
 <li><strong>An item is saved when it is indexed.</strong> A process that stops between <code>append_items!</code> and <code>index!</code> loses the items appended since the last <code>index!</code>. The caller appends them again.</li>
-<li><strong>A record and its index entry are written together.</strong> They are in one <code>WriteBatch</code>, so a project never holds a record without its index entry, or an index entry without its record.</li>
+<li><strong>A record and its index entry are written together.</strong> They are in one batch of the tree, so a project never holds a record without its index entry, or an index entry without its record.</li>
 <li><strong>A pending item is in the handle.</strong> Until <code>index!</code>, <code>fetch_items</code> and <code>exists</code> find the item in the handle that appended it, and a search does not return it. <code>delete_item!</code> of a pending item raises <code>PendingBacklog</code>, because the deleted mark would be saved and the item would not.</li>
 <li><strong><code>close_project!</code> drops the pending items.</strong> It writes a warning to the log with their number. Call <code>index!</code> before <code>close_project!</code>.</li>
 <li><strong><code>fetch_items</code> returns no text.</strong> The <code>payload</code> of an item of a text project is <code>nothing</code>. The application keeps the texts, and reads the text of a result by its <code>doc_id</code>.</li>
@@ -667,59 +673,321 @@ window.Quarto = {
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a>stats <span class="op">=</span> <span class="fu">SearchStats</span>()</span>
 <span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>results <span class="op">=</span> <span class="fu">search</span>(h, query, <span class="fl">10</span>; stats)</span>
 <span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>stats.distance_evaluations</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p><code>search</code>, <code>ftsearch</code> and the filtered form of <code>search</code> accept this argument. For a filtered search, the value is the cost of the candidate search that was executed, not of the <code>k</code> results that satisfied the predicate. Each call overwrites the field; values are not accumulated. The server obtains the <code>distance_evaluations</code> field of its <code>op_log</code> from this mechanism.</p>
+<p><code>search</code>, <code>ftsearch</code> and the filtered form of <code>search</code> accept this argument. For a filtered search, the value is the cost of the candidate search that was executed, not of the <code>k</code> results that satisfied the predicate. Each call overwrites the field; values are not accumulated. The server obtains the <code>distance_evaluations</code> field of its operation log from this mechanism.</p>
 <hr>
 </section>
 </section>
 <section id="persistence-architecture" class="level2">
 <h2 class="anchored" data-anchor-id="persistence-architecture">Persistence Architecture</h2>
-<p>A project is stored in the column families of one RocksDB database and in memory-mapped files. A write modifies only the segments it affects. A follower of the project has its own database, in another directory (see <a href="#names-and-storage">Names and Storage</a>).</p>
+<p>A project is stored in a directory of a <strong>tree</strong> and in memory-mapped files (<code>PLAN.md</code> §5.19). A tree is one RocksDB database of <code>RocksDB.RocksFS</code>, a module of RocksDB.jl. The keys of that database are paths, such as <code>/project/rows/0000000001.json</code>, and the value of a key is the contents of the file with that path. The name of a file has an extension, and the name of a directory has no dot, so a path is a file or a directory by its text (see <a href="#the-layout-of-a-project">The Layout of a Project</a>). A directory exists while a file is under it. A write modifies only the files it affects. A follower of the project is a directory inside the directory of its leader (see <a href="#names-and-storage">Names and Storage</a>).</p>
+<p>Before 0.4.0, a project was a RocksDB database of its own, with one column family for each part of the project, and each follower was one more database.</p>
+<section id="the-two-forms-of-a-project" class="level3">
+<h3 class="anchored" data-anchor-id="the-two-forms-of-a-project">The Two Forms of a Project</h3>
+<p><code>create_project</code>, <code>open_project</code> and <code>delete_project!</code> have two forms. The first form opens a tree for one project. The second form takes a tree that the caller opened with <code>RocksFS.openfs</code>, and a directory of it.</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 33%">
+<col style="width: 33%">
+<col style="width: 33%">
+</colgroup>
+<thead>
+<tr class="header">
+<th></th>
+<th><code>create_project(workdir, dataset, spec)</code></th>
+<th><code>create_project(fs, dir, spec)</code></th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>The tree</td>
+<td><code>&lt;workdir&gt;/&lt;dataset&gt;</code>, opened by the project</td>
+<td><code>fs</code>, opened by the caller</td>
+</tr>
+<tr class="even">
+<td>The directory of the project</td>
+<td><code>/project</code></td>
+<td><code>dir</code>, for example <code>/collections/laws/dense</code></td>
+</tr>
+<tr class="odd">
+<td>The name of the project</td>
+<td><code>dataset</code></td>
+<td>the last name of <code>dir</code></td>
+</tr>
+<tr class="even">
+<td>The memory-mapped files</td>
+<td><code>&lt;workdir&gt;/&lt;dataset&gt;.mapped/project/</code></td>
+<td><code>&lt;directory of the tree&gt;.mapped/&lt;dir&gt;/</code></td>
+</tr>
+<tr class="odd">
+<td><code>close_project!</code></td>
+<td>closes the tree</td>
+<td>leaves the tree open</td>
+</tr>
+<tr class="even">
+<td>Compaction</td>
+<td><code>close_project!</code> and <code>compact_project!</code> compact the tree</td>
+<td>the caller compacts the tree, with <code>RocksFS.compact!(fs)</code></td>
+</tr>
+<tr class="odd">
+<td>A read-only project</td>
+<td><code>open_project(workdir, dataset; read_only=true)</code></td>
+<td>a tree that was opened read-only</td>
+</tr>
+</tbody>
+</table>
+<p>A tree of the caller can hold many projects, and the files of the caller:</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">SimilaritySearchEngine</span></span>
+<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">RocksDB.RocksFS</span></span>
+<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a>fs <span class="op">=</span> <span class="fu">openfs</span>(<span class="st">"/data/corpus"</span>)</span>
+<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a>dense <span class="op">=</span> <span class="fu">create_project</span>(fs, <span class="st">"/collections/laws/dense"</span>, <span class="fu">DenseVectors</span>(Dist.<span class="fu">NormCosine</span>(); index<span class="op">=</span><span class="fu">Exhaustive</span>()))</span>
+<span id="cb5-6"><a href="#cb5-6" aria-hidden="true" tabindex="-1"></a>text <span class="op">=</span> <span class="fu">create_project</span>(fs, <span class="st">"/collections/laws/text"</span>, <span class="fu">TextDocuments</span>(<span class="fu">DefaultProfile</span>(<span class="op">:</span>es)))</span>
+<span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a><span class="fu">write</span>(fs, <span class="st">"/collections/laws/documents/law-17.json"</span>, document)    <span class="co"># a file of the caller</span></span>
+<span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb5-9"><a href="#cb5-9" aria-hidden="true" tabindex="-1"></a><span class="fu">close_project!</span>(dense)</span>
+<span id="cb5-10"><a href="#cb5-10" aria-hidden="true" tabindex="-1"></a><span class="fu">close_project!</span>(text)</span>
+<span id="cb5-11"><a href="#cb5-11" aria-hidden="true" tabindex="-1"></a><span class="fu">close</span>(fs)                                                          <span class="co"># the caller closes its tree</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>The rules are the same in both forms:</p>
+<ul>
+<li><strong>The directory of a project has no dot in any of its names</strong>, as every directory of a tree. <code>create_project(fs, "/collections/v1.2", spec)</code> raises <code>InvalidOption</code>.</li>
+<li><strong><code>create_project</code> writes over nothing.</strong> The directory of the new project must not exist. A directory that holds files, of a project or of the caller, raises <code>InvalidOption</code>.</li>
+<li><strong><code>open_project</code> creates nothing.</strong> A directory that does not exist raises <code>UnknownProject</code>.</li>
+<li><strong><code>delete_project!</code> removes a project</strong>, with its followers and its memory-mapped files. <code>delete_project!(workdir, dataset)</code> removes the tree at <code>&lt;workdir&gt;/&lt;dataset&gt;</code>, with everything that it holds, and the directory <code>&lt;workdir&gt;/&lt;dataset&gt;.mapped</code>. <code>delete_project!(fs, dir)</code> removes the directory <code>dir</code> with one range deletion, and then the mapped files of the project. It does not touch the rest of the tree. The project must not be open.</li>
+<li><strong>The name of a project</strong> is used in messages and in the names of its followers. Two projects of one tree can have the same name, when their directories end with the same name.</li>
+<li><strong>A read-only handle</strong> sees the project as it was when its tree was opened. To see newer items, the caller opens the tree and the project again.</li>
+<li><strong>One process writes a tree.</strong> RocksDB gives the write lock of a database to one process. Another process can open the tree read-only. The projects of one tree share the writer lock of the tree: two projects that index at the same time write their batches one after the other.</li>
+</ul>
+</section>
+<section id="the-layout-of-a-project" class="level3">
+<h3 class="anchored" data-anchor-id="the-layout-of-a-project">The Layout of a Project</h3>
 <div class="cell" data-layout-align="default">
 <div class="cell-output-display">
 <div>
 <p></p><figure class="figure"><p></p>
 <div>
 <pre class="mermaid mermaid-js">flowchart TB
-    subgraph db["RocksDB Project Directory"]
-        records[("records&lt;br/&gt;&lt;small&gt;_id → MetadataRecord&lt;/small&gt;")]
-        idxdoc[("idx_docid&lt;br/&gt;&lt;small&gt;doc_id → _ids&lt;/small&gt;")]
-        oplog[("op_log")]
-        engine[("engine&lt;br/&gt;&lt;small&gt;Field-level engine state&lt;/small&gt;")]
-        adj[("searchgraph_adj&lt;br/&gt;&lt;small&gt;object_id → direct neighbors&lt;/small&gt;")]
-        sparsedb[("sparse_db&lt;br/&gt;&lt;small&gt;Encoded object blocks&lt;/small&gt;")]
-        postings[("invfile_postings&lt;br/&gt;&lt;small&gt;token → document ids&lt;/small&gt;")]
-        docvecs[("invfile_docvecs&lt;br/&gt;&lt;small&gt;document → indexed vector&lt;/small&gt;")]
+    subgraph tree["The directory of a project, in its tree"]
+        layout[("layout.txt&lt;br/&gt;&lt;small&gt;the number of the layout&lt;/small&gt;")]
+        rows[("rows/&lt;br/&gt;&lt;small&gt;one MetadataRecord per _id&lt;/small&gt;")]
+        docid[("docid/&lt;br/&gt;&lt;small&gt;the _ids of each doc_id&lt;/small&gt;")]
+        fields[("fields/&lt;br/&gt;&lt;small&gt;one saved field per file&lt;/small&gt;")]
+        adj[("adjacency/&lt;br/&gt;&lt;small&gt;the direct neighbors of each _id&lt;/small&gt;")]
+        sparse[("sparse/&lt;br/&gt;&lt;small&gt;blocks of sparse vectors&lt;/small&gt;")]
+        postings[("postings/&lt;br/&gt;&lt;small&gt;the document ids of each token&lt;/small&gt;")]
+        docvecs[("docvecs/&lt;br/&gt;&lt;small&gt;document vectors, 1,024 per file&lt;/small&gt;")]
+        followers[("followers/&lt;br/&gt;&lt;small&gt;one directory per follower&lt;/small&gt;")]
     end
-    mmapfile[["dense_vectors.mmapdb&lt;br/&gt;&lt;small&gt;Memory-Mapped Vector File&lt;/small&gt;"]]
+    mmapfile[["dense_vectors.mmapdb&lt;br/&gt;&lt;small&gt;memory-mapped file, outside the tree&lt;/small&gt;"]]
 
-    ProjectManager -- "put_metadata! / get_metadata" --&gt; records
-    ProjectManager -- "find_all_by_doc_id" --&gt; idxdoc
-    EngineStore -- "save_field! / load_field" --&gt; engine
-    AdjacencyStore -- "save_neighbors! / load_neighbors" --&gt; adj
-    InvertedFileObjectStore -- "append_objects!" --&gt; sparsedb
+    ProjectManager -- "put_metadata! / get_metadata" --&gt; rows
+    ProjectManager -- "find_all_by_doc_id" --&gt; docid
+    EngineStore -- "save_field! / load_field" --&gt; fields
+    AdjacencyStore -- "add_neighbors! / load_neighbors" --&gt; adj
+    InvertedFileObjectStore -- "append_objects!" --&gt; sparse
     InvertedIndexStore -- "load_invfile_docvecs" --&gt; docvecs
     append_dense["append_items! (Dense)"] --&gt; mmapfile
-    index_text["index! (Text)&lt;br/&gt;&lt;small&gt;one WriteBatch per block&lt;/small&gt;"] --&gt; postings
+    index_text["index! (Text)&lt;br/&gt;&lt;small&gt;one batch per block&lt;/small&gt;"] --&gt; postings
     index_text --&gt; docvecs
-    index_text --&gt; records
-    index_text --&gt; idxdoc
+    index_text --&gt; rows
+    index_text --&gt; docid
 </pre>
 </div>
 <p></p></figure><p></p>
 </div>
 </div>
 </div>
-<p>Every project has <code>records</code>, <code>idx_docid</code>, <code>op_log</code> and <code>engine</code>. The other column families hold the index of one kind of project: <code>searchgraph_adj</code> for a graph, <code>sparse_db</code> for a sparse project, and <code>invfile_postings</code> and <code>invfile_docvecs</code> for a text project. The engine does not write <code>op_log</code>. The server writes its operation log there.</p>
-<p>The engine writes the record of an item and the entry of its <code>doc_id</code> in one batch. A dense or a sparse project writes them in <code>append_items!</code>. A text project writes them in <code>index!</code>, in the batch of the block that indexes the item.</p>
+<p>Every name of the table is under the directory of the project:</p>
+<table class="caption-top table">
+<thead>
+<tr class="header">
+<th>path</th>
+<th>contents</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>layout.txt</code></td>
+<td>the number of this layout, <code>1</code></td>
+</tr>
+<tr class="even">
+<td><code>rows/&lt;_id&gt;.json</code></td>
+<td>the record of an item, as JSON</td>
+</tr>
+<tr class="odd">
+<td><code>docid/&lt;doc_id&gt;/&lt;_id&gt;.id</code></td>
+<td>an empty file for each item that has the <code>doc_id</code></td>
+</tr>
+<tr class="even">
+<td><code>fields/&lt;name&gt;.jls</code></td>
+<td>one saved field: the spec, the profile, the deleted ids, the generation, the names of the followers, the state of the index</td>
+</tr>
+<tr class="odd">
+<td><code>postings/&lt;token&gt;.u32</code></td>
+<td>the posting list of a token of a text project: the ascending ids of its documents, as <code>UInt32</code></td>
+</tr>
+<tr class="even">
+<td><code>docvecs/&lt;first _id&gt;.dv</code></td>
+<td>the document vectors of at most 1,024 consecutive items of a text project</td>
+</tr>
+<tr class="odd">
+<td><code>adjacency/&lt;_id&gt;.u32</code></td>
+<td>the direct neighbors of an item of a graph, as <code>UInt32</code></td>
+</tr>
+<tr class="even">
+<td><code>sparse/&lt;first _id&gt;.jls</code></td>
+<td>the vectors of one insertion of a sparse project</td>
+</tr>
+<tr class="odd">
+<td><code>followers/&lt;name&gt;/…</code></td>
+<td>a follower: its own <code>fields/</code>, and the directories of its kind (see <a href="#partition-followers">Partition Followers</a> and <a href="#keyword-followers">Keyword Followers</a>)</td>
+</tr>
+</tbody>
+</table>
+<p>Every project has <code>layout.txt</code> and <code>fields</code>. It has <code>rows</code> when it has an item, and <code>docid</code> when an item has a <code>doc_id</code>. The other directories hold the index of one kind of project: <code>adjacency</code> for a graph, <code>sparse</code> for a sparse project, and <code>postings</code> and <code>docvecs</code> for a text project. The engine has no operation log. The server keeps the operation log of a dataset in the tree of the dataset, outside the directory of the project.</p>
+<p><strong>A name says whether it is a file or a directory.</strong> This is the rule of RocksFS since RocksDB.jl 1.2.0, which the engine requires:</p>
+<ul>
+<li>The name of a file is a stem, a dot and an extension. The extension has 1 to 16 letters or digits: <code>0000000001.json</code>, <code>spec.jls</code>, <code>layout.txt</code>.</li>
+<li>The name of a directory has no dot: <code>rows</code>, <code>0000000042</code>, <code>frankenstein_5F2</code>.</li>
+<li>A name with a dot that does not end in an extension, such as <code>v1.</code> or <code>a.b_c</code>, is not a name.</li>
+</ul>
+<p>A path is therefore a file or a directory by its text, and never both. RocksFS checks the text of each path that it writes, and it reads nothing from the tree to do it. The files that a program keeps beside a project in the same tree follow the same rule.</p>
+<p><strong>Why the rule is in the names.</strong> RocksFS 1.1 had the same rule, “a path is a file or a directory, never both”, and it kept the rule by reading the tree at each write. For a new file it made a seek, to check that the path was not a directory. A seek reads the block of the next key in each file of the column family. Measured on 2026-12-10 with RocksFS 1.1, on a text project built in blocks of 10,000 documents: each block writes 10,000 rows and 10,000 entries of <code>doc_id</code>, the posting lists and the document vectors were in the column family of the rows, and one of them is a block of megabytes. The first four blocks took 3 s each, and the blocks after them took 36 to 140 s. A profile of one block had 93 % of its samples in that seek. With names that say their kind, the rule holds without a read (<code>PLAN.md</code> §5.19, decision 4 of 2026-12-10).</p>
+<p><strong>Numbers and escaped names.</strong> A number in a path has 10 decimal digits, with zeros on the left: <code>Tree.number_name(n)</code> is the name of a directory, and <code>Tree.number_file(n, extension)</code> is the name of a file, such as <code>0000000042.json</code>. RocksFS keeps the paths in the order of their bytes, so the names of a directory are in the order of their numbers. 10 digits hold every <code>UInt32</code>. A <code>doc_id</code> and the name of a partition are escaped (<code>Tree.escape_name</code>). A letter of ASCII, a digit and <code>-</code> stay. Every other byte becomes <code>_</code> and its two hexadecimal digits, so <code>lang=es</code> is <code>lang_3Des</code> and <code>a.b</code> is <code>a_2Eb</code>. The empty string is <code>_</code>. Two different strings have different names. An escaped name has no dot, so it is the name of a directory, as in <code>docid/&lt;doc_id&gt;/</code>. With an extension after it, it is the name of a file, as in <code>table/&lt;name&gt;.part</code> of a partition follower. RocksFS has no limit for the length of a name.</p>
+<p><strong>Values.</strong> The extension of a file says what its bytes are:</p>
+<table class="caption-top table">
+<thead>
+<tr class="header">
+<th>extension</th>
+<th>bytes</th>
+<th>files</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td><code>.txt</code></td>
+<td>text</td>
+<td><code>layout.txt</code></td>
+</tr>
+<tr class="even">
+<td><code>.json</code></td>
+<td>a JSON object</td>
+<td>the record of an item, in <code>rows/</code></td>
+</tr>
+<tr class="odd">
+<td><code>.id</code></td>
+<td>nothing: the file is an entry of an index, and its name is the <code>_id</code></td>
+<td>the entries of <code>docid/&lt;doc_id&gt;/</code></td>
+</tr>
+<tr class="even">
+<td><code>.u32</code></td>
+<td>an array of <code>UInt32</code></td>
+<td>a posting list, a list of neighbors, the partitions of an item</td>
+</tr>
+<tr class="odd">
+<td><code>.dv</code></td>
+<td>document vectors, in a format of the engine (see <a href="#the-persisted-text-index">The Persisted Text Index</a>)</td>
+<td>the files of <code>docvecs/</code></td>
+</tr>
+<tr class="even">
+<td><code>.jls</code></td>
+<td>a value written with the <code>Serialization</code> library of Julia</td>
+<td>a field, and a block of a sparse project</td>
+</tr>
+<tr class="odd">
+<td><code>.part</code></td>
+<td>the number, the count and the name of a partition</td>
+<td>the files of <code>table/</code> of a partition follower</td>
+</tr>
+<tr class="even">
+<td><code>.keys</code></td>
+<td>the keys of an item</td>
+<td>the files of <code>items/</code> of a keyword follower</td>
+</tr>
+</tbody>
+</table>
+<p>The manual of Julia does not promise that a later version of Julia reads the bytes of a <code>.jls</code> file.</p>
+<p><strong>Mount points.</strong> The engine makes no mount point. A mount point is a directory of a tree with a column family of its own (<code>RocksFS.mount!</code>). On 2026-12-10, with RocksFS 1.1, the engine made mount points of the directories of large values of a project, the posting lists and the document vectors, because of the seek above: with them, a block of that build took 2.6 to 3.0 s. With RocksFS 1.2 a write makes no seek, and the mount points were measured again on 2026-12-10, in two runs with them and two runs without them. The reads and the writes took the same time, within the difference between two runs. One measure changed: <code>close_project!</code> of the text project, which compacts the tree, took 7.8 to 8.9 s with the mount points and 13.3 to 15.2 s without them. So <code>create_project(fs, dir, spec)</code> creates no column family in the tree of the caller, and a deleted project leaves nothing. <code>benchmarks/README.md</code> has every row, and <code>PLAN.md</code> §5.19, “As built”, has the decision.</p>
+<p>The owner of a tree can still make a mount point for a directory of a project, before it creates the project: for example <code>RocksFS.mount!(fs, dir * "/postings")</code>, to give the posting lists a column family of their own. RocksFS keeps a mount point after its files are removed, so a directory that held such a project has its mount points and no file. Such a directory holds no project: <code>create_project</code> accepts it, and <code>open_project</code> raises <code>UnknownProject</code>.</p>
+<p><strong>The mark of the layout.</strong> <code>create_project</code> writes the file <code>layout.txt</code>. <code>open_project</code> reads it, and it refuses a project with another number (see <a href="#project-reopening-lifecycle">Project Reopening Lifecycle</a>).</p>
+<p><strong>The memory-mapped files.</strong> The vectors and the codes of a dense project are not in the tree. They are in the directory <code>&lt;directory of the tree&gt;.mapped/&lt;directory of the project&gt;/</code> of the file system: <code>dense_vectors.mmapdb</code>, <code>dense_codes.mmapdb</code> and <code>dense_code_ranges.mmapdb</code>. The engine creates that directory when it creates the first file. A text project and a sparse project have no mapped file.</p>
+<p><strong>Batches.</strong> A batch of RocksFS writes several files at once: all of them are written, or none. A batch checks the text of each path, and it reads nothing from the tree for a write. The engine writes each of these in one batch:</p>
+<ul>
+<li>A new project: the mark of the layout, the spec, the generation and the first state of the engine. A directory therefore holds a whole new project, or nothing.</li>
+<li>The record of an item and the entry of its <code>doc_id</code>. A dense or a sparse project writes them in <code>append_items!</code>. A text project writes them in <code>index!</code>, in the batch of the block that indexes the item.</li>
+<li>A block of a text index: its document vectors, its posting lists and the records of its documents.</li>
+<li>The links of a range of items of a graph, with the field <code>:graph_len</code>.</li>
+<li>Several fields that change together (<code>Persistence.save_fields!</code>).</li>
+<li>The fields of a new follower, and of a follower that is built again.</li>
+</ul>
+<p><strong>Measurements.</strong> The engine was measured on 2026-12-10 with the script <code>benchmarks/storage.jl</code>, which builds a text project and a dense project through the public API. The data were 342,668 texts and 79,389 vectors of dimension 1,024. The versions were Julia 1.13.3 and RocksDB.jl 1.2.0, with 8 threads, on a machine with two Xeon processors and an XFS disk. Each version ran twice. Other processes were running on the machine, and the times of two runs of one version differ by up to 20 %.</p>
+<table class="caption-top table">
+<colgroup>
+<col style="width: 27%">
+<col style="width: 36%">
+<col style="width: 36%">
+</colgroup>
+<thead>
+<tr class="header">
+<th>measure</th>
+<th style="text-align: right;">0.3.0, column families</th>
+<th style="text-align: right;">0.4.0, a tree</th>
+</tr>
+</thead>
+<tbody>
+<tr class="odd">
+<td>text: build of 337,668 documents in blocks of 10,000</td>
+<td style="text-align: right;">106 to 108 s</td>
+<td style="text-align: right;">119 to 120 s</td>
+</tr>
+<tr class="even">
+<td>text: <code>close_project!</code> after the build</td>
+<td style="text-align: right;">9.5 to 10.1 s</td>
+<td style="text-align: right;">13.3 to 15.2 s</td>
+</tr>
+<tr class="odd">
+<td>text: disk after the build</td>
+<td style="text-align: right;">700 MB</td>
+<td style="text-align: right;">342 MB</td>
+</tr>
+<tr class="even">
+<td>text: open read-only</td>
+<td style="text-align: right;">4.6 to 5.1 s</td>
+<td style="text-align: right;">2.8 to 2.9 s</td>
+</tr>
+<tr class="odd">
+<td>text: <code>ftsearch</code>, per query</td>
+<td style="text-align: right;">260 to 289 ms</td>
+<td style="text-align: right;">215 to 234 ms</td>
+</tr>
+<tr class="even">
+<td>text: <code>fetch_items</code> of 100 <code>doc_id</code>s</td>
+<td style="text-align: right;">4.9 ms</td>
+<td style="text-align: right;">4.8 to 4.9 ms</td>
+</tr>
+<tr class="odd">
+<td>text: append 1,000 documents and <code>index!</code></td>
+<td style="text-align: right;">1.5 to 1.6 s</td>
+<td style="text-align: right;">1.8 to 2.0 s</td>
+</tr>
+<tr class="even">
+<td>dense: append 1,000 items</td>
+<td style="text-align: right;">12 ms</td>
+<td style="text-align: right;">11 to 13 ms</td>
+</tr>
+</tbody>
+</table>
+<p>The text project opens in less time and has half the size on disk. Its build takes 11 % to 13 % more, and an append to it takes 18 % to 32 % more. The cause of these two differences was not found: the checks of RocksFS are not the cause, because RocksFS 1.2 has none for a write. <code>benchmarks/README.md</code> has every row and how to run the script.</p>
+<p>The storage was also measured on 2026-12-09, before the engine used it, on copies of two projects as paths of a tree (<code>PLAN.md</code> §5.19, “Measured before the design”). That measurement decided the files of document vectors: with one path for each document, the text project of 342,668 documents took 477 MB and 5.2 s to open, and with files of 1,024 documents it took 406 MB and 3.4 s.</p>
+</section>
 <section id="the-persisted-text-index" class="level3">
 <h3 class="anchored" data-anchor-id="the-persisted-text-index">The Persisted Text Index</h3>
-<p>A text project stores the index itself: posting lists in <code>invfile_postings</code>, and one vector per document in <code>invfile_docvecs</code>. It does not store the text. Both text backends are stored this way. Their posting lists contain the same data, document identifiers, and they differ only in the representation of each document. Three representations are used, and each stored value begins with a one-byte tag that identifies its own: integer term frequencies (BM25), <code>Float32</code> model weights (the weighted backend), and bags of words (the weighted backend under a set distance, which reads membership instead of weights). A sparse project stores the objects it indexed, in <code>sparse_db</code>, and reconstructs its index at every open. Its items are vectors encoded by the caller, so the stored objects are already the representation that would be written; applying the same treatment to a sparse project remains pending work.</p>
-<p>The two procedures differ in cost. Over 265,000 Project Gutenberg paragraphs, reconstruction takes 20.4 s, and assembly from storage takes 1.4 s with BM25 and 1.7 s with the weighted backend (measured 2026-09-11 and 2026-09-12).</p>
-<p>Writing is incremental and proceeds by blocks. Each call to <code>index!</code> encodes its pending texts as one block, with the parallel batch procedure of the library. It inserts the document vectors and lengths of that block into the index in memory, and passes its posting lists to <code>IndexEngine.persist_block!</code>, with identifiers converted from block-local to global. The implementation of that function reads, modifies and writes one stored list per token that the block contains. Appending is correct because document identifiers increase monotonically: the identifiers of a block are larger than every identifier already stored, so the ascending order required by the merge at query time is preserved. <code>IndexEngine</code> contains no reference to RocksDB, and dispatches on the type of adjacency list of its index.</p>
-<p>The document vectors of a block, its posting lists and the records of its documents are written in one <code>WriteBatch</code>. A failure during a block therefore leaves the project as it was at the end of the previous block. <code>persist_block!</code> receives the records through a function of the handle, which adds them to the batch before the batch is written.</p>
-<p>Indexing the 265,424 paragraphs of the corpus <code>gutenberg-en</code> of the <a href="./tutorials/paragraph-search.html">paragraph search tutorial</a> as one block took 9.9 s, with BM25, a profile fitted before, and 8 threads (measured 2026-12-09 with TextSearch 1.3.0). This time includes the writing of the records.</p>
-<p>The unit of writing is the block, and the number of blocks has a cost. The list of a token is rewritten once per block that contains it. The first 50,000 paragraphs of <code>gutenberg-en</code> took 2.2 to 2.6 s in one block, 4.1 to 4.2 s in ten, and 10.0 to 10.1 s in fifty (measured 2026-12-09 with 8 threads, two runs each). Large blocks are therefore preferable, which is the result of calling <code>append_items!</code> and then a single <code>index!</code>. The texts of a block are in memory until its <code>index!</code>, and a process that stops before that call loses them (see <a href="#durability-of-the-items-of-a-text-project">Durability of the Items of a Text Project</a>).</p>
-<p><strong>Posting lists are read on demand; document vectors are not.</strong> The reason is measured, over the same 265,000 paragraphs, on 2026-09-11. A query reads one posting list per query term, so reading them from storage increases latency by 1.8% (66.8 ms against 68.0 ms) and removes 55.8 MB of 237.5 MB from memory. Scoring reads the term vector of each candidate (<code>bm25score(..., idx.db[docID])</code>), and the merge makes every document that contains any query token a candidate. With a frequent term, reading document vectors on demand becomes one point read per document in the collection: 1,771.9 ms against 66.8 ms for the same query. Document vectors are therefore read into memory when the project is opened (0.76 s for that corpus).</p>
+<p>A text project stores the index itself: one posting list per token in <code>postings/</code>, and the vector of each document in <code>docvecs/</code>. It does not store the text. A file of <code>docvecs/</code> holds the vectors of at most 1,024 consecutive documents, and its name is the <code>_id</code> of the first one, with the extension <code>.dv</code>. It holds the number of vectors, and then the length and the bytes of each vector. A file is written once: <code>index!</code> writes the vectors of the items that it indexes in new files. Both text backends are stored this way. Their posting lists contain the same data, document identifiers, and they differ only in the representation of each document. Three representations are used, and each stored value begins with a one-byte tag that identifies its own: integer term frequencies (BM25), <code>Float32</code> model weights (the weighted backend), and bags of words (the weighted backend under a set distance, which reads membership instead of weights). A sparse project stores the objects it indexed, in <code>sparse/</code>, and reconstructs its index at every open. Its items are vectors encoded by the caller, so the stored objects are already the representation that would be written; applying the same treatment to a sparse project remains pending work.</p>
+<p>The two procedures differ in cost. Over 265,000 Project Gutenberg paragraphs, reconstruction took 20.4 s, and assembly from storage took 1.4 s with BM25 and 1.7 s with the weighted backend (measured 2026-09-11 and 2026-09-12, with the storage of that date).</p>
+<p>Writing is incremental and proceeds by blocks. Each call to <code>index!</code> encodes its pending texts as one block, with the parallel batch procedure of the library. It inserts the document vectors and lengths of that block into the index in memory, and passes its posting lists to <code>IndexEngine.persist_block!</code>, with identifiers converted from block-local to global. The implementation of that function reads, modifies and writes one stored list per token that the block contains. Appending is correct because document identifiers increase monotonically: the identifiers of a block are larger than every identifier already stored, so the ascending order required by the merge at query time is preserved. <code>IndexEngine</code> contains no reference to the storage, and dispatches on the type of adjacency list of its index.</p>
+<p>The document vectors of a block, its posting lists and the records of its documents are written in one batch of the tree. A failure during a block therefore leaves the project as it was at the end of the previous block. <code>persist_block!</code> receives the records through a function of the handle, which adds them to the batch before the batch is written.</p>
+<p>Indexing the 265,424 paragraphs of the corpus <code>gutenberg-en</code> of the <a href="./tutorials/paragraph-search.html">paragraph search tutorial</a> as one block took 9.9 s, with BM25, a profile fitted before, and 8 threads (measured 2026-12-09 with TextSearch 1.3.0, with the storage of that date). This time includes the writing of the records.</p>
+<p>The unit of writing is the block, and the number of blocks has a cost. The list of a token is rewritten once per block that contains it. The first 50,000 paragraphs of <code>gutenberg-en</code> took 2.2 to 2.6 s in one block, 4.1 to 4.2 s in ten, and 10.0 to 10.1 s in fifty (measured 2026-12-09 with 8 threads, two runs each, with the storage of that date). Large blocks are therefore preferable, which is the result of calling <code>append_items!</code> and then a single <code>index!</code>. The texts of a block are in memory until its <code>index!</code>, and a process that stops before that call loses them (see <a href="#durability-of-the-items-of-a-text-project">Durability of the Items of a Text Project</a>).</p>
+<p><strong>Posting lists are read on demand; document vectors are not.</strong> The reason was measured, over the same 265,000 paragraphs, on 2026-09-11, with the storage of that date. A query reads one posting list per query term, so reading them from storage increases latency by 1.8% (66.8 ms against 68.0 ms) and removes 55.8 MB of 237.5 MB from memory. Scoring reads the term vector of each candidate (<code>bm25score(..., idx.db[docID])</code>), and the merge makes every document that contains any query token a candidate. With a frequent term, reading document vectors on demand becomes one read of the storage per document in the collection: 1,771.9 ms against 66.8 ms for the same query. Document vectors are therefore read into memory when the project is opened (0.76 s for that corpus).</p>
 <p>Posting lists read on demand are kept in a least-frequently-used cache. The cache holds a maximum number of lists and is reduced to a base size when that maximum is exceeded. Lists are removed only after a query has finished, never during one: concurrent searches hold read locks rather than exclusive locks, and a list removed during a query would be read again by any search still using it.</p>
 </section>
 <section id="quantized-dense-indexes" class="level3">
@@ -806,28 +1074,28 @@ window.Quarto = {
 </section>
 <section id="external-identifier-resolution" class="level3">
 <h3 class="anchored" data-anchor-id="external-identifier-resolution">External Identifier Resolution</h3>
-<p><code>doc_id</code> is the identifier supplied by the caller. It is resolved through the <code>idx_docid</code> column family, not by scanning <code>records</code>. Keys are composite: the bytes of <code>doc_id</code> followed by the four bytes of <code>_id</code>. This allows several items to share one <code>doc_id</code>. <code>fetch_items</code> returns every record that carries the requested identifier, in ascending <code>_id</code> order, and <code>exists</code> reports the identifier as deleted only when all of those records are deleted. On a project of 50,000 items, resolving an external identifier takes 0.12 ms through this index, compared with 59 ms for the scan it replaces.</p>
-<p>The items of a text project that are appended and not indexed yet have their records in the handle, and not in <code>records</code>. <code>fetch_items</code> and <code>exists</code> also find those items there, by <code>_id</code> and by <code>doc_id</code>.</p>
+<p><code>doc_id</code> is the identifier supplied by the caller. It is resolved through the directory <code>docid/</code> of the project, not by reading every file of <code>rows/</code>. Each item that has a <code>doc_id</code> has an empty file <code>docid/&lt;doc_id&gt;/&lt;_id&gt;.id</code>, with the <code>doc_id</code> escaped. The items of a <code>doc_id</code> are therefore the names of one directory. Several items can share one <code>doc_id</code>. A <code>doc_id</code> that is the start of another one, as <code>doc_2</code> is of <code>doc_20</code>, has its own directory, so it does not find the items of the other. <code>fetch_items</code> returns every record that carries the requested identifier, in ascending <code>_id</code> order, and <code>exists</code> reports the identifier as deleted only when all of those records are deleted. On a project of 50,000 items, resolving an external identifier took 0.12 ms through the index of <code>doc_id</code> of the storage before 0.4.0, compared with 59 ms for the scan that it replaced.</p>
+<p>The items of a text project that are appended and not indexed yet have their records in the handle, and not in <code>rows/</code>. <code>fetch_items</code> and <code>exists</code> also find those items there, by <code>_id</code> and by <code>doc_id</code>.</p>
 <p>An argument that reads as a number is first resolved as an <code>_id</code>. It is resolved as a <code>doc_id</code> when no record has that <code>_id</code>.</p>
 </section>
 <section id="compaction" class="level3">
 <h3 class="anchored" data-anchor-id="compaction">Compaction</h3>
-<p>Bulk writes leave a write-ahead log, and the next open must replay it. Compaction therefore affects the latency of opening a project, not the latency of writing to it. <code>close_project!</code> compacts every column family of the project before closing, unless the handle is read-only, the session performed no writes, or the caller passes <code>compact=false</code>. <code>compact_project!</code> performs the same operation while the project remains open. On a dense project of 50,000 vectors, reopening takes 2.97 s without compaction and 0.28 s with it, and the compaction itself takes 0.03 s (measured 2026-09-10).</p>
+<p>Bulk writes leave a write-ahead log in the tree, and the next open of the tree reads it again. Compaction therefore affects the latency of opening a project, not the latency of writing to it. <code>close_project!</code> of a project that opened its tree compacts the tree before it closes it, unless the handle is read-only, the session performed no writes, or the caller passes <code>compact=false</code>. <code>compact_project!</code> performs the same operation while the project remains open, and it returns whether it ran. A project in a tree of the caller does not compact: that tree holds more than the project, and the caller compacts it with <code>RocksFS.compact!(fs)</code>. <code>compact_project!</code> of such a project returns <code>false</code>. On a dense project of 50,000 vectors, reopening took 2.97 s without compaction and 0.28 s with it, and the compaction itself took 0.03 s (measured 2026-09-10, with the storage of that date).</p>
 </section>
 <section id="storage-subsystems" class="level3">
 <h3 class="anchored" data-anchor-id="storage-subsystems">Storage Subsystems</h3>
 <ol type="1">
 <li><strong><code>EngineStore</code> (Engine Field State)</strong>:
 <ul>
-<li>Stores the spec of the project (<code>:spec</code>) and the engine state as individual key-value entries (<code>:opt_beamsearch</code>, <code>:beamsearch</code>, <code>:deleted_ids</code>, <code>:profile</code>).</li>
+<li>Stores the spec of the project (<code>:spec</code>) and the engine state as one file per field, under <code>fields/</code> (<code>:opt_beamsearch</code>, <code>:beamsearch</code>, <code>:deleted_ids</code>, <code>:profile</code>).</li>
 <li><code>:beamsearch</code> is the <code>BeamSearch</code> of a graph: the parameters of the beam search that a query without <code>minrecall</code> uses. <code>index!</code> tunes it while the graph grows, and <code>calibrate!</code> leaves the last level it tuned. Both calls save it.</li>
 <li><code>:hints</code> are the starting points of a search in the graph. <code>index!</code> picks them and saves them.</li>
-<li>Mutations (e.g., updating deleted IDs or storing calibration results) rewrite only their specific keys.</li>
+<li>A change of a field, such as the deleted ids or the result of a calibration, writes only the file of that field. <code>save_fields!</code> writes several fields in one batch.</li>
 </ul></li>
 <li><strong>Dense Vector Storage (<code>dense_vectors.mmapdb</code>)</strong>:
 <ul>
-<li>Dense vectors are stored in a dedicated memory-mapped binary file managed by <code>MMapMatrixDatabase</code>. Every dense project writes it: a graph project, an exact project of <code>Float32</code> vectors, and a quantized or sketched project until <code>index!</code> encodes the vectors.</li>
-<li>Avoids key-value serialization. Appends are sequential, and random access reads the vector without copying it.</li>
+<li>Dense vectors are stored in a memory-mapped binary file managed by <code>MMapMatrixDatabase</code>, in the directory of the mapped files of the project. Every dense project writes it: a graph project, an exact project of <code>Float32</code> vectors, and a quantized or sketched project until <code>index!</code> encodes the vectors.</li>
+<li>The vectors are not serialized. Appends are sequential, and random access reads the vector without copying it.</li>
 </ul></li>
 <li><strong>Quantized and Sketched Code Storage (<code>dense_codes.mmapdb</code>, <code>dense_code_ranges.mmapdb</code>)</strong>:
 <ul>
@@ -835,13 +1103,13 @@ window.Quarto = {
 </ul></li>
 <li><strong><code>AdjacencyStore</code> (Graph Topology)</strong>:
 <ul>
-<li>Graph adjacencies are persisted incrementally through <code>CallbackLog</code> observer hooks during <code>index!</code>.</li>
+<li>Graph adjacencies are persisted incrementally through <code>CallbackLog</code> observer hooks during <code>index!</code>: one file <code>adjacency/&lt;_id&gt;.u32</code> for each item. The links of a range of items and the field <code>:graph_len</code> are written in one batch, so a process that stops in the middle leaves the graph at the end of the range before.</li>
 <li>Stores only forward (direct) edges; reverse edges are reconstructed dynamically in memory during project reopening to ensure idempotency.</li>
 </ul></li>
 <li><strong><code>InvertedIndexStore</code> and <code>InvertedFileObjectStore</code></strong>:
 <ul>
 <li><code>InvertedIndexStore</code> holds the index of a text project: its posting lists and its document vectors. See <a href="#the-persisted-text-index">The Persisted Text Index</a>.</li>
-<li><code>InvertedFileObjectStore</code> holds the objects that a sparse project indexed, in blocks. <code>open_project</code> builds the index of a sparse project again from them.</li>
+<li><code>InvertedFileObjectStore</code> holds the objects that a sparse project indexed, in blocks, under <code>sparse/</code>. <code>open_project</code> builds the index of a sparse project again from them.</li>
 </ul></li>
 </ol>
 </section>
@@ -881,10 +1149,11 @@ window.Quarto = {
 <ul>
 <li>An exact project of <code>Float32</code> vectors builds its index again from <code>dense_vectors.mmapdb</code>.</li>
 <li>A quantized or sketched project reads its encoder, maps the file of the codes, and restores its graph when it has one.</li>
-<li>A sparse project builds its index again from the objects in <code>sparse_db</code>.</li>
-<li>A text project reads its profile and its document vectors into memory, and leaves its posting lists on disk. It has no pending item after it is opened, because a pending item is not saved.</li>
+<li>A sparse project builds its index again from the objects in <code>sparse/</code>.</li>
+<li>A text project reads its profile and its document vectors into memory, and leaves its posting lists in the tree. The files of <code>docvecs/</code> are read in the order of their names, and a file that does not start at the document after the last one of the file before raises <code>CorruptedStorage</code>. The project has no pending item after it is opened, because a pending item is not saved.</li>
 </ul>
-<p><strong>A project of an earlier version.</strong> <code>open_project</code> does not read the layout of an earlier version of the engine. It refuses a project that has a column family that this version does not write, with <code>CorruptedStorage</code>. The message names the column families and says that an earlier version wrote the project. Create the project again and append its items. A read-only open applies the same check.</p>
+<p><strong>A project of an earlier version.</strong> <code>open_project</code> does not read the layout of an earlier version of the engine. A project of 0.3 or earlier is a RocksDB database with column families that RocksFS did not make. <code>open_project(workdir, dataset)</code> refuses it with <code>CorruptedStorage</code>. The message names the column families and says that an earlier version wrote the project. A project whose file <code>layout.txt</code> holds another number is refused with <code>CorruptedStorage</code> too. Create the project again and append its items. A read-only open applies the same checks.</p>
+<p><strong>A directory that is not a project.</strong> A directory that does not exist raises <code>UnknownProject</code>. A directory of a tree that holds files and no file <code>layout.txt</code> raises <code>CorruptedStorage</code>.</p>
 <hr>
 </section>
 </section>
@@ -910,8 +1179,9 @@ window.Quarto = {
 <section id="names-and-storage" class="level3">
 <h3 class="anchored" data-anchor-id="names-and-storage">Names and Storage</h3>
 <p>The canonical name of a follower is <code>leader/follower</code>, and the name of a follower restricted to one value is <code>leader/follower=value</code>. <code>open_follower(h, "by_repo=unicach")</code> returns a <code>FollowerView</code> restricted to that value.</p>
-<p>A follower is stored in <code>&lt;workdir&gt;/&lt;leader&gt;.followers/&lt;follower&gt;/</code>, a RocksDB database with the column family <code>engine</code> and the column families of its kind. It is not inside the directory of the leader, because that directory is the database of the leader. A dataset id of the server cannot contain <code>.</code>, so this directory is never taken for a dataset.</p>
-<p>The engine fields of a follower are the name of its leader, the generation of the leader, its position, a description of its kind for <code>followers(h)</code>, the name of its plugin, and its spec and policy. All of them except the spec and the policy are plain values, which can be read without the plugin. The leader saves the names of its followers in <code>:followers</code>.</p>
+<p>A follower is stored in the directory <code>followers/&lt;follower&gt;</code> of the directory of its leader, in the same tree (<code>PLAN.md</code> §5.19). For a leader that opened its tree, that is <code>/project/followers/&lt;follower&gt;</code>. The directory holds the <code>fields/</code> of the follower and the directories of its kind. A copy of the tree of a leader, with its mapped files, therefore holds its followers, and nothing has to be attached. Before 0.4.0, a follower was a RocksDB database in <code>&lt;workdir&gt;/&lt;leader&gt;.followers/&lt;follower&gt;/</code>, and <code>attach_follower!</code> listed a copied follower in its leader. <code>follower_dir</code> and <code>attach_follower!</code> were removed in 0.4.0.</p>
+<p>The engine fields of a follower are the generation of the leader, its position, a description of its kind for <code>followers(h)</code>, the name of its plugin, and its spec and policy. All of them except the spec and the policy are plain values, which can be read without the plugin. The leader saves the names of its followers in <code>:followers</code>.</p>
+<p><code>rebuild_follower!</code> builds a follower again in its own directory. One batch removes what the directory holds and writes the fields of the new follower, at position 0. Then the items of the leader are processed. A process that stops in the middle leaves a follower that is behind its leader, and the next <code>sync!</code> completes it. <code>delete_follower!</code> removes the directory with one range deletion.</p>
 </section>
 <section id="processing" class="level3">
 <h3 class="anchored" data-anchor-id="processing">Processing</h3>
@@ -953,20 +1223,21 @@ window.Quarto = {
 <section id="plugins" class="level3">
 <h3 class="anchored" data-anchor-id="plugins">Plugins</h3>
 <p>A spec or a key source whose type is defined outside the engine belongs to a module registered with <code>register_plugin!</code>. The engine saves the spec with <code>Serialization</code>, and a value of a type from a module that is not loaded cannot be read back. A follower saves the name of its plugin as a plain value, and <code>open_follower</code> raises <code>PluginNotLoaded</code> before it reads the spec in a process that has not registered the plugin. <code>create_follower</code> refuses a type from a module that is not registered.</p>
+<p>A kind of follower receives the directory of its follower, a <code>Tree.Dir</code>, in <code>create_follower_state(spec, leader, store, dir)</code> and in <code>open_follower_state(spec, leader, store, dir)</code>. It keeps its files in directories of <code>dir</code> other than <code>fields</code>, which holds the fields of the follower. It reads and writes them with the functions of <code>Tree</code>: <code>Tree.child</code>, <code>Tree.batch</code>, <code>Tree.write!</code>, <code>Tree.read_file</code> and <code>Tree.each_file</code>. Its names follow the rule of a tree: the name of a file has an extension, as <code>Tree.number_file(id, "keys")</code> gives it, and the name of a directory has no dot. Before 0.4.0, a kind received the RocksDB database of its follower and named its column families with <code>follower_column_families</code>, which was removed.</p>
 </section>
 <section id="partition-followers" class="level3">
 <h3 class="anchored" data-anchor-id="partition-followers">Partition Followers</h3>
 <p><code>PartitionFollower(source; disjoint=true)</code> divides the items of a text or a dense leader into partitions, one per key of <code>source</code>. <code>PartitionFollower(KeywordField("repo"))</code> makes one partition per value <code>v</code> of the keywords <code>repo=v</code>. An item without a key belongs to no partition, and only a search of the leader returns it. In a disjoint follower an item has at most one key, and an item with several keys raises <code>PayloadMismatch</code>. A non-disjoint follower, <code>disjoint=false</code>, puts an item in each partition it names: an author belongs to each institution where they have documents.</p>
 <p>A project has no partitions of its own. A partition follower is the only form of a partition, and <code>open_follower(h, "name=value")</code> returns the partition <code>value</code>. <code>ftsearch</code> accepts a partition of a text leader, and <code>search</code> accepts a partition of a dense leader. Both take <code>filter</code>, <code>candidates</code> and <code>stats</code>, as the search of the leader does.</p>
-<p>The follower holds three column families in its own database, and it reads everything else from its leader:</p>
+<p>The follower holds three directories, and it reads everything else from its leader:</p>
 <ul>
-<li><code>partition_table</code> maps each partition name to a number and to the number of items in the partition. Numbers start at 1, follow the order in which the names first appear, and are not reused. The table is read into memory when the follower is opened.</li>
-<li><code>partition_members</code> maps the <code>_id</code> of an item to the numbers of its partitions. An item without a key has no entry.</li>
-<li><code>partition_postings</code> holds one posting list per partition and token of a text leader, under the key <code>[partition number][token id]</code>, both big-endian. The lists of one partition are therefore contiguous. A dense leader leaves this column family empty.</li>
+<li><code>table/&lt;name&gt;.part</code> is one file for each partition, named by the escaped name of the partition. It holds the number of the partition, the number of items in the partition, and the name as it is. Numbers start at 1, follow the order in which the names first appear, and are not reused. The table is read into memory when the follower is opened.</li>
+<li><code>members/&lt;_id&gt;.u32</code> holds the numbers of the partitions of an item. An item without a key has no file.</li>
+<li><code>postings/&lt;partition&gt;/&lt;token&gt;.u32</code> holds one posting list per partition and token of a text leader. The lists of one partition are the files of one directory, whose name is the number of the partition. A dense leader has no such files.</li>
 </ul>
-<p><strong>Text leader.</strong> For each block of items, the follower reads the token ids of each document from the document vectors of the leader, which are in memory. It appends the document to the list of each of its partitions and tokens, and writes the lists of the block in one <code>WriteBatch</code>. It does not read or tokenize text. The posting lists of the leader in <code>invfile_postings</code> do not change. A document identifier is in the list of the leader for each of its tokens, and once more in the follower for each partition of its item.</p>
-<p>A search in a partition runs on an index built for that query from the index of the leader. It keeps the vocabulary, the scorer, the document vectors and the query pipeline, and replaces the posting lists with a <code>PartitionPostings</code> of that partition. Building it reads nothing from disk. The merge then considers only the documents of the partition. The score of a candidate is computed from the vocabulary statistics, the scoring parameters and the document vector of the candidate, which are the ones of the leader. A document therefore gets the same score in the partition search and in the search of the leader. Partition lists are read on demand and kept in one cache per follower, with the eviction rule of the lists of the leader.</p>
-<p>The values below were measured on 2026-11-10 with 64 threads, Julia 1.12.7, SimilaritySearch 1.6.11 and TextSearch 1.3.0. On that date a project held these column families inside itself, with the same keys, the same values and the same search. The project was a <code>BM25InvertedFile</code> project with 446,857 documents of the ReposMx corpus, in 91 partitions of 8 to 139,605 documents. The queries were the 114 distinct document queries of the ReposMx reference set, with <code>k = 10</code>.</p>
+<p><strong>Text leader.</strong> For each block of items, the follower reads the token ids of each document from the document vectors of the leader, which are in memory. It appends the document to the list of each of its partitions and tokens, and writes the lists of the block in one batch. It does not read or tokenize text. The posting lists of the leader in <code>postings/</code> do not change. A document identifier is in the list of the leader for each of its tokens, and once more in the follower for each partition of its item.</p>
+<p>A search in a partition runs on an index built for that query from the index of the leader. It keeps the vocabulary, the scorer, the document vectors and the query pipeline, and replaces the posting lists with a <code>PartitionPostings</code> of that partition. Building it reads nothing from the tree. The merge then considers only the documents of the partition. The score of a candidate is computed from the vocabulary statistics, the scoring parameters and the document vector of the candidate, which are the ones of the leader. A document therefore gets the same score in the partition search and in the search of the leader. Partition lists are read on demand and kept in one cache per follower, with the eviction rule of the lists of the leader.</p>
+<p>The values below were measured on 2026-11-10 with 64 threads, Julia 1.12.7, SimilaritySearch 1.6.11 and TextSearch 1.3.0. On that date a project held the partitions inside itself, in column families of its RocksDB database, with the same values and the same search. The project was a <code>BM25InvertedFile</code> project with 446,857 documents of the ReposMx corpus, in 91 partitions of 8 to 139,605 documents. The queries were the 114 distinct document queries of the ReposMx reference set, with <code>k = 10</code>.</p>
 <ul>
 <li>The partition lists hold 1,798,840 keys and 144.1 MiB of keys and values. The lists of the project hold 174,106 keys and 131.1 MiB.</li>
 <li>A search of the whole project took 12.0 ms on average, with a median of 5.2 ms.</li>
@@ -974,7 +1245,7 @@ window.Quarto = {
 <li>A search of the whole project followed by a filter took 373 ms on average for the same 10 partitions. It asked for 40 results, and for 4 times as many each time the filter kept fewer than 10.</li>
 <li>In the 1,140 pairs, the partition search and the filtered search of the whole project returned the same identifiers, in the same order, with equal scores.</li>
 </ul>
-<p><strong>Dense leader.</strong> A partition is a <code>SubDatabase</code> of the database of the index of the leader: a view whose <code>map</code> is the ascending list of the <code>_id</code>s of its members. No vector is copied. The follower keeps these lists in memory, and <code>open_follower</code> builds them again with one pass over <code>partition_members</code>, in <code>_id</code> order.</p>
+<p><strong>Dense leader.</strong> A partition is a <code>SubDatabase</code> of the database of the index of the leader: a view whose <code>map</code> is the ascending list of the <code>_id</code>s of its members. No vector is copied. The follower keeps these lists in memory, and <code>open_follower</code> builds them again with one pass over the files of <code>members/</code>, in <code>_id</code> order.</p>
 <p>A partition has no graph. A search in a partition is an exact scan of its members, with the distance of the index of the leader, under the read lock of the leader. The distance from a member to a query is therefore the same in the partition and in the index of the leader. On a quantized or sketched leader, the scan reads the codes. On a <code>SearchGraph</code> leader, a partition holds only indexed items. A collection that needs a graph has it over all its items. A subset of it is then searched with a partition, which scans the subset, with a filter over the results of the graph, or in a project of its own.</p>
 <p>The table compares the scan of a subset with a filter over the results of the graph. It was measured on 2026-11-18 with 16 threads over 200,000 synthetic vectors of 128 dimensions in 200 clusters, with 200 queries and <code>k = 10</code>. Each subset was random:</p>
 <table class="caption-top table">
@@ -1015,19 +1286,19 @@ window.Quarto = {
 </table>
 <p>The scan is exact, so its recall is 1. The graph was not tuned, so the last column also includes the recall of the graph.</p>
 <p><strong>Names and statistics.</strong> A partition name that the follower does not hold raises <code>UnknownPartition</code>, with the closest names. <code>partitions(f)</code> lists the partitions, each with its <code>name</code> and its number of <code>items</code>. <code>follower_status(f).stats</code> gives the number of partitions, the number of memberships, and the smallest, median and largest partition.</p>
-<p><strong>Processing a block again.</strong> It gives the same structures. The members of an item that already has an entry in <code>partition_members</code> are not counted again. An id that is not larger than the last id of a posting list is not appended to it. A dense partition does not take an id that its list already ends with or exceeds. When a follower is opened, a dense partition takes the members of the processed items only.</p>
+<p><strong>Processing a block again.</strong> It gives the same structures. The members of an item that already has a file in <code>members/</code> are not counted again. An id that is not larger than the last id of a posting list is not appended to it. A dense partition does not take an id that its list already ends with or exceeds. When a follower is opened, a dense partition takes the members of the processed items only.</p>
 </section>
 <section id="keyword-followers" class="level3">
 <h3 class="anchored" data-anchor-id="keyword-followers">Keyword Followers</h3>
 <p><code>KeywordFollower(source=Keywords(); distance=Dist.Sets.Jaccard())</code> indexes the keys of each item of its leader in a <code>DictInvertedFile</code> of SimilaritySearch: an inverted file whose posting lists are keyed by the key itself, a <code>String</code>, so it needs no vocabulary of its own. The leader can be a project of any kind.</p>
 <ul>
 <li>It indexes one object per item of the leader, the set of keys of the item, empty when the item has none. The numbers of the inverted file are therefore the <code>_id</code>s of the leader, and its posting lists hold them.</li>
-<li>The keys of each processed item are stored in the column family <code>keyword_items</code> of the follower, under the big-endian <code>_id</code>. <code>open_follower</code> rebuilds the inverted file in memory from them, in one block. Items are inserted in blocks because the inverted file sorts every posting list after each block.</li>
+<li>The keys of each processed item are stored in the file <code>items/&lt;_id&gt;.keys</code> of the follower. <code>open_follower</code> rebuilds the inverted file in memory from them, in one block. Items are inserted in blocks because the inverted file sorts every posting list after each block.</li>
 <li><code>search(f, keys, k; t)</code> merges the posting lists of the query keys. <code>t</code> is the number of lists an item must appear in. <code>Dist.Sets.Jaccard</code>, <code>Dice</code>, <code>Intersection</code> and <code>CosineSet</code> are computed from the sizes of the two sets and of their intersection during the merge. Another distance is evaluated on the stored keys of each candidate. A key that no item holds is ignored.</li>
 <li>A keyword follower has no restriction to one value, and it lists no keys. <code>follower_status(f).stats</code> gives the number of keys, the total length of the posting lists, the shortest, median and longest list, and the number of items without keys.</li>
 </ul>
 <p><code>KeywordFollower(KeywordField("tag"))</code> indexes the values of the keywords <code>tag=value</code> in the same way.</p>
-<p><code>posting_list(h, key; limit)</code> returns the <code>_id</code>s of the items that hold one key, in ascending order, for every index with posting lists: a keyword follower (a key), a text project (a token of its vocabulary, read from <code>invfile_postings</code> through the cache of lists) and a sparse project (a dimension). With <code>limit=n</code> it returns the first <code>n</code> ids, without a cursor. Deleted items are in the lists. A dense project has no posting lists and raises <code>UnsupportedOperation</code>.</p>
+<p><code>posting_list(h, key; limit)</code> returns the <code>_id</code>s of the items that hold one key, in ascending order, for every index with posting lists: a keyword follower (a key), a text project (a token of its vocabulary, read from <code>postings/</code> through the cache of lists) and a sparse project (a dimension). With <code>limit=n</code> it returns the first <code>n</code> ids, without a cursor. Deleted items are in the lists. A dense project has no posting lists and raises <code>UnsupportedOperation</code>.</p>
 </section>
 </section>
 <section id="events-of-a-project" class="level2">
@@ -1073,19 +1344,19 @@ window.Quarto = {
 </section>
 <section id="observers" class="level3">
 <h3 class="anchored" data-anchor-id="observers">Observers</h3>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb5"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb5-1"><a href="#cb5-1" aria-hidden="true" tabindex="-1"></a><span class="kw">abstract type</span> ProjectObserver <span class="kw">end</span></span>
-<span id="cb5-2"><a href="#cb5-2" aria-hidden="true" tabindex="-1"></a><span class="fu">on_event</span>(o<span class="op">::</span><span class="dt">ProjectObserver</span>, h<span class="op">::</span><span class="dt">EmbeddedEngine</span>, <span class="cn">e</span><span class="op">::</span><span class="dt">ProjectEvent</span>)   <span class="co"># the default does nothing</span></span>
-<span id="cb5-3"><a href="#cb5-3" aria-hidden="true" tabindex="-1"></a><span class="fu">observe!</span>(h<span class="op">::</span><span class="dt">EmbeddedEngine</span>, o<span class="op">::</span><span class="dt">ProjectObserver</span>) <span class="op">-&gt;</span> o</span>
-<span id="cb5-4"><a href="#cb5-4" aria-hidden="true" tabindex="-1"></a><span class="fu">unobserve!</span>(h<span class="op">::</span><span class="dt">EmbeddedEngine</span>, o<span class="op">::</span><span class="dt">ProjectObserver</span>) <span class="op">-&gt;</span> h</span>
-<span id="cb5-5"><a href="#cb5-5" aria-hidden="true" tabindex="-1"></a><span class="fu">observers</span>(h<span class="op">::</span><span class="dt">EmbeddedEngine</span>) <span class="op">-&gt;</span> <span class="dt">Vector</span>{ProjectObserver}</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="kw">abstract type</span> ProjectObserver <span class="kw">end</span></span>
+<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a><span class="fu">on_event</span>(o<span class="op">::</span><span class="dt">ProjectObserver</span>, h<span class="op">::</span><span class="dt">EmbeddedEngine</span>, <span class="cn">e</span><span class="op">::</span><span class="dt">ProjectEvent</span>)   <span class="co"># the default does nothing</span></span>
+<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="fu">observe!</span>(h<span class="op">::</span><span class="dt">EmbeddedEngine</span>, o<span class="op">::</span><span class="dt">ProjectObserver</span>) <span class="op">-&gt;</span> o</span>
+<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a><span class="fu">unobserve!</span>(h<span class="op">::</span><span class="dt">EmbeddedEngine</span>, o<span class="op">::</span><span class="dt">ProjectObserver</span>) <span class="op">-&gt;</span> h</span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a><span class="fu">observers</span>(h<span class="op">::</span><span class="dt">EmbeddedEngine</span>) <span class="op">-&gt;</span> <span class="dt">Vector</span>{ProjectObserver}</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>An observer is a subtype of <code>ProjectObserver</code> with a method of <code>on_event</code> for each kind of event it needs. The type of the event selects the method. <code>observe!</code> adds an observer after the ones already added, and an observer that the handle already has is not added again. <code>observers(h)</code> lists them, and the open followers of <code>h</code> are among them.</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a><span class="kw">struct</span> IndexedRanges <span class="op">&lt;:</span><span class="dt"> ProjectObserver</span></span>
-<span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>    ranges<span class="op">::</span><span class="dt">Vector{UnitRange{Int}}</span></span>
-<span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a><span class="kw">end</span></span>
-<span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>SimilaritySearchEngine.<span class="fu">on_event</span>(o<span class="op">::</span><span class="dt">IndexedRanges</span>, <span class="op">::</span><span class="dt">EmbeddedEngine</span>, <span class="cn">e</span><span class="op">::</span><span class="dt">ItemsIndexed</span>) <span class="op">=</span></span>
-<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a>    <span class="fu">push!</span>(o.ranges, <span class="cn">e</span>.sp<span class="op">:</span><span class="cn">e</span>.ep)</span>
-<span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a>seen <span class="op">=</span> <span class="fu">observe!</span>(h, <span class="fu">IndexedRanges</span>(<span class="dt">UnitRange</span>{<span class="dt">Int</span>}[]))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="kw">struct</span> IndexedRanges <span class="op">&lt;:</span><span class="dt"> ProjectObserver</span></span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    ranges<span class="op">::</span><span class="dt">Vector{UnitRange{Int}}</span></span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="kw">end</span></span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>SimilaritySearchEngine.<span class="fu">on_event</span>(o<span class="op">::</span><span class="dt">IndexedRanges</span>, <span class="op">::</span><span class="dt">EmbeddedEngine</span>, <span class="cn">e</span><span class="op">::</span><span class="dt">ItemsIndexed</span>) <span class="op">=</span></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>    <span class="fu">push!</span>(o.ranges, <span class="cn">e</span>.sp<span class="op">:</span><span class="cn">e</span>.ep)</span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>seen <span class="op">=</span> <span class="fu">observe!</span>(h, <span class="fu">IndexedRanges</span>(<span class="dt">UnitRange</span>{<span class="dt">Int</span>}[]))</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <ul>
 <li><code>on_event</code> runs in the task that called <code>append_items!</code> or <code>index!</code>, in the order in which the observers were added. The events of a handle are reported one at a time.</li>
 <li>An error of <code>on_event</code> does not fail the call of the project, whose change is saved. The engine writes the error to the log with <code>@error</code>, with the observer and the event, and it calls the next observer.</li>
@@ -1120,7 +1391,7 @@ window.Quarto = {
 <tr class="even">
 <td><code>NotFound</code></td>
 <td>something the call named does not exist</td>
-<td><code>ProfileNotInstalled</code>, <code>UnknownPartition</code>, <code>UnknownFollower</code>, <code>PluginNotLoaded</code></td>
+<td><code>ProfileNotInstalled</code>, <code>UnknownProject</code>, <code>UnknownPartition</code>, <code>UnknownFollower</code>, <code>PluginNotLoaded</code></td>
 </tr>
 <tr class="odd">
 <td><code>ConflictingState</code></td>
@@ -1137,13 +1408,13 @@ window.Quarto = {
 <p><code>ProjectClosed</code> is raised by every function that takes a handle after <code>close_project!</code> closed it. That handle stays closed, and the same call succeeds on a new handle from <code>open_project</code>. A follower raises it after <code>close_follower!</code>, or after <code>close_project!</code> of its leader.</p>
 <p>The concrete types carry the values a caller can use. <code>PendingBacklog</code> reports the number of appended items and the number of indexed items, <code>WrongDimension</code> reports the expected and the received length, and <code>InvalidOption</code> reports the keyword that was rejected.</p>
 <p><strong>The mapping is defined at each interface, not in the engine.</strong> The engine contains no reference to HTTP status codes or to process exit codes. Each consumer performs the translation:</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
-<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>    <span class="fu">search</span>(handle, query, <span class="fl">10</span>)</span>
-<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> <span class="cn">e</span></span>
-<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a>    <span class="cn">e</span> isa ConflictingState <span class="op">&amp;&amp;</span> <span class="cf">return</span> <span class="fu">retry_after_indexing</span>()</span>
-<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a>    <span class="cn">e</span> isa NotFound <span class="op">&amp;&amp;</span> <span class="cf">return</span> <span class="fu">not_found</span>()</span>
-<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>    <span class="fu">rethrow</span>()</span>
-<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb8"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
+<span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a>    <span class="fu">search</span>(handle, query, <span class="fl">10</span>)</span>
+<span id="cb8-3"><a href="#cb8-3" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> <span class="cn">e</span></span>
+<span id="cb8-4"><a href="#cb8-4" aria-hidden="true" tabindex="-1"></a>    <span class="cn">e</span> isa ConflictingState <span class="op">&amp;&amp;</span> <span class="cf">return</span> <span class="fu">retry_after_indexing</span>()</span>
+<span id="cb8-5"><a href="#cb8-5" aria-hidden="true" tabindex="-1"></a>    <span class="cn">e</span> isa NotFound <span class="op">&amp;&amp;</span> <span class="cf">return</span> <span class="fu">not_found</span>()</span>
+<span id="cb8-6"><a href="#cb8-6" aria-hidden="true" tabindex="-1"></a>    <span class="fu">rethrow</span>()</span>
+<span id="cb8-7"><a href="#cb8-7" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p><code>SimilaritySearchServer</code> maps the categories to status codes: <code>NotFound</code> to 404, <code>ConflictingState</code> to 409, <code>InvalidRequest</code> to 400, and any other failure to 500. Its command lines map the same categories to exit codes 4, 5, 2 and 70, so that a shell script can select a branch without reading the output text. This mapping is the only coupling between the two packages of this repository, and the <a href="./server/manual.html#how-failures-are-reported">server manual</a> states it in one table.</p>
 <p>The alternative, <code>error("...")</code> with a message, requires every consumer to classify the failure by its text. Such a classification fails when the wording changes, and it fails without any error being reported. This had occurred in this repository: the concurrency test identified a rejected operation with <code>occursin("requires no pending backlog", e.msg)</code>. It now matches the type <code>PendingBacklog</code>.</p>
 </section>

@@ -4,7 +4,7 @@ export EngineError, InvalidRequest, NotFound, ConflictingState, StorageFailure
 export PayloadMismatch, WrongDimension, UnknownBackend, InvalidOption, UnsupportedOperation
 export ProfileNotInstalled, UnknownPartition, PendingBacklog, NothingStaged, NotTrained
 export EmptyProject, ProjectClosed, CorruptedStorage
-export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers
+export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers, UnknownProject
 
 """
     EngineError <: Exception
@@ -92,6 +92,15 @@ struct UnsupportedOperation <: InvalidRequest
 end
 
 # --- NotFound ------------------------------------------------------------------------
+
+"""
+A project that does not exist: `open_project` of a directory that holds no project (PLAN.md
+§5.19). `path` is the directory that was asked for, of the tree or of the file system.
+"""
+struct UnknownProject <: NotFound
+    path::String
+    msg::String
+end
 
 "A linguistic profile the project asks for, absent from the local profile library."
 struct ProfileNotInstalled <: NotFound
@@ -202,7 +211,7 @@ Base.showerror(io::IO, e::EngineError) = print(io, e.msg)
 export payload_mismatch, wrong_dimension, unknown_backend, invalid_option, unsupported_operation
 export profile_not_installed, unknown_partition, pending_backlog, nothing_staged, not_trained
 export empty_project, project_closed, corrupted_storage
-export unknown_follower, plugin_not_loaded, stale_follower, has_followers
+export unknown_follower, plugin_not_loaded, stale_follower, has_followers, unknown_project
 
 payload_mismatch(msg...) = throw(PayloadMismatch(string(msg...)))
 wrong_dimension(expected::Integer, got::Integer, msg...) =
@@ -222,6 +231,7 @@ empty_project(operation::Symbol, msg...) = throw(EmptyProject(operation, string(
 project_closed(dataset, msg...) = throw(ProjectClosed(String(dataset), string(msg...)))
 corrupted_storage(msg...) = throw(CorruptedStorage(string(msg...)))
 unknown_follower(name, msg...) = throw(UnknownFollower(String(name), string(msg...)))
+unknown_project(path, msg...) = throw(UnknownProject(String(path), string(msg...)))
 plugin_not_loaded(plugin, msg...) = throw(PluginNotLoaded(String(plugin), string(msg...)))
 stale_follower(follower, msg...) = throw(StaleFollower(String(follower), string(msg...)))
 has_followers(dataset, followers, msg...) =

@@ -81,7 +81,7 @@ end
 
         f = create_follower(h, "kw", FTK.GroupsSpec(Keywords()))
         @test f isa Follower
-        @test isdir(follower_dir(workdir, "lead", "kw"))
+        @test follower_exists(h, "kw")
         @test follower_status(f).position == 30
         @test follower_status(f).synchronized
         @test groups(f) == expected_groups(30, keywords_of)
@@ -117,7 +117,7 @@ end
         h2 = create_project(workdir, "lead2", DenseVectors(; index=Exhaustive()))
         append_items!(h2, [DenseItem(Float32[1, 2, 3]; keywords=["repo=#7"])])
         @test_throws PayloadMismatch create_follower(h2, "repo", FTK.GroupsSpec(FTK.RepoKey()))
-        @test isempty(followers(h2)) && !isdir(follower_dir(workdir, "lead2", "repo"))
+        @test isempty(followers(h2)) && !follower_exists(h2, "repo")
         close_project!(h2)
 
         # No direct write.
@@ -250,7 +250,7 @@ end
         a = create_follower(h, "a", FTK.GroupsSpec(Keywords()))
         b = create_follower(h, "b", FTK.GroupsSpec(DocId()); policy=Manual())
         @test_throws InvalidOption create_follower(h, "u", UnregisteredKinds.Spec(Keywords()))
-        @test !isdir(follower_dir(workdir, "lead", "u"))
+        @test !follower_exists(h, "u")
 
         close_follower!(b)
         append_items!(h, [follower_item(i) for i in 13:15])
@@ -268,7 +268,6 @@ end
         @test_throws StaleFollower open_follower(h, "a")
         a = rebuild_follower!(h, "a")
         @test a.position == 15 && groups(a) == expected_groups(15, keywords_of)
-        @test !isdir(follower_dir(workdir, "lead", "a") * ".rebuild")
         close_follower!(a)
         a = open_follower(h, "a")
         @test a.position == 15
@@ -289,13 +288,13 @@ end
         @test_throws InvalidOption delete_follower!(h, "b")
         close_follower!(bb)
         delete_follower!(h, "b")
-        @test !isdir(follower_dir(workdir, "lead", "b"))
+        @test !follower_exists(h, "b")
         @test [s.name for s in followers(h)] == ["lead/a"]
         @test_throws UnknownFollower open_follower(h, "b")
         @test_throws UnknownFollower delete_follower!(h, "b")
 
         # A missing directory is reported, and delete_follower! removes the name.
-        rm(follower_dir(workdir, "lead", "a"); recursive=true)
+        remove_follower_dir(h, "a")
         @test only(followers(h)).missing
         @test_throws CorruptedStorage open_follower(h, "a")
         delete_follower!(h, "a")
@@ -320,7 +319,7 @@ end
     end
 end
 
-@testset "followers: attach_follower!, closing by name, open_followers" begin
+@testset "followers: closing by name, open_followers, a copy of the leader" begin
     mktempworkdir() do workdir
         h = create_project(workdir, "lead", DenseVectors(; index=Exhaustive()))
         append_items!(h, [follower_item(i) for i in 1:10])
@@ -330,32 +329,17 @@ end
         close_follower!(h, "b")
         close_follower!(h, "absent")                   # not open: nothing to do
         @test [f.name for f in open_followers(h)] == ["a"] && b.closed
-        @test_throws InvalidOption attach_follower!(h, "a")   # open
         close_project!(h)
 
-        # A copy of the leader with one of its followers, as `load` makes it: same generation.
+        # A copy of the tree of the leader holds its followers, which are inside its directory
+        # (PLAN.md §5.19), with the generation of the copy. Nothing has to be attached.
         cp(joinpath(workdir, "lead"), joinpath(workdir, "copy"))
-        mkpath(joinpath(workdir, "copy.followers"))
-        cp(follower_dir(workdir, "lead", "a"), follower_dir(workdir, "copy", "a"))
+        cp(joinpath(workdir, "lead.mapped"), joinpath(workdir, "copy.mapped"))
         c = open_project(workdir, "copy")
         st = Dict(s.name => s for s in followers(c))
-        @test st["copy/b"].missing                       # the list came with the copy
-        delete_follower!(c, "b")
-        attach_follower!(c, "a")
+        @test !st["copy/a"].missing && !st["copy/a"].stale && !st["copy/b"].missing
         @test open_follower(c, "a").position == 10
         @test follower_status(open_follower(c, "a")).leader == "copy"
         close_project!(c)
-
-        # A rebuilt leader is a new project with a new generation: the attached follower is stale.
-        fresh = create_project(workdir, "fresh", DenseVectors(; index=Exhaustive()))
-        append_items!(fresh, [follower_item(i) for i in 1:12])
-        @test_throws UnknownFollower attach_follower!(fresh, "a")     # no directory yet
-        mkpath(joinpath(workdir, "fresh.followers"))
-        cp(follower_dir(workdir, "lead", "a"), follower_dir(workdir, "fresh", "a"))
-        attach_follower!(fresh, "a")
-        @test only(followers(fresh)).stale
-        @test_throws StaleFollower open_follower(fresh, "a")
-        @test rebuild_follower!(fresh, "a").position == 12
-        close_project!(fresh)
     end
 end

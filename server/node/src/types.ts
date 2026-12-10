@@ -1,5 +1,5 @@
 /**
- * The shapes of the requests and the responses of the HTTP API (PLAN.md §5.17).
+ * The shapes of the requests and the responses of the HTTP API (CHANGELOG.md §5.17).
  *
  * The fields have the names of the wire, in snake_case, as the server manual writes them. A
  * response can carry more fields than an interface declares: the server adds a field without a

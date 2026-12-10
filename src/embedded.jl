@@ -171,18 +171,19 @@ const OOV_FLUSH_EVERY = 256
 """
     EmbeddedEngine
 
-Bundles everything a script needs to keep working against one open project: its directory
-layout plus the live `Project.ProjectManager`/`IndexEngine.AbstractSearchEngine` pair
-`cli_handlers.jl`'s `_load_dataset_and_engine` already threads through separately for a
-single CLI command, plus the `Persistence.EngineStore` (a RocksDB column family shared
-with `project.db`, see `Persistence.open_engine_store`) that engine mutations persist
-into field-by-field -- worth bundling here since an embedded-API caller makes many calls
-against the same open project instead of running once and exiting.
+An open project: its name, the directory of its memory-mapped files, its
+`Project.ProjectManager` (the directory of the project in its tree, PLAN.md §5.19), its
+`IndexEngine.AbstractSearchEngine`, and the `Persistence.EngineStore` where each change of the
+engine saves its fields.
+
+`dataset` is the name of the project in messages and in the names of its followers. For a
+project that opened its tree it is the name that the caller gave. For a project in a tree of
+the caller it is the last name of its directory. `mapped` is `Tree.mapped_dir` of the
+directory of the project.
 """
 mutable struct EmbeddedEngine
-    workdir::String
     dataset::String
-    dir::String
+    mapped::String
     project::Project.ProjectManager
     engine::IndexEngine.AbstractSearchEngine
     store::Persistence.EngineStore
@@ -213,7 +214,7 @@ mutable struct EmbeddedEngine
     reported::Base.RefValue{Int}
     events_lock::ReentrantLock
     # The records of the items of a text project that were appended and are not indexed yet
-    # (PLAN.md §5.18). `index!` writes them in the batch of the block that indexes their texts.
+    # (CHANGELOG.md §5.18). `index!` writes them in the batch of the block that indexes their texts.
     # The posting lists of the project hold the same vector (see `_pending_writer`).
     pending_records::Vector{Schema.MetadataRecord}
 end
@@ -234,12 +235,11 @@ The `on_change` callback for a `DenseEngine{GraphBackend}`: fires from *inside*
 `append_items!` anymore -- see that function's docstring for why staging and indexing are
 now two separate steps), once per `sp:ep` range `SimilaritySearch.index!`'s own internal
 batching processes. Saves each object `i` in that range's own direct-links-only neighbor
-list under its own key in `adj_store` (`Persistence.save_neighbors!`,
-`IndexEngine.direct_neighbors`) -- adjacency lives in its own RocksDB column family, keyed
-by object id (see `Persistence.AdjacencyStore`) -- never the whole (growing) graph as one
-value -- and persists `ep` as the new `:graph_len` engine field (`Persistence`'s small
-per-field store), so a restart mid-catch-up resumes exactly where this range left off
-rather than redoing (or worse, silently forgetting) it.
+list in its own file of `adj_store` (`Persistence.add_neighbors!`,
+`IndexEngine.direct_neighbors`; see `Persistence.AdjacencyStore`) -- never the whole (growing)
+graph as one value -- and persists `ep` as the new `:graph_len` engine field, in the same
+batch, so a restart mid-catch-up resumes exactly where this range left off rather than redoing
+(or worse, silently forgetting) it.
 
 Raw vectors are *not* handled here -- unlike before, they're persisted directly by
 [`append_items!`](@ref) at stage time (see its own docstring), since they're durable and
@@ -254,10 +254,15 @@ and looking up every graph-indexed object's saved adjacency.
 """
 function _searchgraph_on_change(store::Persistence.EngineStore, adj_store::Persistence.AdjacencyStore)
     return (index, sp, ep) -> begin
-        for i in sp:ep
-            Persistence.save_neighbors!(adj_store, i, IndexEngine.direct_neighbors(index, i))
+        # The links of the range and its end, in one batch: a process that stops in the middle
+        # leaves the graph at the end of the range before.
+        Tree.batch(adj_store.dir) do b
+            for i in sp:ep
+                Persistence.add_neighbors!(b, adj_store, i, IndexEngine.direct_neighbors(index, i))
+            end
+            Persistence.add_field!(b, store, :graph_len, ep)
         end
-        Persistence.save_field!(store, :graph_len, ep)
+        return nothing
     end
 end
 
@@ -286,9 +291,9 @@ _invertedfile_on_change(obj_store::Persistence.InvertedFileObjectStore) =
     _invfile_store(project) -> Persistence.InvertedIndexStore
 
 The project's persisted inverted index (posting lists and per-document vectors). See
-`Persistence.INVFILE_POSTINGS_CF`.
+`Persistence.InvertedIndexStore`.
 """
-_invfile_store(project::Project.ProjectManager) = Persistence.open_inverted_index_store(project.db)
+_invfile_store(project::Project.ProjectManager) = Persistence.open_inverted_index_store(project.dir)
 
 """
     _invfile_adj_factory(store, with_block; maxlists, baselists) -> Function
@@ -358,10 +363,27 @@ function _assemble_text_index(profile::TextProfile, kind::Type, distance,
                      IndexEngine._query_pipeline(template.query, template.model.voc, edit_correction))
 end
 
-# Every column family this package adds to a project, opened on every open (see
-# `Project.open_project`).
-const _PROJECT_CFS = [Persistence.ENGINE_CF, Persistence.ADJACENCY_CF, Persistence.INVFILE_DB_CF,
-                      Persistence.INVFILE_POSTINGS_CF, Persistence.INVFILE_DOCVECS_CF]
+"""
+    OWN_PROJECT_DIR
+
+The directory of the project in a tree that the project opened: `create_project(workdir,
+dataset, spec)` opens the tree at `<workdir>/<dataset>` and puts the project in `/project`
+(PLAN.md §5.19). The rest of that tree is of whoever calls the engine: the server keeps the
+descriptor and the operation log of a dataset there.
+"""
+const OWN_PROJECT_DIR = "/project"
+
+# The directory of a project in a tree of the caller, checked before anything is read or written.
+function _caller_dir(fs::RocksFS.FS, dir::AbstractString)
+    path = String(dir)
+    parts = split(path, '/')
+    (length(parts) >= 2 && isempty(parts[1]) && all(RocksFS.isdirname, parts[2:end])) ||
+        invalid_option(:dir, "the directory of a project is a path of the tree such as \"/collections/laws\": it starts ",
+                       "with '/', it is not the root, and each name has letters, digits, '_' or '-', without a dot; got ", repr(path))
+    return Tree.Dir(fs, path)
+end
+
+_dataset_name(d::Tree.Dir) = String(last(split(d.path, '/')))
 
 """
     Runtime(; maxbatches=nothing, postings_cache_max=4096, postings_cache_base=2048, edit_correction=false)
@@ -403,10 +425,22 @@ Runtime(; maxbatches::Union{Nothing,Integer}=nothing, postings_cache_max::Intege
 
 """
     create_project(workdir, dataset, spec=DenseVectors(); runtime=Runtime()) -> EmbeddedEngine
+    create_project(fs, dir, spec=DenseVectors(); runtime=Runtime()) -> EmbeddedEngine
 
-Creates a new project at `<workdir>/<dataset>`. The directory has the layout that
-`similarity-search build` produces, so the CLI can inspect, rebuild or dump a project created
-this way, and [`open_project`](@ref) can reopen it.
+Creates a new project. A project is a directory of a tree of `RocksDB.RocksFS` (PLAN.md §5.19).
+
+- The first form opens a tree of its own at `<workdir>/<dataset>` and puts the project in its
+  directory `/project`. [`close_project!`](@ref) closes that tree. `similarity-search build`
+  produces this layout, so the command line can inspect, rebuild or dump the project.
+- The second form puts the project in the directory `dir` of the tree `fs`, which the caller
+  opened with `RocksFS.openfs`, for example `"/collections/laws/dense"`. One tree can hold
+  many projects and the files of the caller. `close_project!` does not close the tree. The
+  name of the project, in messages and in the names of its followers, is the last name of
+  `dir`.
+
+The directory must not exist: `create_project` raises `InvalidOption` for a directory that
+holds files. [`delete_project!`](@ref) removes a project. The memory-mapped files of a dense
+project are outside the tree, in `<directory of the tree>.mapped/<dir>/`.
 
 `spec` says what the project holds, the index that holds it and, for dense vectors, how they are
 stored (see [`ProjectSpec`](@ref)):
@@ -418,6 +452,7 @@ create_project(w, "emb", DenseVectors(Dist.NormCosine(); index=Graph(minrecall=0
                                       storage=Quantized(SQ(8); rotation=QRRotation())))
 create_project(w, "sp",  SparseVectors(50_000))
 create_project(w, "txt", TextDocuments(DefaultProfile(:es); index=BM25()))
+create_project(fs, "/collections/laws/text", TextDocuments(DefaultProfile(:es); index=BM25()))
 ```
 
 The spec is saved in the field `:spec`, and [`project_spec`](@ref) returns it. It fixes the item
@@ -434,14 +469,34 @@ exact index of `Float32` vectors saves nothing besides its vectors, which
 function create_project(workdir::String, dataset::String, spec::ProjectSpec=DenseVectors();
                         runtime::Runtime=Runtime())
     # Everything checkable is checked before anything exists on disk: a call that fails after the
-    # project directory is made and RocksDB's write lock is taken leaves both behind.
-    kind = IndexEngine.spec_kind(spec)
-    _check_edit_correction(kind, runtime)
+    # tree is made and its write lock is taken leaves both behind.
+    _check_edit_correction(IndexEngine.spec_kind(spec), runtime)
+    fs = Tree.open_tree(joinpath(workdir, dataset); read_only=false, create=true)
+    try
+        return _create_project(Tree.Dir(fs, OWN_PROJECT_DIR), dataset, true, spec, runtime)
+    catch
+        close(fs)
+        rethrow()
+    end
+end
 
-    dir = joinpath(workdir, dataset)
-    mkpath(dir)
-    project = Project.open_project(dir, dataset; extra_cf_names=_PROJECT_CFS)
-    store = Persistence.open_engine_store(project.db)
+function create_project(fs::RocksFS.FS, dir::AbstractString, spec::ProjectSpec=DenseVectors();
+                        runtime::Runtime=Runtime())
+    _check_edit_correction(IndexEngine.spec_kind(spec), runtime)
+    d = _caller_dir(fs, dir)
+    return _create_project(d, _dataset_name(d), false, spec, runtime)
+end
+
+function _create_project(d::Tree.Dir, dataset::String, owns_tree::Bool, spec::ProjectSpec, runtime::Runtime)
+    kind = IndexEngine.spec_kind(spec)
+    d.fs.readonly && unsupported_operation(:create_project, "create_project writes to the tree at ", d.fs.dir,
+        ", and the tree was opened read-only")
+    project = Project.ProjectManager(dataset, d, owns_tree)
+    Project.check_new(project)
+    # Mapped files here belong to no project: a `delete_project!` that stopped after it removed
+    # the directory of the tree left them.
+    rm(Tree.mapped_dir(d); recursive=true, force=true)
+    store = Persistence.open_engine_store(d)
     dense_vectors = Ref{Union{Nothing,MMapMatrixDatabase}}(nothing)
     pending_records = Schema.MetadataRecord[]
     adj_factory = kind === :text ?
@@ -450,11 +505,18 @@ function create_project(workdir::String, dataset::String, spec::ProjectSpec=Dens
         nothing
     eng = IndexEngine.create_engine(spec; on_change=_on_change(spec, store, project), log_io=nothing,
                                     maxbatches=runtime.maxbatches, adj_factory, edit_correction=runtime.edit_correction)
-    Persistence.save_field!(store, :spec, IndexEngine.spec_to_dict(spec))
-    # The numbering of the items, which a follower checks (CHANGELOG.md §5.11).
-    Persistence.save_field!(store, :generation, Project.generate_id())
-    Persistence.save_fields!(store, IndexEngine.snapshot_state(eng))
-    return EmbeddedEngine(workdir, dataset, dir, project, eng, store, OOVCounters(), dense_vectors, false, Ref(true),
+    # The mark of the layout, the spec, the generation and the first state, in one batch: a
+    # directory holds a whole new project or nothing. The generation is the numbering of the
+    # items, which a follower checks (CHANGELOG.md §5.11).
+    Tree.batch(d) do b
+        Project.add_layout!(b, project)
+        Persistence.add_field!(b, store, :spec, IndexEngine.spec_to_dict(spec))
+        Persistence.add_field!(b, store, :generation, Project.generate_id())
+        for (k, v) in pairs(IndexEngine.snapshot_state(eng))
+            Persistence.add_field!(b, store, k, v)
+        end
+    end
+    return EmbeddedEngine(dataset, Tree.mapped_dir(d), project, eng, store, OOVCounters(), dense_vectors, false, Ref(true),
                           (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
                           Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(eng)), ReentrantLock(),
                           pending_records)
@@ -467,10 +529,10 @@ end
 # `_index_quantized!`), and a text index is written a block at a time by `IndexEngine.index!`
 # itself (see `Persistence.InvertedIndexStore`).
 _on_change(::DenseVectors{Graph}, store, project) =
-    _searchgraph_on_change(store, Persistence.open_adjacency_store(project.db))
+    _searchgraph_on_change(store, Persistence.open_adjacency_store(project.dir))
 _on_change(::DenseVectors{Exhaustive}, store, project) = nothing
 _on_change(::SparseVectors, store, project) =
-    _invertedfile_on_change(Persistence.open_invertedfile_object_store(project.db))
+    _invertedfile_on_change(Persistence.open_invertedfile_object_store(project.dir))
 _on_change(::TextDocuments, store, project) = nothing
 
 function _check_edit_correction(kind::Symbol, runtime::Runtime)
@@ -490,7 +552,7 @@ project_spec(handle::EmbeddedEngine) = (_check_open(handle); handle.spec)
 """
     _load_spec(store) -> Union{Nothing,ProjectSpec}
 
-The spec a project saved in `:spec`, or `nothing` for a directory where no project was saved.
+The spec a project saved in `:spec`, or `nothing` when the field is missing.
 """
 function _load_spec(store)
     saved = Persistence.load_field(store, :spec, nothing)
@@ -508,50 +570,59 @@ end
 
 """
     open_project(workdir, dataset; read_only=false, runtime=Runtime()) -> EmbeddedEngine
+    open_project(fs, dir; runtime=Runtime()) -> EmbeddedEngine
 
-Reopens a project created by [`create_project`](@ref). The engine is rebuilt from the
-[`ProjectSpec`](@ref) saved in `:spec` and from the state saved as the project grew: the
-`BeamSearch`, the hints and the calibrated levels of a graph, the graph links (replayed by
-`IndexEngine.build_searchgraph`), the codes of a quantized project, the posting lists of an
-inverted file. A directory with no saved project gets the default project of
-`create_project(workdir, dataset)`, which is saved.
+Reopens a project created by [`create_project`](@ref), in the form in which it was created.
+The engine is rebuilt from the [`ProjectSpec`](@ref) saved in `:spec` and from the state saved
+as the project grew: the `BeamSearch`, the hints and the calibrated levels of a graph, the graph
+links (replayed by `IndexEngine.build_searchgraph`), the codes of a quantized project, the
+posting lists of an inverted file.
 
-`read_only=true` opens a project that another process, such as a running
+A directory that holds no project raises [`UnknownProject`](@ref): `open_project` creates
+nothing. A project of another layout, and a database of an earlier version of the engine, raise
+`CorruptedStorage` (PLAN.md §5.19).
+
+In the first form, `read_only=true` opens a project that another process, such as a running
 `similarity-search-serve`, has open for writing. A writable open of such a directory raises the
-lock error of RocksDB.
+lock error of RocksDB. In the second form the project is read-only when `fs` was opened
+read-only. A read-only handle sees the project as it was when its tree was opened.
 
 `runtime` holds the options that are not saved with the project (see [`Runtime`](@ref)).
 """
 function open_project(workdir::String, dataset::String; read_only::Bool=false, runtime::Runtime=Runtime())
-    dir = joinpath(workdir, dataset)
-    project = Project.open_project(dir, dataset; read_only, extra_cf_names=_PROJECT_CFS)
-    store = Persistence.open_engine_store(project.db)
+    fs = Tree.open_tree(joinpath(workdir, dataset); read_only, create=false)
+    try
+        return _open_project(Tree.Dir(fs, OWN_PROJECT_DIR), dataset, true, runtime)
+    catch
+        close(fs)
+        rethrow()
+    end
+end
+
+function open_project(fs::RocksFS.FS, dir::AbstractString; runtime::Runtime=Runtime())
+    d = _caller_dir(fs, dir)
+    return _open_project(d, _dataset_name(d), false, runtime)
+end
+
+function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::Runtime)
+    read_only = d.fs.readonly
+    dir = Tree.mapped_dir(d)
+    project = Project.ProjectManager(dataset, d, owns_tree)
+    Project.check_layout(project)
+    store = Persistence.open_engine_store(d)
     dense_vectors = Ref{Union{Nothing,MMapMatrixDatabase}}(nothing)
     pending_records = Schema.MetadataRecord[]
     maxbatches = runtime.maxbatches
-    spec = try
-        s = _load_spec(store)
-        _check_edit_correction(s === nothing ? :dense : IndexEngine.spec_kind(s), runtime)
-        s
-    catch
-        Project.close_project(project)
-        rethrow()
-    end
+    spec = _load_spec(store)
+    spec === nothing && corrupted_storage("the project at ", d.path, " of the tree at ", d.fs.dir, " has no saved spec")
+    _check_edit_correction(IndexEngine.spec_kind(spec), runtime)
 
-    engine = if spec === nothing
-        # Never saved: create the default project `create_project` would have, and save it.
-        spec = DenseVectors()
-        engine = IndexEngine.create_engine(spec; on_change=_on_change(spec, store, project),
-                                           log_io=nothing, maxbatches, adj_factory=nothing, edit_correction=false)
-        Persistence.save_field!(store, :spec, IndexEngine.spec_to_dict(spec))
-        Persistence.save_fields!(store, IndexEngine.snapshot_state(engine))
-        engine
-    elseif IndexEngine.isquantized(spec)
+    engine = if IndexEngine.isquantized(spec)
         dense_vectors[] = Persistence.open_dense_vectors(dir; read_only)
         _open_quantized_engine(dir, store, project, spec, dense_vectors; read_only, maxbatches)
     elseif spec isa DenseVectors{Graph}
         dense_vectors[] = Persistence.open_dense_vectors(dir; read_only)
-        adj_store = Persistence.open_adjacency_store(project.db)
+        adj_store = Persistence.open_adjacency_store(project.dir)
         state = (
             kind=:dense, backend=:graph,
             distance=spec.distance,
@@ -574,7 +645,7 @@ function open_project(workdir::String, dataset::String; read_only::Bool=false, r
         )
         IndexEngine.restore_engine(state; on_change=_on_change(spec, store, project), log_io=nothing, maxbatches)
     elseif spec isa SparseVectors
-        obj_store = Persistence.open_invertedfile_object_store(project.db)
+        obj_store = Persistence.open_invertedfile_object_store(project.dir)
         state = (
             kind=:sparse, backend=:inverted_file,
             distance=spec.distance,
@@ -607,7 +678,7 @@ function open_project(workdir::String, dataset::String; read_only::Bool=false, r
         )
         IndexEngine.restore_engine(state; on_change=nothing, log_io=nothing, maxbatches)
     end
-    handle = EmbeddedEngine(workdir, dataset, dir, project, engine, store,
+    handle = EmbeddedEngine(dataset, dir, project, engine, store,
                             Persistence.load_field(store, :oov_counters, OOVCounters()),
                             dense_vectors, read_only, Ref(false),
                             (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
@@ -628,7 +699,7 @@ interrupted before removing it leaves, and it is removed here.
 function _open_quantized_engine(dir::String, store, project, spec::DenseVectors, dense_vectors;
                                 read_only::Bool, maxbatches)
     is_graph = spec.index isa Graph
-    adj_store = is_graph ? Persistence.open_adjacency_store(project.db) : nothing
+    adj_store = is_graph ? Persistence.open_adjacency_store(project.dir) : nothing
     on_change = is_graph ? _searchgraph_on_change(store, adj_store) : nothing
     engine = IndexEngine.create_engine(spec; on_change, log_io=nothing, maxbatches, adj_factory=nothing,
                                        edit_correction=false)
@@ -674,8 +745,9 @@ end
 """
     close_project!(handle::EmbeddedEngine; compact::Bool=true)
 
-Closes the project's RocksDB connection. A dense project that has vectors also has its
-`MMapMatrixDatabase` file, and this closes that file too.
+Closes the project. A project that opened its tree closes the tree. A project in a tree of the
+caller leaves the tree open. A dense project that has vectors also has its `MMapMatrixDatabase`
+file, and this closes that file too.
 
 No index is saved here. Each block of an index was saved when it was built. Every other field
 (`deleted_ids`, `opt_beamsearch`, ...) is saved by the call that changed it (`delete_item!`,
@@ -683,11 +755,12 @@ No index is saved here. Each block of an index was saved when it was built. Ever
 query words not found in the vocabulary (see [`vocabulary_report`](@ref)).
 
 Then, unless `compact=false`, it compacts the project's storage through
-[`compact_project!`](@ref) -- a no-op for a read-only handle or a session that only read. That
-is what keeps the *next* open fast (2.97s versus 0.28s on a 50k-vector project, measured
-2026-09-10); pass `compact=false` when closing is on a latency path and the next open is not.
+[`compact_project!`](@ref) -- a no-op for a read-only handle, for a session that only read, and
+for a project in a tree of the caller, which the caller compacts. That is what keeps the *next*
+open fast (2.97s versus 0.28s on a 50k-vector project, measured 2026-09-10); pass
+`compact=false` when closing is on a latency path and the next open is not.
 
-A text project keeps no text (PLAN.md §5.18): the items appended after the last
+A text project keeps no text (CHANGELOG.md §5.18): the items appended after the last
 [`index!`](@ref index!(::EmbeddedEngine)) are in memory only. Closing the project drops them,
 and writes a warning to the log with their number. Call `index!` before closing.
 
@@ -720,12 +793,14 @@ end
 """
     compact_project!(handle::EmbeddedEngine; force::Bool=false) -> Bool
 
-Compacts the project's RocksDB storage now, and reports whether it actually ran.
+Compacts the tree of the project now, and reports whether it actually ran.
 
-Skipped, and `false` returned, when the handle is read-only (it cannot write) or when this
+Skipped, and `false` returned, when the handle is read-only (it cannot write), when this
 session has not written anything -- opening a project to run queries and closing it again
-leaves nothing to compact, and compaction is not free. `force=true` runs it regardless, for
-a caller that knows another process did the writing.
+leaves nothing to compact, and compaction is not free -- and when the project is in a tree of
+the caller: that tree holds more than this project, and its owner compacts it
+(`RocksFS.compact!`). `force=true` runs it for a session that has not written, for a caller
+that knows another process did the writing.
 
 Worth understanding rather than treating as housekeeping: what a bulk write session leaves
 behind is a write-ahead log the *next* open has to replay, and that shows up as open
@@ -737,9 +812,46 @@ compacting mid-session -- after a big ingest that the process will keep serving 
 function compact_project!(handle::EmbeddedEngine; force::Bool=false)
     _check_open(handle)
     (handle.read_only || !(force || handle.wrote[])) && return false
-    Project.compact_all!(handle.project)
+    ran = Project.compact_all!(handle.project)
     handle.wrote[] = false
-    return true
+    return ran
+end
+
+"""
+    delete_project!(workdir, dataset)
+    delete_project!(fs, dir)
+
+Removes a project, its followers and its memory-mapped files (PLAN.md §5.19). The project must
+not be open, in this process or in another one.
+
+- The first form removes the tree at `<workdir>/<dataset>`, with everything that it holds, and
+  the directory `<workdir>/<dataset>.mapped`.
+- The second form removes the directory `dir` of the tree `fs` with one range deletion, and
+  then the mapped files of the project. The rest of the tree is not touched.
+
+Raises [`UnknownProject`](@ref) when there is nothing to remove.
+"""
+function delete_project!(workdir::String, dataset::String)
+    path = joinpath(workdir, dataset)
+    mapped = string(rstrip(path, ['/', '\\']), ".mapped")
+    (ispath(path) || ispath(mapped)) || unknown_project(path, "the directory ", path, " holds no project")
+    rm(path; recursive=true, force=true)
+    rm(mapped; recursive=true, force=true)
+    return nothing
+end
+
+function delete_project!(fs::RocksFS.FS, dir::AbstractString)
+    d = _caller_dir(fs, dir)
+    fs.readonly && unsupported_operation(:delete_project!, "delete_project! writes to the tree at ", fs.dir,
+        ", and the tree was opened read-only")
+    mapped = Tree.mapped_dir(d)
+    (Tree.exists(d) || ispath(mapped)) || unknown_project(d.path, "the directory ", d.path, " of the tree at ",
+        fs.dir, " holds no project")
+    Tree.batch(d) do b
+        Tree.remove!(b, d)
+    end
+    rm(mapped; recursive=true, force=true)
+    return nothing
 end
 
 """
@@ -776,7 +888,7 @@ visible to [`search`](@ref)/[`ftsearch`](@ref)/[`allknn`](@ref)/[`fft`](@ref)/
 
 A text project keeps the items appended since the last call in memory, and this call makes
 them durable: it indexes their texts as one block, and writes the block and the records of the
-items in one batch (PLAN.md §5.18). The texts are then dropped: a text project keeps its index,
+items in one batch (CHANGELOG.md §5.18). The texts are then dropped: a text project keeps its index,
 and the caller keeps the texts. A process that stops before this call loses the items appended
 since the last one, and the project never holds a record without its index entry.
 
@@ -885,12 +997,13 @@ function _fit_quantizer!(handle::EmbeddedEngine, rng::AbstractRNG)
     # The encoder is saved before the files exist: a project reopened after an interruption
     # between the two creates empty files, and never holds codes without their encoder.
     Persistence.save_field!(handle.store, :encoder, encoder)
-    codes, ranges = _create_code_files(handle.dir, encoder)
+    codes, ranges = _create_code_files(handle.mapped, encoder)
     IndexEngine.install_encoder!(engine, encoder, codes, ranges, ScalarQuant.SQMinC[])
     return true
 end
 
 function _create_code_files(dir::String, encoder::IndexEngine.SketchEncoder)
+    mkpath(dir)
     cpath = Persistence.dense_codes_path(dir)
     rm(cpath; force=true)
     return IndexEngine.create_sketch_codes(cpath, encoder), nothing
@@ -898,6 +1011,7 @@ end
 
 function _create_code_files(dir::String, encoder)
     B = ScalarQuant.codewidth(encoder)
+    mkpath(dir)
     cpath = Persistence.dense_codes_path(dir)
     rpath = Persistence.dense_code_ranges_path(dir)
     rm(cpath; force=true)
@@ -916,7 +1030,7 @@ function _drop_encoded_vectors!(handle::EmbeddedEngine)
     (raw === nothing || q.spec.keep_vectors || q.npending > 0 || handle.read_only) && return nothing
     close(raw)
     handle.dense_vectors[] = nothing
-    rm(Persistence.dense_vectors_path(handle.dir); force=true)
+    rm(Persistence.dense_vectors_path(handle.mapped); force=true)
     return nothing
 end
 
@@ -1034,7 +1148,7 @@ What the call does depends on the kind of project:
 - An exact dense project of `Float32` vectors and a sparse project index each item here, and
   write it.
 - A text project **holds the items in memory**: their texts and their records. `index!`
-  indexes them and writes the records and the block of the index in one batch (PLAN.md §5.18).
+  indexes them and writes the records and the block of the index in one batch (CHANGELOG.md §5.18).
   Until then [`fetch_items`](@ref) and [`exists`](@ref) find them in this handle, a search does
   not return them, and a process that stops loses them. The project never keeps the text.
 
@@ -1076,15 +1190,27 @@ function append_items!(handle::EmbeddedEngine, items::AbstractVector{<:Schema.Ab
     # The whole batch is checked before any item is taken: an item of another kind in the middle
     # of a batch leaves no item of the batch behind.
     foreach(item -> _check_item(engine, item), items)
-    for item in items
-        p = Schema.payload(item)
-        IndexEngine.add_item!(engine, p)
-        writes_vectors && push!(staged_vectors, p)
+    records = Schema.MetadataRecord[]
+    try
+        for item in items
+            p = Schema.payload(item)
+            IndexEngine.add_item!(engine, p)
+            writes_vectors && push!(staged_vectors, p)
 
-        _id = Int32(_current_size(engine))
-        record = Schema.metadata_record(item, _id)
-        # The record of a text item is written with the block that indexes its text.
-        is_text ? push!(handle.pending_records, record) : put_metadata!(project, record)
+            _id = Int32(_current_size(engine))
+            record = Schema.metadata_record(item, _id)
+            # The record of a text item is written with the block that indexes its text.
+            push!(is_text ? handle.pending_records : records, record)
+        end
+    finally
+        # The records of the call in one batch (PLAN.md §5.19): one write of the tree, in place
+        # of one write for each record. When an item fails, the records of the items that the
+        # engine took before it are still written.
+        isempty(records) || Tree.batch(project.dir) do b
+            for record in records
+                Project.add_metadata!(b, project, record)
+            end
+        end
     end
 
     if writes_vectors && !isempty(staged_vectors)
@@ -1093,7 +1219,8 @@ function append_items!(handle::EmbeddedEngine, items::AbstractVector{<:Schema.Ab
             # already encoded (see `_drop_encoded_vectors!`). Saved before the file exists, so
             # the file never exists without it.
             IndexEngine.isquantized(engine) && Persistence.save_field!(handle.store, :raw_offset, dense_sp - 1)
-            handle.dense_vectors[] = MMapMatrixDatabase(Persistence.dense_vectors_path(handle.dir), length(staged_vectors[1]), Float32)
+            mkpath(handle.mapped)
+            handle.dense_vectors[] = MMapMatrixDatabase(Persistence.dense_vectors_path(handle.mapped), length(staged_vectors[1]), Float32)
         end
         SimilaritySearch.append_items!(handle.dense_vectors[], staged_vectors)
         # `MMapMatrixDatabase` no longer msyncs/fsyncs on its own (see its docstring's
@@ -1111,7 +1238,7 @@ end
     discard_pending!(handle::EmbeddedEngine) -> Int
 
 Drops the items of a text project that were appended and are not indexed, and returns how many
-they were. They are in memory only (PLAN.md §5.18), so nothing is written. The next item takes
+they were. They are in memory only (CHANGELOG.md §5.18), so nothing is written. The next item takes
 the `_id` after the last indexed one. A caller uses it when an `index!` failed and it does not
 want a later `index!` to store those items. Returns 0 for a project of another kind, whose
 appended items are stored.
@@ -1164,7 +1291,7 @@ Top-`k` under a `predicate` over the record of each hit: asks the index for `can
 the predicate accepts, stops at `k`.
 
 One pass, not a widening loop. The candidate budget is what the caller pays for and what
-the caller therefore names: every candidate costs one RocksDB read and one decode (its
+the caller therefore names: every candidate costs one read of the tree and one decode (its
 record), so a budget that grows itself until `k` is satisfied would let a
 selective predicate turn one query into a full scan without anybody asking for it. See
 [`search`](@ref) for what to set it to.
@@ -1243,7 +1370,7 @@ Everything else is a `doc_id` lookup through `Project.find_all_by_doc_id`, which
 record with that `doc_id`: zero, one or several, because a `doc_id` does not have to be unique.
 
 The items of a text project that were appended and are not indexed yet have their records in
-the handle (PLAN.md §5.18), and they are found there, by `_id` and by `doc_id`.
+the handle (CHANGELOG.md §5.18), and they are found there, by `_id` and by `doc_id`.
 """
 function _resolve_records(handle::EmbeddedEngine, raw_id)
     project = handle.project
@@ -1323,7 +1450,7 @@ example `record -> "lang=es" in record.keywords`. The values that a filter needs
 whenever `filter` is given: **the search returns fewer than `k` results when fewer than `k`
 of those candidates satisfy the predicate**, quietly, because the alternative -- growing the
 budget until `k` is met -- turns a selective predicate into a full scan of the collection at
-one RocksDB read per item. The default of `2k` suits a predicate that most items pass (a
+one read of the tree per item. The default of `2k` suits a predicate that most items pass (a
 language, a type, a recent date). Match it to how selective yours is: a predicate that
 roughly one item in `n` satisfies needs about `n * k` candidates to fill a page of `k`, so
 `search(h, q, 10; filter=f, candidates=8192)` is the shape of a query filtering on something
@@ -1421,7 +1548,7 @@ end
 `UInt32` internal ids and `Float32` distances, exactly as the library returns them. A column
 with fewer than `k` hits is padded with `0` ids and `typemax(Float32)` distances.
 
-This is the raw, unhydrated form -- no `doc_id`, no soft-delete flags, no RocksDB reads at
+This is the raw, unhydrated form -- no `doc_id`, no soft-delete flags, no reads of the tree at
 all -- and it exists because that is what the operations built on a batch of queries
 (evaluation loops, offline scoring, feeding another index) actually want.
 `search(handle, queries, k)` is the hydrated form.
@@ -1568,7 +1695,7 @@ predicate, and the search examines the best `candidates` results in order of sco
 the first `k` that satisfy it. It returns fewer than `k` results when fewer than `k` of those
 candidates satisfy it. `stats.candidates` then tells whether a larger budget can find more (see
 [`SearchStats`](@ref)). The
-predicate reads the record of each candidate it examines, one RocksDB read per
+predicate reads the record of each candidate it examines, one read of the tree per
 candidate. Without `filter`, `candidates` is unused.
 
 A query given as a list of tokens is searched with those tokens, without tokenizing them again.
@@ -1697,7 +1824,7 @@ once, from the documents appended when `index!` first ran. To fit another one, t
 creates a project and appends its texts again.
 
 `texts`, a collection of strings, adds the same fraction measured over those texts: each one is
-tokenized, and its tokens are looked up in the vocabulary. The project keeps no text (PLAN.md
+tokenized, and its tokens are looked up in the vocabulary. The project keeps no text (CHANGELOG.md
 §5.18), so the caller gives the documents to measure, all of them or a sample. The two
 fractions answer different questions. The fraction of the queries says that the words that are
 asked for are missing, and a new vocabulary has them only if the documents have them. The

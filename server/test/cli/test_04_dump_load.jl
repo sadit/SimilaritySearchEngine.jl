@@ -1,11 +1,18 @@
 using Test
 using JSON
-using RocksDB
+using TOML
+import SHA
+import RocksDB
 using SimilaritySearchEngine
 
 @testset "CLI Dump/Load Tests" begin
     workdir = mktempdir()
     data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
+    RFS = RocksDB.RocksFS
+    sha(file) = bytes2hex(open(SHA.sha256, file))
+    # A file of the tree of a dataset, read with a read-only open, or `nothing`.
+    tree_file(root, id, path) = SimilaritySearchServer.DatasetTree.with_dataset_tree(fs -> get(fs, path, nothing), root, id; readonly=true)
+    nothing_left(id) = !ispath(joinpath(workdir, "datasets", id)) && !ispath(joinpath(workdir, "datasets", id * ".mapped"))
 
     # Every command runs in this process (`_cli_ok`, `_cli_code`, `_run_cli`).
 
@@ -13,22 +20,41 @@ using SimilaritySearchEngine
 
     @test _cli_ok("build", "--dataset", "dump_dense", "--input", _items_file(data_path, "vector"), "--index-kind", "searchgraph", "--distance", "L2",
                   "--workdir", workdir, "--max-k", 250)
+    # `build` writes over nothing: a dataset that exists is refused by the engine, exit code 2.
+    code, out = _run_cli(["build", "--dataset", "dump_dense", "--input", _items_file(data_path, "vector"), "--index-kind", "searchgraph",
+                          "--workdir", workdir])
+    @test code == 2 && occursin("already holds files", out)
 
+    # The layout of a bundle (PLAN.md §5.19): `manifest.toml`, `tree/` and `mapped/`.
     bundle_dense = joinpath(workdir, "bundle_dense")
     @test _cli_ok("dump", "--dataset", "dump_dense", "--workdir", workdir, "--output", bundle_dense)
-    @test isfile(joinpath(bundle_dense, "dataset.jsonl"))
-    @test isdir(joinpath(bundle_dense, "project"))
-    @test isfile(joinpath(bundle_dense, "manifest.json"))
-    manifest = JSON.parse(read(joinpath(bundle_dense, "manifest.json"), String))
-    @test manifest.project_id == "dump_dense"
-    @test manifest.index_kind == "searchgraph"
-    @test manifest.record_count == 724
+    @test sort(readdir(bundle_dense)) == ["manifest.toml", "mapped", "tree"]
+    @test isfile(joinpath(bundle_dense, "tree", "manifest.toml")) && isfile(joinpath(bundle_dense, "tree", "part-0000.tar.zst"))
+    manifest = TOML.parsefile(joinpath(bundle_dense, "manifest.toml"))
+    @test manifest["format"] == "similarity-search-bundle" && manifest["version"] == 1
+    @test manifest["project_id"] == "dump_dense"
+    @test manifest["index_kind"] == "searchgraph"
+    @test manifest["record_count"] == 724
+    @test isempty(manifest["followers"])
     # `max_k` (CHANGELOG.md §5.16) goes from `build` to the bundle, and from the bundle to the server.
-    @test manifest.max_k == 250
+    @test manifest["max_k"] == 250
+    # One entry for each mapped file, with its rows, its size and its SHA-256.
+    vectors = only(manifest["mapped"])
+    vectors_file = joinpath(bundle_dense, "mapped", "project", "dense_vectors.mmapdb")
+    @test vectors["path"] == "project/dense_vectors.mmapdb" && vectors["rows"] == 724
+    @test isfile(vectors_file) && vectors["bytes"] == filesize(vectors_file) && vectors["sha256"] == sha(vectors_file)
 
-    @test _cli_ok("load", "--bundle", bundle_dense, "--dataset", "dump_dense_restored", "--workdir", workdir)
+    code, out = _run_cli(["load", "--bundle", bundle_dense, "--dataset", "dump_dense_restored", "--workdir", workdir])
+    @test code == 0 && occursin("724 record(s) and 1 mapped file(s)", out)
     @test isdir(joinpath(workdir, "datasets", "dump_dense_restored"))
-    @test JSON.parse(read(joinpath(workdir, "datasets", "dump_dense_restored", "descriptor.json"))).max_k == 250
+    @test isfile(joinpath(workdir, "datasets", "dump_dense_restored.mapped", "project", "dense_vectors.mmapdb"))
+    # The descriptor is in the tree of the dataset, with the new id.
+    restored_descriptor = JSON.parse(tree_file(joinpath(workdir, "datasets"), "dump_dense_restored", "/descriptor.json"))
+    @test restored_descriptor.id == "dump_dense_restored" && restored_descriptor.max_k == 250
+    @test restored_descriptor.index_kind == "searchgraph" && restored_descriptor.distance == "L2"
+    # A row is a JSON file of the tree, with the fields of a record.
+    first_row = JSON.parse(tree_file(joinpath(workdir, "datasets"), "dump_dense_restored", "/project/rows/0000000001.json"))
+    @test sort!(collect(String.(keys(first_row)))) == ["_id", "doc_id", "keywords"] && first_row._id == 1
 
     desc_orig = tempname()
     desc_restored = tempname()
@@ -45,94 +71,94 @@ using SimilaritySearchEngine
     @test d1.distance_stats.nn_dist_mean == d2.distance_stats.nn_dist_mean
     @test d1.distance_stats.nn_dist_max == d2.distance_stats.nn_dist_max
 
-    # --- The records of a bundle are JSON lines (CHANGELOG.md §5.16, phase 9c) ------------
-
-    lines = readlines(joinpath(bundle_dense, "dataset.jsonl"))
-    @test length(lines) == 724
-    first_item = JSON.parse(lines[1])
-    @test first_item._id == 1 && first_item.deleted == false
-    # A line has the fields of a record and `deleted` (PLAN.md §5.18).
-    @test sort!(collect(String.(keys(first_item)))) == ["_id", "deleted", "doc_id", "keywords"]
     first_restored_item(id) = begin
         h = SimilaritySearchEngine.open_project(joinpath(workdir, "datasets"), id; read_only=true)
         it = only(SimilaritySearchEngine.fetch_items(h, [1]))
         SimilaritySearchEngine.close_project!(h)
         it
     end
+    @test first_restored_item("dump_dense_restored").doc_id == JSON.parse(readlines(data_path)[1]).doc_id
+    @test first_restored_item("dump_dense_restored").payload == Float32.(JSON.parse(readlines(data_path)[1]).vector)
 
-    # A line edited with new `keywords` is restored by `load`.
-    edited_bundle = joinpath(workdir, "bundle_edited")
-    cp(bundle_dense, edited_bundle)
-    edited = JSON.parse(lines[1]; dicttype=Dict{String,Any})
-    edited["keywords"] = ["note=edited"]
-    write(joinpath(edited_bundle, "dataset.jsonl"), join(vcat(JSON.json(edited), lines[2:end]), "\n") * "\n")
-    code, out = _run_cli(["load", "--bundle", edited_bundle, "--dataset", "dump_edited", "--workdir", workdir])
-    @test code == 0 && occursin("724 line(s)", out)
-    edited["doc_id"] = "renamed_1"
-    write(joinpath(edited_bundle, "dataset.jsonl"), join(vcat(JSON.json(edited), lines[2:end]), "\n") * "\n")
-    code, out = _run_cli(["load", "--bundle", edited_bundle, "--dataset", "dump_renamed", "--workdir", workdir])
-    @test code == 0
-    # An edited `doc_id` replaces the earlier one: a fetch by the new one finds the item, and a
-    # fetch by the earlier one finds nothing (`Project.replace_metadata!`).
-    let h = SimilaritySearchEngine.open_project(joinpath(workdir, "datasets"), "dump_renamed"; read_only=true)
-        @test [it._id for it in SimilaritySearchEngine.fetch_items(h, ["renamed_1"])] == [1]
-        @test isempty(SimilaritySearchEngine.fetch_items(h, [first_item.doc_id]))
-        @test only(SimilaritySearchEngine.fetch_items(h, [1])).doc_id == "renamed_1"
-        SimilaritySearchEngine.close_project!(h)
+    # --- A bundle that fails a check is not loaded, and it leaves nothing at the target ----
+
+    # A part of `tree/` whose bytes changed: `RocksFS.load` compares its SHA-256 with the manifest.
+    bad_part = joinpath(workdir, "bundle_bad_part")
+    cp(bundle_dense, bad_part)
+    open(io -> write(io, 0x00), joinpath(bad_part, "tree", "part-0000.tar.zst"), "a")
+    code, out = _run_cli(["load", "--bundle", bad_part, "--dataset", "dump_bad_part", "--workdir", workdir])
+    @test code == 70 && occursin("SHA-256", out) && nothing_left("dump_bad_part")
+
+    # A mapped file whose bytes changed.
+    bad_mapped = joinpath(workdir, "bundle_bad_mapped")
+    cp(bundle_dense, bad_mapped)
+    open(joinpath(bad_mapped, "mapped", "project", "dense_vectors.mmapdb"), "r+") do io
+        seek(io, 5000)
+        write(io, 0xff)
     end
-    restored = first_restored_item("dump_edited")
-    @test restored.keywords == ["note=edited"] && restored.doc_id == first_item.doc_id
-    @test restored.payload == first_restored_item("dump_dense_restored").payload
+    code, out = _run_cli(["load", "--bundle", bad_mapped, "--dataset", "dump_bad_mapped", "--workdir", workdir])
+    @test code == 70 && occursin("SHA-256 of the mapped file project/dense_vectors.mmapdb", out) && nothing_left("dump_bad_mapped")
 
-    # A bundle without `dataset.jsonl` is loaded from `project/`, which holds the same records.
-    no_lines = joinpath(workdir, "bundle_no_lines")
-    cp(bundle_dense, no_lines)
-    rm(joinpath(no_lines, "dataset.jsonl"))
-    code, out = _run_cli(["load", "--bundle", no_lines, "--dataset", "dump_no_lines", "--workdir", workdir])
-    @test code == 0 && occursin("0 line(s)", out)
-    @test first_restored_item("dump_no_lines").doc_id == first_item.doc_id
-    @test first_restored_item("dump_no_lines").keywords == collect(first_item.keywords)
+    # A mapped file that is missing.
+    rm(joinpath(bad_mapped, "mapped", "project", "dense_vectors.mmapdb"))
+    code, out = _run_cli(["load", "--bundle", bad_mapped, "--dataset", "dump_bad_mapped", "--workdir", workdir])
+    @test code == 70 && occursin("is missing the mapped file", out) && nothing_left("dump_bad_mapped")
 
-    # A bundle whose project the engine does not open is not loaded, and it leaves no dataset.
-    # The engine opens no project of an earlier version (PLAN.md §5.18): such a project has a
-    # column family that this version does not write, as `meta` here.
+    # A manifest with a key that this version does not write: no key of an input file is ignored.
+    extra_key = joinpath(workdir, "bundle_extra_key")
+    cp(bundle_dense, extra_key)
+    open(io -> TOML.print(io, merge(manifest, Dict("meta_schema" => "x"))), joinpath(extra_key, "manifest.toml"), "w")
+    code, out = _run_cli(["load", "--bundle", extra_key, "--dataset", "dump_extra_key", "--workdir", workdir])
+    @test code == 70 && occursin("meta_schema", out) && nothing_left("dump_extra_key")
+
+    # A bundle of an earlier version has `manifest.json`, `dataset.jsonl` and `project/`. No
+    # earlier layout is read.
     old_bundle = joinpath(workdir, "bundle_old")
-    cp(bundle_dense, old_bundle)
-    old_project = joinpath(old_bundle, "project")
-    db = RocksDB.opendb(old_project; column_families=vcat(RocksDB.list_column_families(old_project), "meta"),
-                        create_missing_column_families=true)
-    close(db)
+    mkpath(joinpath(old_bundle, "project"))
+    write(joinpath(old_bundle, "manifest.json"), "{}")
+    write(joinpath(old_bundle, "dataset.jsonl"), "")
     code, out = _run_cli(["load", "--bundle", old_bundle, "--dataset", "dump_old", "--workdir", workdir])
-    @test code == 70 && occursin("an earlier version of the engine wrote it", out)
-    @test !ispath(joinpath(workdir, "datasets", "dump_old"))
+    @test code == 70 && occursin("written by an earlier version", out) && nothing_left("dump_old")
 
-    # A line with a field that a record does not have stops `load` before anything is copied:
-    # `load` would not write that field anywhere.
-    extra_bundle = joinpath(workdir, "bundle_extra")
-    cp(bundle_dense, extra_bundle)
-    extra = JSON.parse(lines[2]; dicttype=Dict{String,Any})
-    extra["meta"] = Dict("note" => "edited")
-    write(joinpath(extra_bundle, "dataset.jsonl"), join(vcat(lines[1], JSON.json(extra), lines[3:end]), "\n") * "\n")
-    code, out = _run_cli(["load", "--bundle", extra_bundle, "--dataset", "dump_extra", "--workdir", workdir])
-    @test code == 2 && occursin("line 2", out) && occursin("meta", out)
-    @test !ispath(joinpath(workdir, "datasets", "dump_extra"))
+    # --- The dataset changed while it was dumped --------------------------------------------
 
-    # A line that cannot be read stops `load` before anything is copied.
-    bad_bundle = joinpath(workdir, "bundle_bad")
-    cp(no_lines, bad_bundle)
-    write(joinpath(bad_bundle, "dataset.jsonl"), "not json\n")
-    code, out = _run_cli(["load", "--bundle", bad_bundle, "--dataset", "dump_bad", "--workdir", workdir])
-    @test code == 2 && occursin("line 1", out) && !ispath(joinpath(workdir, "datasets", "dump_bad"))
+    # A project with more rows than vectors is what `dump` sees when an `append` is writing its
+    # batch: the rows are written before the vectors. `dump` refuses it, with exit code 5, and
+    # leaves no bundle. Here the tree has 30 rows and the file of the vectors has 20.
+    for (name, n) in (("torn", 30), ("torn_short", 20))
+        @test _cli_ok("build", "--dataset", name, "--input", _items_file(data_path, "vector"; n), "--index-kind", "exhaustive_search",
+                      "--workdir", workdir)
+    end
+    rm(joinpath(workdir, "torn.mapped"); recursive=true)
+    cp(joinpath(workdir, "torn_short.mapped"), joinpath(workdir, "torn.mapped"))
+    torn_bundle = joinpath(workdir, "bundle_torn")
+    code, out = _run_cli(["dump", "--dataset", "torn", "--workdir", workdir, "--output", torn_bundle])
+    @test code == 5 && occursin("the tree has 30 row(s) and the file of the vectors has 20", out) && !ispath(torn_bundle)
+    # What the check compares: the rows of the tree and the mapped files, read again after the copy.
+    let S = SimilaritySearchServer, spec = DenseVectors(Dist.SqL2(); index=Exhaustive())
+        rows_path = "/project/rows"
+        mapped_root = joinpath(workdir, "torn_short.mapped")
+        entry(rows) = [Dict{String,Any}("path" => "project/dense_vectors.mmapdb", "rows" => rows)]
+        @test S.DatasetTree.with_dataset_tree(fs -> S.DatasetTree.row_count(fs, rows_path), workdir, "torn_short"; readonly=true) == 20
+        @test S._dump_inconsistency(workdir, "torn_short", rows_path, 20, mapped_root, entry(20), spec, 20) === nothing
+        @test occursin("it had 19 row(s) and now it has 20", S._dump_inconsistency(workdir, "torn_short", rows_path, 19, mapped_root, entry(20), spec, 20))
+        @test occursin("had 18 row(s) and now it has 20", S._dump_inconsistency(workdir, "torn_short", rows_path, 20, mapped_root, entry(18), spec, 20))
+        @test occursin("its mapped files were", S._dump_inconsistency(workdir, "torn_short", rows_path, 20, mapped_root, Dict{String,Any}[], spec, 20))
+        # A sparse project has no mapped file: its index has one item for each row of the tree.
+        sparse = SparseVectors(50)
+        @test S._dump_inconsistency(workdir, "torn_short", rows_path, 20, joinpath(workdir, "absent.mapped"), Dict{String,Any}[], sparse, 20) === nothing
+        @test occursin("the index has 12 item(s)", S._dump_inconsistency(workdir, "torn_short", rows_path, 20, joinpath(workdir, "absent.mapped"), Dict{String,Any}[], sparse, 12))
+    end
 
-    # A dataset without items is dumped and loaded: its `dataset.jsonl` is empty.
+    # A dataset without items is dumped and loaded: it has no row and no mapped file.
     empty_input = joinpath(workdir, "empty.jsonl")
     touch(empty_input)
     @test _cli_ok("build", "--dataset", "dump_empty", "--input", empty_input, "--index-kind", "exhaustive_search",
                   "--workdir", workdir)
     bundle_empty = joinpath(workdir, "bundle_empty")
     @test _cli_ok("dump", "--dataset", "dump_empty", "--workdir", workdir, "--output", bundle_empty)
-    @test filesize(joinpath(bundle_empty, "dataset.jsonl")) == 0
-    @test JSON.parse(read(joinpath(bundle_empty, "manifest.json"), String)).record_count == 0
+    empty_manifest = TOML.parsefile(joinpath(bundle_empty, "manifest.toml"))
+    @test empty_manifest["record_count"] == 0 && isempty(empty_manifest["mapped"])
     @test _cli_ok("load", "--bundle", bundle_empty, "--dataset", "dump_empty_restored", "--workdir", workdir)
     @test isdir(joinpath(workdir, "datasets", "dump_empty_restored"))
 
@@ -149,8 +175,14 @@ using SimilaritySearchEngine
 
     bundle_lex = joinpath(workdir, "bundle_lex")
     @test _cli_ok("dump", "--dataset", "dump_lex", "--workdir", workdir, "--output", bundle_lex)
-    @test JSON.parse(read(joinpath(bundle_lex, "manifest.json"), String)).max_k == 100
+    lex_manifest = TOML.parsefile(joinpath(bundle_lex, "manifest.toml"))
+    # A text project has no mapped file: its index is in the tree.
+    @test lex_manifest["max_k"] == 100 && lex_manifest["record_count"] == 724 && isempty(lex_manifest["mapped"])
     @test _cli_ok("load", "--bundle", bundle_lex, "--dataset", "dump_lex_restored", "--workdir", workdir)
+    @test !ispath(joinpath(workdir, "datasets", "dump_lex_restored.mapped"))
+    # The engine makes no mount point, so the tree of a dataset has none, dumped or loaded.
+    mounts_of(root, id) = SimilaritySearchServer.DatasetTree.with_dataset_tree(RFS.mounts, root, id; readonly=true)
+    @test isempty(mounts_of(workdir, "dump_lex")) && isempty(mounts_of(joinpath(workdir, "datasets"), "dump_lex_restored"))
 
     desc_lex_restored = tempname()
     @test _cli_ok("describe", "--dataset", "dump_lex_restored", "--workdir", workdir, "--output", desc_lex_restored)
@@ -182,10 +214,35 @@ using SimilaritySearchEngine
 
     @test _cli_code("load", "--bundle", bundle_dense, "--dataset", "dump_dense_restored", "--workdir", workdir) == 1 # target already exists
 
-    incomplete_bundle = joinpath(workdir, "incomplete_bundle")
-    mkpath(incomplete_bundle)
-    write(joinpath(incomplete_bundle, "manifest.json"), "{}") # missing project/
-    @test _cli_code("load", "--bundle", incomplete_bundle, "--dataset", "from_incomplete", "--workdir", workdir) == 1
+    # A directory without a manifest is not a bundle, and a bundle needs `tree/`.
+    @test _cli_code("load", "--bundle", empty_bundle_target, "--dataset", "from_incomplete", "--workdir", workdir) == 1
+    no_tree = joinpath(workdir, "bundle_no_tree")
+    mkpath(no_tree)
+    cp(joinpath(bundle_empty, "manifest.toml"), joinpath(no_tree, "manifest.toml"))
+    code, out = _run_cli(["load", "--bundle", no_tree, "--dataset", "from_incomplete", "--workdir", workdir])
+    @test code == 1 && occursin("missing tree/", out) && nothing_left("from_incomplete")
+
+    # --- What is in the working directory and is not a dataset of this version ---------------
+
+    # A database of version 0.3 or earlier has column families. No earlier layout is read: the
+    # engine raises `CorruptedStorage`, and a command exits with 70.
+    close(RocksDB.opendb(joinpath(workdir, "from_03"); column_families=["default", "records", "op_log"], create_if_missing=true,
+                         create_missing_column_families=true))
+    for command in (["describe", "--dataset", "from_03"], ["dump", "--dataset", "from_03", "--output", joinpath(workdir, "bundle_03")],
+                    ["rebuild", "--dataset", "from_03"])
+        code, out = _run_cli(vcat(command, ["--workdir", workdir]))
+        @test code == 70 && occursin("an earlier version of the engine wrote it", out)
+    end
+    @test !ispath(joinpath(workdir, "bundle_03"))
+    # A tree without a project is not a dataset: `UnknownProject`, a `NotFound`, exit code 4.
+    fs = RFS.openfs(joinpath(workdir, "only_files"))
+    write(fs, "/notes.txt", "no project here")
+    close(fs)
+    code, out = _run_cli(["describe", "--dataset", "only_files", "--workdir", workdir])
+    @test code == 4 && occursin("holds no project", out)
+    # A directory without a database is not found by the command itself: exit code 1.
+    mkpath(joinpath(workdir, "just_a_directory"))
+    @test _cli_code("describe", "--dataset", "just_a_directory", "--workdir", workdir) == 1
 
     rm(workdir, force=true, recursive=true)
 end

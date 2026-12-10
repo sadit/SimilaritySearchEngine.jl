@@ -24,7 +24,7 @@ using JSON
 
     # 3. A line is an item: `doc_id`, `keywords` and what is indexed. `build` ignores no field
     # of a line. A field that an item does not have is refused with the number of its line and
-    # exit code 2, and no dataset is left. A field that 0.3.0 removed (PLAN.md §5.18) says what
+    # exit code 2, and no dataset is left. A field that 0.3.0 removed (CHANGELOG.md §5.18) says what
     # replaces it.
     function refused(line)
         input = tempname() * ".jsonl"
