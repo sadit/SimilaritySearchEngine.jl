@@ -6,8 +6,10 @@ refused connection, a timeout) are not wrapped: they reach the caller as the exc
 HTTP.jl.
 
 [`EngineError`](@ref) is the part of this hierarchy that has the names of the engine's own
-errors. [`AccessDenied`](@ref), [`ServerFailure`](@ref) and [`UnexpectedResponse`](@ref) are
-the server's own answers, which the engine does not produce.
+errors. [`ServerFailure`](@ref) and [`UnexpectedResponse`](@ref) are answers that the engine
+does not produce. The server has no authentication, so it answers no `401` and no `403`: such a
+status comes from an application or a proxy in front of the server, and it raises
+`UnexpectedResponse`.
 """
 abstract type RemoteError <: Exception end
 
@@ -42,9 +44,6 @@ abstract type ConflictingState <: EngineError end
 "The server read stored data that it cannot interpret. HTTP 500 with an engine `kind`."
 abstract type StorageFailure <: EngineError end
 
-"The server refused the token of the request: HTTP 401 or 403."
-abstract type AccessDenied <: RemoteError end
-
 for (name, parent, doc) in (
         (:PayloadMismatch, :InvalidRequest, "An item or a query of the wrong kind for the dataset."),
         (:WrongDimension, :InvalidRequest, "A vector whose length is not the dataset's dimension."),
@@ -53,22 +52,19 @@ for (name, parent, doc) in (
         (:UnsupportedOperation, :InvalidRequest, "An operation that this kind of dataset does not implement."),
         (:RequestRejected, :InvalidRequest, "A 400 response without an engine `kind`: the server rejected the request before it reached the engine."),
         (:ProfileNotInstalled, :NotFound, "A linguistic profile that the server does not have."),
-        (:UnknownPartition, :NotFound, "A partition name that the dataset does not have. The message lists the closest names."),
+        (:UnknownPartition, :NotFound, "A partition name that a partition follower does not have. The message lists the closest names."),
         (:UnknownFollower, :NotFound, "A follower name that the leader dataset does not have. The message lists the closest names."),
         (:PluginNotLoaded, :NotFound, "A follower that needs a plugin the server has not loaded."),
         (:ResourceNotFound, :NotFound, "A 404 response without an engine `kind`, for example a dataset that does not exist or is not loaded."),
         (:PendingBacklog, :ConflictingState, "Items are appended but not indexed yet."),
         (:NothingStaged, :ConflictingState, "Nothing was ever appended, so there is nothing to index."),
-        (:NoIndex, :ConflictingState, "A text dataset with a profile and no index."),
-        (:NotTrained, :ConflictingState, "A text dataset without a fitted vocabulary, or a partition that was not calibrated."),
+        (:NotTrained, :ConflictingState, "A text dataset without a fitted vocabulary, or a sketched dataset whose encoder is not fitted."),
         (:EmptyProject, :ConflictingState, "An operation over the whole dataset, on a dataset with no items."),
         (:ProjectClosed, :ConflictingState, "The server closed the dataset while the request was served, for example to reload or delete it."),
         (:StaleFollower, :ConflictingState, "A follower built before its leader was rebuilt. Rebuilding the follower makes it usable again."),
         (:HasFollowers, :ConflictingState, "A request to delete a dataset that has followers. The followers are deleted first."),
         (:StateConflict, :ConflictingState, "A 409 response without an engine `kind`."),
         (:CorruptedStorage, :StorageFailure, "Stored data that the server cannot interpret."),
-        (:Unauthenticated, :AccessDenied, "The request has no token, or its token is not valid. HTTP 401."),
-        (:Forbidden, :AccessDenied, "The token of the request does not have the permission the route requires. HTTP 403."),
     )
     @eval begin
         @doc $doc struct $name <: $parent
@@ -108,12 +104,11 @@ const ERROR_KINDS = Dict{String,Type}(
     "UnknownBackend" => UnknownBackend, "InvalidOption" => InvalidOption,
     "UnsupportedOperation" => UnsupportedOperation, "ProfileNotInstalled" => ProfileNotInstalled,
     "UnknownPartition" => UnknownPartition, "PendingBacklog" => PendingBacklog,
-    "NothingStaged" => NothingStaged, "NoIndex" => NoIndex, "NotTrained" => NotTrained,
+    "NothingStaged" => NothingStaged, "NotTrained" => NotTrained,
     "EmptyProject" => EmptyProject, "ProjectClosed" => ProjectClosed,
     "CorruptedStorage" => CorruptedStorage,
     "UnknownFollower" => UnknownFollower, "PluginNotLoaded" => PluginNotLoaded,
     "StaleFollower" => StaleFollower, "HasFollowers" => HasFollowers,
-    "Unauthenticated" => Unauthenticated, "Forbidden" => Forbidden,
 )
 
 """
@@ -136,8 +131,6 @@ function response_error(status::Integer, body::AbstractVector{UInt8})
     T = kind === nothing ? nothing : get(ERROR_KINDS, string(kind), nothing)
     T === nothing || return T(status, msg)
     status == 400 && return RequestRejected(status, msg)
-    status == 401 && return Unauthenticated(status, msg)
-    status == 403 && return Forbidden(status, msg)
     status == 404 && return ResourceNotFound(status, msg)
     status == 409 && return StateConflict(status, msg)
     status == 500 && return ServerFailure(status, msg)

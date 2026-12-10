@@ -11,8 +11,8 @@ released together. The division between them is the following:
 | :--- | :--- | :--- |
 | location | the repository root | `server/` |
 | function | an embedded, in-process library: storage, indexing and search | a REST API, two command lines, and an asynchronous job queue |
-| defined concepts | RocksDB column families, inverted files, proximity graphs | HTTP status codes, exit codes, job spools, access tokens |
-| undefined concepts | HTTP, processes, tokens | index construction and storage |
+| defined concepts | RocksDB column families, inverted files, proximity graphs | HTTP status codes, exit codes, job spools |
+| undefined concepts | HTTP, processes | index construction and storage |
 
 Storage, indexing and search are implemented in the engine. The server calls the engine's
 public API and does not use its internal modules. The engine contains no reference to HTTP
@@ -69,12 +69,16 @@ by path:
 git clone https://github.com/sadit/SimilaritySearchEngine.jl
 cd SimilaritySearchEngine.jl
 julia --project=server -e 'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'
-julia --project=server -t auto -m SimilaritySearchServer serve
+julia --project=server -t auto server/src/apps/similarity-search-server.jl serve
 ```
 
 Both packages require Julia 1.12 or later. No `Manifest.toml` is committed for the engine, so
 `Pkg.instantiate()` resolves the base libraries from the registry unless they are also
 developed by path.
+
+Version 0.3.0 of the engine does not open a project written by an earlier version. The section
+[Incompatible Changes in 0.3.0](https://github.com/sadit/SimilaritySearchEngine.jl#incompatible-changes-in-030)
+of the README lists what to change in a program written for 0.2.
 
 ---
 
@@ -91,24 +95,26 @@ developed by path.
 - **Quantized dense vectors**: `DenseVectors(distance; storage=Quantized(SQ(8)))` stores each vector as 8, 4 or 2 bits per coordinate instead of a `Float32`, with the `Graph` index and with the `Exhaustive` index. At 8 bits a vector takes a quarter of the memory and of the disk space. `quantizer_info(h)` reports the quantizer, its range and the bytes per vector.
 - **Sketched dense vectors**: `DenseVectors(distance; storage=Sketched(256; bits=8))` stores a sketch of each vector: its position against 256 hyperplanes defined by pairs of vectors, at 1, 2, 4 or 8 bits each. It works with any `SemiMetric` distance. `rerank=r` evaluates `r × k` candidates again with the `Float32` vectors. On SISAP 2025 `ccnews` it gave a lower recall than `Quantized` at the same memory, so `Quantized` is the storage for the vectors of a language model. `sketch_info(h)` reports the sketches.
 - **Sparse vector search**: inverted index search (`InvertedFile`) over sparse representations encoded by the caller, of fixed dimension. The available distance functions are cosine distance over the weights and set distances (`Dist.Sets.*`) over the support of the non-zero coordinates.
-- **Full-text retrieval**: lexical search with `BM25InvertedFile` or with TF-IDF weighting (`TextInvertedFile`). The first call to `index!` fits or initializes a `TextProfile` from the staged texts, which determines the vocabulary and the term weighting model.
+- **Full-text retrieval**: lexical search with `BM25InvertedFile` or with TF-IDF weighting (`TextInvertedFile`). The first call to `index!` fits or initializes a `TextProfile` from the texts appended before it, which determines the vocabulary and the term weighting model. A text project keeps the index of a text, and not the text: `append_items!` holds the items in memory, and `index!` writes them.
 - **Explicit text modeling**: `TextDocuments` requires an `AbstractTextModelSpec`:
-  - `DefaultProfile(:lang)` resolves a pre-trained language profile and refits the vocabulary frequencies against the staged corpus.
+  - `DefaultProfile(:lang)` resolves a pre-trained language profile and refits the vocabulary frequencies against the texts appended before the first `index!`.
   - `BaseProfile(p)` uses an existing `TextProfile`.
-  - `FitFromCorpus(cfg)` fits a profile from the staged corpus, up to `max_documents`.
+  - `FitFromCorpus(cfg)` fits a profile from the texts appended before the first `index!`, up to `max_documents`.
   - A query accepts a `QueryPolicy`, which determines orthographic correction and query expansion.
   - `Runtime(edit_correction=true)`, given to `create_project` or `open_project`, also corrects a query token that is absent from the vocabulary when exactly one vocabulary token is at edit distance 1 from it.
-- **Partitions**: a text or dense project can declare one `meta` field as its partition field (`partitions=PartitionBy("repo")`). `ftsearch(h, q, k; partition=name)` then searches only the items whose field holds `name`, and returns the scores the global search gives them. `partitions(h)` lists the partitions, and `declare_partition!` partitions an existing project.
+- **Rows, not documents**: an item is a row of an index. It has a `doc_id`, which is the identifier of the caller, `keywords`, and what is indexed. The application keeps the other fields of its documents, and reads the document of a result by its `doc_id`. A keyword of the form `field=value` gives a value that a filter or a partition needs.
+- **Filters**: `search` and `ftsearch` take `filter`, a function of the record of each candidate, for example `record -> "lang=es" in record.keywords`.
+- **Followers and partitions**: a follower is a dataset that organizes the items of a project without copying them. `create_follower(h, "by_repo", PartitionFollower(KeywordField("repo")))` makes one partition per value of the keywords `repo=value`. `ftsearch(open_follower(h, "by_repo=name"), q, k)` then searches only the items of the partition `name`, and returns the scores that the search of the project gives them. `partitions(follower)` lists the partitions. A `KeywordFollower` indexes the keywords of the items in an inverted file.
 - **Typed interface**: input is given in typed containers (`DenseItem`, `SparseItem`, `TextItem`), and queries return structured results (`SearchResult`, `StoredItem`, `ExistsResult`).
 - **Logical deletion**: `delete_item!` marks a document as deleted without modifying the index. Queries return such candidates with an explicit `deleted` field.
 - **Recall calibration**: `calibrate!` optimizes the beam search parameters for a set of target recall values, which `minrecall` then selects. It reports the recall each configuration reaches on queries that took no part in the tuning, with a bootstrap interval. `SearchStats` reports the number of distance computations a query performed.
 - **Operations over an entire collection**: in-process execution of all-pairs nearest neighbors (`allknn`), center selection (`fft`), closest pairs (`closestpairs`), and closest pairs between two collections (`bichromatic_kclosestpairs`).
-- **Persistence**: RocksDB column families for metadata and index structures, and memory-mapped files for dense vectors (`dense_vectors.mmapdb`).
+- **Persistence**: RocksDB column families for the records of the items and for the index structures, and memory-mapped files for dense vectors (`dense_vectors.mmapdb`).
 - **Typed errors**: a failure raised by the engine is an `EngineError` in one of four categories (`InvalidRequest`, `NotFound`, `ConflictingState`, `StorageFailure`), so that a caller can act on a failure without interpreting its message.
 
 ## Server functionality
 
-- **REST API**: dataset lifecycle, insertion, dense, sparse and text search with metadata
+- **REST API**: dataset lifecycle, insertion, dense, sparse and text search with
   filters, logical deletion, recall calibration, and queries over more than one dataset
   (`hybrid`).
 - **Asynchronous jobs**: `allknn`, `fft`, `neardup`, `hsp`, `searchbatch`, `closestpair`,
@@ -118,7 +124,10 @@ developed by path.
 - **Two command lines**: `similarity-search` operates on a working directory, and
   `similarity-search-ctl` operates on a running server over HTTP. Both can be installed as
   applications with `Pkg.Apps`.
-- **Operational interfaces**: access tokens, an operation log per dataset (whose
+- **No authentication**: the server listens on `127.0.0.1` by default and answers every
+  request that reaches its port. An application or a reverse proxy in front of it decides who
+  can call it.
+- **Operational interfaces**: an operation log per dataset (whose
   distance-computation counts are obtained from the engine's `SearchStats`), responses
   compressed with gzip, health and metrics endpoints, and unload and reload of a single dataset
   without restarting the server.
@@ -135,8 +144,8 @@ developed by path.
   separation of staging and indexing, the concurrency model, the on-disk layout, and the
   reporting of failures.
 - **[Getting started](tutorials/getting-started.qmd)**: dense vectors, sparse indexing, BM25
-  and TF-IDF text search, metadata filtering, calibration, cost measurement, and operations
-  over an entire collection.
+  and TF-IDF text search, filters, followers and partitions, calibration, cost measurement,
+  and operations over an entire collection.
 - **[Multilingual paragraph search](tutorials/paragraph-search.qmd)**: an evaluation over
   Project Gutenberg and Wikipedia corpora.
 

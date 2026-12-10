@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "similarity-search-scripts"
-version = "0.2.0"
+version = "0.3.0"
 description = "Scripting library over similarity-search-serve's HTTP API (not a full SDK)."
 requires-python = ">=3.9"
 dependencies = [

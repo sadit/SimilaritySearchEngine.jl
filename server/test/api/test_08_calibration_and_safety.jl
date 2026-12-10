@@ -10,7 +10,7 @@ using JSON
 
         resp = HTTP.post("$base_url/datasets", [], JSON.json(Dict("id" => "calib_test_ds", "index_type" => "searchgraph", "distance" => "L2")))
         @test resp.status == 201
-        resp = HTTP.post("$base_url/datasets/calib_test_ds/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/calib_test_ds/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
 
         # 1. Before any calibrate call, the baseline reported is the library's own
@@ -90,7 +90,7 @@ using JSON
         # not a silent no-op.
         resp = HTTP.post("$base_url/datasets", [], JSON.json(Dict("id" => "calib_exact_ds", "index_type" => "exhaustive_search", "distance" => "L2")))
         @test resp.status == 201
-        resp = HTTP.post("$base_url/datasets/calib_exact_ds/append", [], JSON.json(Dict("items" => docs[1:5])))
+        resp = HTTP.post("$base_url/datasets/calib_exact_ds/append", [], JSON.json(Dict("items" => _items(docs[1:5], "vector"))))
         @test resp.status == 200
 
         resp = try

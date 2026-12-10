@@ -20,29 +20,36 @@ such a dataset adds about 10 s to the precompilation.
 function _precompile_cli(workdir::AbstractString)
     words = ["river", "mountain", "creature", "light", "night", "storm", "friend", "letter",
              "journey", "fire", "ice", "voice"]
-    input = joinpath(workdir, "input.jsonl")
-    open(input, "w") do io
-        for i in 1:300
-            item = Dict{String,Any}(
-                "doc_id" => "w$i",
-                "text" => "the $(words[mod1(i, 12)]) and the $(words[mod1(5i, 12)]) of the $(words[mod1(7i + 1, 12)])",
-                "vector" => [sin(i * j) for j in 1:8],
-                "word_count" => 9,
-                "keywords" => [words[mod1(i, 12)]])
-            println(io, JSON.json(item))
-        end
+    # One input file per kind of dataset: an item has `doc_id`, `keywords` and what its dataset
+    # indexes, and no other field.
+    vectors, texts = joinpath(workdir, "items_vectors.jsonl"), joinpath(workdir, "items_texts.jsonl")
+    item(i, payload) = Dict{String,Any}("doc_id" => "w$i", "keywords" => [words[mod1(i, 12)]], payload)
+    open(vectors, "w") do io
+        foreach(i -> println(io, JSON.json(item(i, "vector" => [sin(i * j) for j in 1:8]))), 1:300)
+    end
+    open(texts, "w") do io
+        foreach(i -> println(io, JSON.json(item(i,
+            "text" => "the $(words[mod1(i, 12)]) and the $(words[mod1(5i, 12)]) of the $(words[mod1(7i + 1, 12)])"))), 1:300)
+    end
+    # The queries: one field per line, the query of the dataset that is searched.
+    vector_queries, text_queries = joinpath(workdir, "vectors.jsonl"), joinpath(workdir, "texts.jsonl")
+    open(vector_queries, "w") do io
+        foreach(i -> println(io, JSON.json(Dict("vector" => [sin(i * j) for j in 1:8]))), 1:300)
+    end
+    open(text_queries, "w") do io
+        foreach(i -> println(io, JSON.json(Dict("text" => "the $(words[mod1(i, 12)]) of the $(words[mod1(5i, 12)])"))), 1:300)
     end
     out(name) = joinpath(workdir, name)
     commands = [
-        ["build", "--dataset", "d", "--input", input, "--index-kind", "searchgraph", "--distance", "L2"],
-        ["build", "--dataset", "t", "--input", input, "--index-kind", "bm25_invfile"],
-        ["searchbatch", "--dataset", "d", "--queries", input, "--output", out("d.jsonl"), "--k", "5"],
-        ["searchbatch", "--dataset", "t", "--queries", input, "--output", out("t.jsonl"), "--k", "5"],
+        ["build", "--dataset", "d", "--input", vectors, "--index-kind", "searchgraph", "--distance", "L2"],
+        ["build", "--dataset", "t", "--input", texts, "--index-kind", "bm25_invfile"],
+        ["searchbatch", "--dataset", "d", "--queries", vector_queries, "--output", out("d.jsonl"), "--k", "5"],
+        ["searchbatch", "--dataset", "t", "--queries", text_queries, "--output", out("t.jsonl"), "--k", "5"],
         ["describe", "--dataset", "d", "--output", out("describe.json")],
         ["allknn", "--dataset", "d", "--k", "5", "--output", out("allknn.json")],
         ["fft", "--dataset", "d", "--k", "8", "--output", out("fft.json")],
         ["neardup", "--dataset", "d", "--epsilon", "0.1", "--output", out("neardup.json")],
-        ["hsp", "--dataset", "d", "--queries", input, "--k", "5", "--output", out("hsp.json")],
+        ["hsp", "--dataset", "d", "--queries", vector_queries, "--k", "5", "--output", out("hsp.json")],
         ["closestpair", "--dataset", "d", "--output", out("closestpair.json")],
         ["rebuild", "--dataset", "d"],
         ["dump", "--dataset", "d", "--output", out("bundle")],

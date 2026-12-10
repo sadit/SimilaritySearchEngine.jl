@@ -58,7 +58,7 @@ end
     end
 end
 
-@testset "text dataset: a staged-but-not-yet-indexed backlog survives close + reopen" begin
+@testset "text dataset: items are saved when they are indexed, and the text is not kept" begin
     mktempworkdir() do workdir
         items = [JSON.parse(l) for l in readlines(FRANKENSTEIN_PATH)[1:20]]
         trained, backlog = items[1:15], items[16:20]
@@ -66,17 +66,85 @@ end
         h = create_project(workdir, "text_backlog_ds", TextDocuments(FitFromCorpus()))
         append_items!(h, text_items(trained))
         index!(h)
-        append_items!(h, text_items(backlog)) # staged, deliberately left un-indexed
-        close_project!(h)
+        # The project keeps the index of a text, and not the text.
+        got = only(fetch_items(h, [trained[3]["doc_id"]]))
+        @test got._id == 3 && got.keywords == trained[3]["keywords"] && got.payload === nothing
+        @test isempty(h.engine.pending) && isempty(h.pending_records)
 
+        append_items!(h, text_items(backlog))      # appended, deliberately left without index!
+        # The handle finds them, by doc_id and by _id; a search does not return them.
+        @test only(fetch_items(h, [backlog[1]["doc_id"]]))._id == 16
+        @test only(fetch_items(h, [17])).doc_id == backlog[2]["doc_id"]
+        @test only(exists(h, [backlog[5]["doc_id"]])).exists
+        @test !(backlog[1]["doc_id"] in Set(r.doc_id for r in ftsearch(h, backlog[1]["text"], 100)))
+        # A deleted mark would be saved for an item that is not.
+        @test_throws PendingBacklog delete_item!(h, 16)
+        # An item of another kind in a batch leaves no item of the batch behind.
+        @test_throws PayloadMismatch append_items!(h, [TextItem("uno"; doc_id="x1"), DenseItem(Float32[1, 2]; doc_id="x2")])
+        @test length(h.pending_records) == 5 && !only(exists(h, ["x1"])).exists
+        # The pending items can be dropped, and appended again.
+        @test discard_pending!(h) == 5 && isempty(h.engine.pending) && isempty(fetch_items(h, [16]))
+        @test discard_pending!(h) == 0
+        append_items!(h, text_items(backlog))
+        @test (@test_logs (:warn, r"5 item\(s\) appended and not indexed") match_mode=:any close_project!(h)) === nothing
+
+        # They were in memory only: the project holds the 15 indexed items.
         h2 = open_project(workdir, "text_backlog_ds")
-        ids_before = Set(r.doc_id for r in ftsearch(h2, backlog[1]["text"], 100))
-        @test !(backlog[1]["doc_id"] in ids_before)
-
+        @test length(h2.engine.backend.index) == 15
+        @test isempty(fetch_items(h2, [backlog[1]["doc_id"]])) && isempty(fetch_items(h2, [16]))
+        @test !only(exists(h2, [backlog[1]["doc_id"]])).exists
+        # Appended again and indexed, they take the next _ids and are saved.
+        append_items!(h2, text_items(backlog))
         index!(h2)
-        ids_after = Set(r.doc_id for r in ftsearch(h2, backlog[1]["text"], 100))
-        @test backlog[1]["doc_id"] in ids_after
+        @test backlog[1]["doc_id"] in Set(r.doc_id for r in ftsearch(h2, backlog[1]["text"], 100))
+        delete_item!(h2, 16)
+        close_project!(h2)
 
+        h3 = open_project(workdir, "text_backlog_ds"; read_only=true)
+        @test length(h3.engine.backend.index) == 20
+        @test only(fetch_items(h3, [backlog[1]["doc_id"]]))._id == 16
+        @test only(exists(h3, [16])).deleted
+        close_project!(h3)
+    end
+end
+
+@testset "text dataset: a project with a profile and no item searches as an empty one" begin
+    mktempworkdir() do workdir
+        donor = create_project(workdir, "donor", TextDocuments(FitFromCorpus()))
+        append_items!(donor, [TextItem("el gato duerme sobre el tejado $i"; doc_id="d$i") for i in 1:6])
+        index!(donor)
+        profile = text_profile(donor)
+        close_project!(donor)
+
+        h = create_project(workdir, "empty", TextDocuments(BaseProfile(profile)))
+        @test isempty(ftsearch(h, "gato", 3))
+        close_project!(h)
+        # Reopened, it is the same empty project: it has its profile and an index without documents.
+        h = open_project(workdir, "empty")
+        @test isempty(ftsearch(h, "gato", 3))
+        @test_throws NothingStaged index!(h)
+        append_items!(h, [TextItem("un gato en el tejado"; doc_id="a")])
+        index!(h)
+        @test only(ftsearch(h, "gato", 3)).doc_id == "a"
+        close_project!(h)
+        h = open_project(workdir, "empty"; read_only=true)
+        @test only(ftsearch(h, "gato", 3)).doc_id == "a"
+        close_project!(h)
+    end
+end
+
+@testset "text dataset: a profile fitted at the first index! is saved before the index" begin
+    mktempworkdir() do workdir
+        h = create_project(workdir, "fit_ds", TextDocuments(FitFromCorpus()))
+        @test_throws NothingStaged index!(h)
+        append_items!(h, [TextItem("el gato duerme sobre el tejado $i"; doc_id="d$i") for i in 1:6])
+        @test text_profile(h) === nothing
+        index!(h)
+        @test text_profile(h) !== nothing
+        index!(h)                                  # nothing pending: it does nothing
+        close_project!(h)
+        h2 = open_project(workdir, "fit_ds")
+        @test text_profile(h2) !== nothing && length(ftsearch(h2, "gato tejado", 3)) == 3
         close_project!(h2)
     end
 end
@@ -441,24 +509,19 @@ end
         @test report["query_oov_tokens"] == 2
         @test report["query_oov_rate"] == 0.5
 
-        # The documents themselves are covered: this vocabulary was fitted from them, and
-        # that is the rate a rebuild would act on
-        scanned = vocabulary_report(h; scan=true)
-        @test scanned["live_oov_rate"] == 0.0
-        @test scanned["live_tokens"] > 0
-        @test scanned["live_documents_scanned"] == 3
-        @test scanned["live_documents_total"] == 3
-        @test scanned["live_sampled"] == false          # three documents fit in any sample
-
-        # The pass over the documents is bounded: with a sample of one, one document is
-        # read, the report says so, and the rate is what that document shows
-        partial = vocabulary_report(h; scan=true, sample=1)
-        @test partial["live_documents_scanned"] == 1
-        @test partial["live_documents_total"] == 3
-        @test partial["live_sampled"] == true
-        @test partial["live_tokens"] < scanned["live_tokens"]
-        # ... and `sample=0` reads every document, which is what `describe` asks for
-        @test vocabulary_report(h; scan=true, sample=0)["live_documents_scanned"] == 3
+        # The project keeps no text, so the caller gives the documents to measure. These are
+        # covered: this vocabulary was fitted from them.
+        docs = ["el gato duerme sobre el tejado", "un perro ladra en la calle", "el gato y el perro se miran"]
+        measured = vocabulary_report(h; texts=docs)
+        @test measured["texts_oov_rate"] == 0.0
+        @test measured["texts_tokens"] > 0
+        @test measured["texts_measured"] == 3
+        # A sample of them, or other texts: the rate is what those texts show.
+        partial = vocabulary_report(h; texts=docs[1:1])
+        @test partial["texts_measured"] == 1 && partial["texts_tokens"] < measured["texts_tokens"]
+        other = vocabulary_report(h; texts=["criptomoneda blockchain gato"])
+        @test other["texts_oov_tokens"] == 2 && other["texts_tokens"] == 3
+        @test !haskey(vocabulary_report(h), "texts_tokens")
 
         close_project!(h)
         h2 = open_project(workdir, "oov_ds")

@@ -51,7 +51,7 @@ end
         # Each call overwrites rather than accumulates (the filtered path reports the cost
         # of the candidate search it ran underneath, which here is again the whole
         # collection -- an exhaustive backend has no cheaper way to answer either query).
-        search(h, q, 2; filter=(record, meta) -> true, stats)
+        search(h, q, 2; filter=record -> true, stats)
         @test stats.distance_evaluations == 32
 
         # Passing no stats is the default and changes nothing about the answer.

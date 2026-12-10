@@ -38,7 +38,7 @@ using .Persistence
 # cli_handlers.jl/server.jl) actually depends on, since Julia methods are owned by the
 # generic function they extend, not by the module doing the extending. embedded.jl
 # references `Project.open_project`/`Project.close_project` qualified instead.
-using .Project: ProjectManager, put_metadata!, get_metadata, get_meta, get_raw_meta, find_by_doc_id, find_all_by_doc_id, generate_id
+using .Project: ProjectManager, put_metadata!, get_metadata, find_all_by_doc_id, generate_id
 using .IndexEngine
 
 # The friendly, no-HTTP-required embedded API (CHANGELOG.md §8.5) built on top of the four
@@ -57,15 +57,14 @@ include("partition_followers.jl")
 include("keyword_followers.jl")
 
 export EmbeddedEngine, create_project, open_project, close_project!, compact_project!,
-       append_items!, index!,
+       append_items!, index!, discard_pending!,
        search, searchbatch, ftsearch, ftexplain, delete_item!, fetch_items, exists, calibrate!,
        allknn, fft, dnet, neardup, closestpairs, bichromatic_kclosestpairs,
-       get_metadata, get_meta, get_raw_meta
+       get_metadata
 
 # The typed data contract: what goes in, what comes back. This package does not take a
 # JSON-shaped dictionary as an item and pick it apart, and does not answer with one either --
-# see `Schema.AbstractItem`. `get_raw_meta` above is the single exception, reserved for an HTTP
-# layer forwarding stored metadata bytes it never inspects.
+# see `Schema.AbstractItem`.
 export AbstractItem, DenseItem, SparseItem, TextItem, MetadataRecord, StoredItem, payload
 export SearchResult, SearchStats, ExistsResult, KnnRow, FFTResult, CenterSelectionResult, NearDupResult,
        CalibrationLevel
@@ -84,9 +83,8 @@ export TextConfig, TextProfile, QueryPolicy, load_profile, save_profile,
 # package-level copy of a submodule one). `fit_profile` is TextSearch's, which IndexEngine adds
 # a `FitFromCorpus` method to -- also one function, for the same reason.
 export text_profile, fit_profile
-export meta_schema, declare_meta_schema!, MetaSchema, MetaField
-export partition_field, partitions, declare_partition!, DEFAULT_PARTITION_GRAPH_MIN, partition_graph_min
-export vocabulary_report, DEFAULT_OOV_SCAN_SAMPLE
+export partitions
+export vocabulary_report
 
 # The text-model decision a text project is created with: `create_project` refuses to guess,
 # so these two are part of the minimum vocabulary for creating one at all.
@@ -99,7 +97,7 @@ export ProjectSpec, DenseVectors, SparseVectors, TextDocuments, project_spec
 export DenseIndex, Graph, Exhaustive, TextIndex, BM25, VectorSpace
 export DenseStorage, Float32Vectors, Quantized, SQ, QuantRange, GlobalRange, PerVectorRange, Sketched
 export Rotation, NoRotation, QRRotation, HadamardRotation
-export PartitionBy, Runtime
+export Runtime
 
 # The distances, re-exported from SimilaritySearch.jl: a spec names one as `Dist.NormCosine()`.
 export Dist
@@ -118,19 +116,19 @@ export payload_kind
 # to reach into a submodule for the name.
 export EngineError, InvalidRequest, NotFound, ConflictingState, StorageFailure
 export PayloadMismatch, WrongDimension, UnknownBackend, InvalidOption, UnsupportedOperation
-export ProfileNotInstalled, UnknownPartition, PendingBacklog, NothingStaged, NoIndex, NotTrained
+export ProfileNotInstalled, UnknownPartition, PendingBacklog, NothingStaged, NotTrained
 export EmptyProject, ProjectClosed, CorruptedStorage
 export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers
 
 # Leader and follower datasets (CHANGELOG.md §5.11, issue #5). The functions that a kind of follower
 # implements (`create_follower_state`, `process_items!`, ...) are not exported: a kind extends
 # them qualified, as `SimilaritySearchEngine.process_items!`.
-export KeySource, Keywords, Refs, DocId, MetaValue, keys_of, needs_payload
-export FollowerSpec, SyncPolicy, OnIndex, OnWrite, Periodic, Manual
+export KeySource, Keywords, KeywordField, DocId, keys_of, needs_payload
+export FollowerSpec, SyncPolicy, OnIndex, Periodic, Manual
 export Follower, FollowerView, FollowerStatus, create_follower, open_follower, close_follower!, open_followers, sync!,
        rebuild_follower!, delete_follower!, attach_follower!, follower_status, followers, follower_dir, register_plugin!,
        FOLLOWER_SYNC_BLOCK
-export PartitionFollower, migrate_partitions!, KeywordFollower, posting_list
+export PartitionFollower, KeywordFollower, posting_list
 
 # ---------------------------------------------------------------------------------------
 # Precompilation workload.
@@ -170,7 +168,7 @@ using PrecompileTools: @setup_workload, @compile_workload
                 append_items!(h, [DenseItem(v; doc_id="d$i") for (i, v) in enumerate(vectors)])
                 index!(h)
                 search(h, vectors[1], 3)
-                search(h, vectors[1], 3; filter=(record, meta) -> true)
+                search(h, vectors[1], 3; filter=record -> true)
                 search(h, vectors[1:2], 3)
                 searchbatch(h, vectors[1:2], 3)
                 fetch_items(h, ["d1", 2])

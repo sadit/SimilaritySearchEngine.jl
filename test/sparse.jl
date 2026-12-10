@@ -22,7 +22,6 @@
         @test length(fetched) == 1
         @test fetched[1].payload isa SparseVector{Float32,Int32}
         @test nonzeroinds(fetched[1].payload) == nonzeroinds(payload(sitems[3]))
-        @test fetched[1].meta["word_count"] == items[3]["word_count"]
 
         delete_item!(h, 2)
         @test exists(h, ["frankenstein_2"])[1].deleted
@@ -30,7 +29,7 @@
         @test hit === nothing || search(h, payload(sitems[1]), 100)[hit].deleted
 
         filtered = search(h, payload(sitems[1]), 5;
-                          filter=(record, meta) -> record.doc_id == "frankenstein_1")
+                          filter=record -> record.doc_id == "frankenstein_1")
         @test length(filtered) == 1 && filtered[1].doc_id == "frankenstein_1"
 
         # a project of sparse vectors takes SparseItems and nothing else

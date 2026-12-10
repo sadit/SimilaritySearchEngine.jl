@@ -2,7 +2,7 @@ module Errors
 
 export EngineError, InvalidRequest, NotFound, ConflictingState, StorageFailure
 export PayloadMismatch, WrongDimension, UnknownBackend, InvalidOption, UnsupportedOperation
-export ProfileNotInstalled, UnknownPartition, PendingBacklog, NothingStaged, NoIndex, NotTrained
+export ProfileNotInstalled, UnknownPartition, PendingBacklog, NothingStaged, NotTrained
 export EmptyProject, ProjectClosed, CorruptedStorage
 export UnknownFollower, PluginNotLoaded, StaleFollower, HasFollowers
 
@@ -100,7 +100,7 @@ struct ProfileNotInstalled <: NotFound
 end
 
 """
-A partition name that the project's partition table does not hold. `name` is the name that
+A partition name that the partition table of a partition follower does not hold. `name` is the name that
 was asked for; the message lists the names closest to it.
 """
 struct UnknownPartition <: NotFound
@@ -141,11 +141,6 @@ end
 
 "Nothing has ever been staged, so there is nothing to index."
 struct NothingStaged <: ConflictingState
-    msg::String
-end
-
-"A text project with a profile but no index on disk -- `index!` builds one from staged text."
-struct NoIndex <: ConflictingState
     msg::String
 end
 
@@ -205,7 +200,7 @@ Base.showerror(io::IO, e::EngineError) = print(io, e.msg)
 # interpolation, same multi-line `"""..."""` messages. They are not exported from the package:
 # a caller *catches* these types, it does not raise them, and the surface stays small.
 export payload_mismatch, wrong_dimension, unknown_backend, invalid_option, unsupported_operation
-export profile_not_installed, unknown_partition, pending_backlog, nothing_staged, no_index, not_trained
+export profile_not_installed, unknown_partition, pending_backlog, nothing_staged, not_trained
 export empty_project, project_closed, corrupted_storage
 export unknown_follower, plugin_not_loaded, stale_follower, has_followers
 
@@ -222,7 +217,6 @@ unknown_partition(name, msg...) = throw(UnknownPartition(String(name), string(ms
 pending_backlog(operation::Symbol, staged::Integer, connected::Integer, msg...) =
     throw(PendingBacklog(operation, Int(staged), Int(connected), string(msg...)))
 nothing_staged(msg...) = throw(NothingStaged(string(msg...)))
-no_index(msg...) = throw(NoIndex(string(msg...)))
 not_trained(msg...) = throw(NotTrained(string(msg...)))
 empty_project(operation::Symbol, msg...) = throw(EmptyProject(operation, string(msg...)))
 project_closed(dataset, msg...) = throw(ProjectClosed(String(dataset), string(msg...)))

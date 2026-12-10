@@ -28,7 +28,7 @@ using JSON
         for id in ("fd_title", "fd_body")
             @test post("/datasets", Dict("id" => id, "index_type" => "bm25_invfile")).status == 201
         end
-        title = [Dict("doc_id" => d.doc_id, "text" => first(d.text, 60), "meta" => Dict("n" => i))
+        title = [Dict("doc_id" => d.doc_id, "text" => first(d.text, 60), "keywords" => ["n=$i"])
                  for (i, d) in enumerate(docs)]
         body = [Dict("doc_id" => d.doc_id, "text" => d.text) for d in docs]
         @test post("/datasets/fd_title/append", Dict("items" => title)).status == 200
@@ -44,13 +44,14 @@ using JSON
         @test results["body"][1].doc_id == docs[3].doc_id
         @test any(r -> r.doc_id == docs[3].doc_id, results["title"])
 
-        # 4. The metadata of a result of one field comes from a fetch to another field's
-        # dataset, by doc_id.
+        # 4. The row of a result of one field in another field's dataset comes from a fetch to
+        # that dataset, by doc_id: its `_id` and its keywords. The texts of the fields stay with
+        # the caller, which reads them with the doc_id.
         resp = post("/datasets/fd_title/fetch", Dict("ids" => [r.doc_id for r in results["body"]]))
         @test resp.status == 200
         fetched = JSON.parse(String(resp.body)).results
         @test [f.doc_id for f in fetched] == [r.doc_id for r in results["body"]]
-        @test fetched[1].n == 3
+        @test fetched[1].keywords == ["n=3"] && fetched[1]._id == 3 && !haskey(fetched[1], :text)
 
         # 5. The two routes of the join groups no longer exist.
         @test post("/search/group", Dict("join_group" => "books", "key" => "*", "text" => "x")).status in (404, 405)

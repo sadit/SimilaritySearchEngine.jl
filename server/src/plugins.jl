@@ -154,9 +154,9 @@ end
 
 # --- Wire names ------------------------------------------------------------------------
 
-# A source or a kind named `Plugin.name`. A source that starts with `meta:` is the engine's,
-# whatever its field name holds.
-is_plugin_name(name::AbstractString) = !startswith(name, "meta:") && occursin('.', name)
+# A source or a kind named `Plugin.name`. A source that starts with `keyword_field:` is the
+# engine's, whatever its field name holds.
+is_plugin_name(name::AbstractString) = !startswith(name, "keyword_field:") && occursin('.', name)
 
 # The constructor of the wire name `Plugin.name` in the table `field` of its plugin, or the
 # message of a `400`. A plugin that is not loaded raises `PluginNotLoaded`.

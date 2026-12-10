@@ -23,20 +23,8 @@
         @test_throws InvalidOption Graph(minrecall=0)
         @test_throws InvalidOption SQ(3)
         @test_throws InvalidOption GlobalRange(minmax=(1, -1))
-        @test_throws InvalidOption PartitionBy("")
-        @test_throws InvalidOption PartitionBy("f"; graph_min=0)
         @test_throws InvalidOption Runtime(maxbatches=0)
         @test_throws InvalidOption DenseVectors(Dist.Angle(); storage=Quantized())
-
-        # a sparse project cannot be partitioned yet, and the refusal leaves nothing behind
-        @test_throws InvalidOption create_project(workdir, "sparse_part", SparseVectors(16); partitions=PartitionBy("f"))
-        @test !isdir(joinpath(workdir, "sparse_part"))
-
-        # `graph_min` is the size from which a dense partition has its own graph; a text partition
-        # is posting lists
-        @test_throws InvalidOption create_project(workdir, "text_gmin", TextDocuments(FitFromCorpus());
-                                                  partitions=PartitionBy("f"; graph_min=10))
-        @test !isdir(joinpath(workdir, "text_gmin"))
 
         # edit correction applies to the tokens of a text project only
         @test_throws InvalidOption create_project(workdir, "dense_edits"; runtime=Runtime(edit_correction=true))
@@ -44,7 +32,7 @@
     end
 end
 
-@testset "project spec: saved, returned and read from the legacy fields" begin
+@testset "project spec: saved and returned" begin
     mktempworkdir() do workdir
         specs = [
             "graph" => DenseVectors(Dist.NormCosine(); index=Graph(minrecall=0.95)),
@@ -74,36 +62,22 @@ end
             end
             close_project!(h)
         end
+    end
+end
 
-        # A project saved before issue #2 has no `:spec`: it is built from the old fields, and a
-        # writable open saves it.
-        legacy = [
-            "lg" => (DenseVectors(Dist.NormCosine(); index=Graph(minrecall=0.8)),
-                     (kind=:dense, backend=:graph, distance=Dist.NormCosine(), minrecall=0.8f0)),
-            "lx" => (DenseVectors(Dist.SqL2(); index=Exhaustive(parallel=true)),
-                     (kind=:dense, backend=:parallel_exhaustive)),
-            "ls" => (SparseVectors(32, Dist.NormCosine()),
-                     (kind=:sparse, backend=:inverted_file, distance=Dist.NormCosine(), dimension=32)),
-            "lt" => (TextDocuments(FitFromCorpus(); index=VectorSpace(distance=Dist.NormCosine())),
-                     (kind=:text, backend=:text_inverted_file, distance=Dist.NormCosine())),
-        ]
-        for (name, (spec, fields)) in legacy
-            h = create_project(workdir, name, spec)
-            delete!(h.store.dict, "spec")
-            SimilaritySearchEngine.Persistence.save_fields!(h.store, fields)
-            # An exact project of that time saved its whole index in `:index` (issue #3).
-            spec isa DenseVectors{Exhaustive} &&
-                SimilaritySearchEngine.Persistence.save_field!(h.store, :index, h.engine.backend.index)
-            close_project!(h)
-            h = open_project(workdir, name)
-            got = project_spec(h)
-            if spec isa TextDocuments
-                @test got isa TextDocuments && got.index == spec.index && got.model isa FitFromCorpus
-            else
-                @test got == spec
-            end
-            @test SimilaritySearchEngine.Persistence.has_field(h.store, :spec)
-            close_project!(h)
+@testset "a project of an earlier version is refused" begin
+    mktempworkdir() do workdir
+        h = create_project(workdir, "old", DenseVectors(; index=Exhaustive()))
+        append_items!(h, [DenseItem(Float32[1, 2, 3]; doc_id="a")])
+        close_project!(h)
+        # An earlier version kept `meta` in a column family of that name.
+        dir = joinpath(workdir, "old")
+        db = RocksDB.opendb(dir; column_families=vcat(RocksDB.list_column_families(dir), ["meta"]),
+                            create_missing_column_families=true)
+        close(db)
+        for read_only in (false, true)
+            err = try open_project(workdir, "old"; read_only); nothing catch e; e end
+            @test err isa CorruptedStorage && occursin("meta", err.msg) && occursin("earlier version", err.msg)
         end
     end
 end
@@ -141,8 +115,6 @@ end
         @test_throws ProjectClosed allknn(h; k=2)
         @test_throws ProjectClosed compact_project!(h)
         @test_throws ProjectClosed project_spec(h)
-        @test_throws ProjectClosed meta_schema(h)
-        @test_throws ProjectClosed partitions(h)
         @test_throws ProjectClosed quantizer_info(h)
 
         # the project itself is intact: a new handle serves it

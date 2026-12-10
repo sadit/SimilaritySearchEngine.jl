@@ -15,8 +15,7 @@ using SimilaritySearchEngine: Errors, Schema, Project, IndexEngine, Persistence
 makedocs(;
     modules=[SimilaritySearchEngine, Errors, Schema, Project, IndexEngine, Persistence,
              SimilaritySearchServer, SimilaritySearchServer.Server, SimilaritySearchServer.Jobs,
-             SimilaritySearchServer.Executors, SimilaritySearchServer.Tokens,
-             SimilaritySearchServer.Telemetry,
+             SimilaritySearchServer.Executors, SimilaritySearchServer.Telemetry,
              SimilaritySearchClient],
     authors="Eric S. Tellez",
     # A `Remotes.Remote`, not the equivalent URL template. Both produce the same "Edit on

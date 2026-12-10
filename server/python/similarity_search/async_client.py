@@ -15,9 +15,8 @@ class AsyncSimilaritySearchClient:
     (`async with AsyncSimilaritySearchClient(...) as c: ...`) or call `await c.aclose()`.
     """
 
-    def __init__(self, base_url="http://127.0.0.1:8080", token=None, timeout=30.0):
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
+    def __init__(self, base_url="http://127.0.0.1:8080", timeout=30.0):
+        self._client = httpx.AsyncClient(base_url=base_url.rstrip("/"), timeout=timeout)
 
     async def aclose(self):
         await self._client.aclose()
@@ -50,10 +49,8 @@ class AsyncSimilaritySearchClient:
 
     # --- datasets ---------------------------------------------------------------------
 
-    async def create_dataset(self, id=None, index_type="searchgraph", distance="L2", meta_schema=None,
-                              partition_by=None, partition_graph_min=None, storage=None, max_k=None):
-        return await self._call(*p.create_dataset(id, index_type, distance, meta_schema, partition_by,
-                                                partition_graph_min, storage, max_k))
+    async def create_dataset(self, id=None, index_type="searchgraph", distance="L2", storage=None, max_k=None):
+        return await self._call(*p.create_dataset(id, index_type, distance, storage, max_k))
 
     async def list_datasets(self, offset=0, limit=None):
         return await self._call(*p.list_datasets(offset, limit))
@@ -72,17 +69,14 @@ class AsyncSimilaritySearchClient:
     async def append(self, index, items):
         return await self._call(*p.append(index, items))
 
-    async def search(self, index, vector, k=10, filter=None, beamsearch_overrides=None, partition=None):
-        return await self._call(*p.search(index, vector, k, filter, beamsearch_overrides, partition))
+    async def search(self, index, vector, k=10, filter=None, beamsearch_overrides=None):
+        return await self._call(*p.search(index, vector, k, filter, beamsearch_overrides))
 
-    async def ftsearch(self, index, text, k=10, partition=None, filter=None):
-        return await self._call(*p.ftsearch(index, text, k, partition, filter))
+    async def ftsearch(self, index, text, k=10, filter=None):
+        return await self._call(*p.ftsearch(index, text, k, filter))
 
-    async def get_partitions(self, id):
-        return await self._call(*p.get_partitions(id))
-
-    async def hybrid_search(self, dense_index, lexical_index, vector=None, text=None, k=10, alpha=None, filter=None):
-        return await self._call(*p.hybrid_search(dense_index, lexical_index, vector, text, k, alpha, filter))
+    async def hybrid_search(self, dense_index, lexical_index, vector=None, text=None, k=10):
+        return await self._call(*p.hybrid_search(dense_index, lexical_index, vector, text, k))
 
     async def delete_item(self, index, doc_id):
         return await self._call(*p.delete_item(index, doc_id))
@@ -93,13 +87,13 @@ class AsyncSimilaritySearchClient:
     async def exists(self, index, ids):
         return await self._call(*p.exists(index, ids))
 
-    async def calibrate(self, index, minrecall=None, numqueries=None, ksearch=None, queries=None, partition=None):
-        return await self._call(*p.calibrate(index, minrecall, numqueries, ksearch, queries, partition))
+    async def calibrate(self, index, minrecall=None, numqueries=None, ksearch=None, queries=None):
+        return await self._call(*p.calibrate(index, minrecall, numqueries, ksearch, queries))
 
     # --- followers (CHANGELOG.md §5.12) ------------------------------------------------------
 
-    async def create_follower(self, index, name, kind, source, disjoint=None, graph_min=None, distance=None, policy=None):
-        return await self._call(*p.create_follower(index, name, kind, source, disjoint, graph_min, distance, policy))
+    async def create_follower(self, index, name, kind, source, disjoint=None, distance=None, policy=None):
+        return await self._call(*p.create_follower(index, name, kind, source, disjoint, distance, policy))
 
     async def list_followers(self, index):
         return await self._call(*p.list_followers(index))
@@ -119,20 +113,14 @@ class AsyncSimilaritySearchClient:
     async def follower_partitions(self, index, name):
         return await self._call(*p.follower_partitions(index, name))
 
-    async def follower_search(self, index, follower, vector=None, keys=None, k=10, t=None, filter=None, minrecall=None):
-        return await self._call(*p.follower_search(index, follower, vector, keys, k, t, filter, minrecall))
+    async def follower_search(self, index, follower, vector=None, keys=None, k=10, t=None, filter=None):
+        return await self._call(*p.follower_search(index, follower, vector, keys, k, t, filter))
 
     async def follower_ftsearch(self, index, follower, text, k=10, filter=None):
         return await self._call(*p.follower_ftsearch(index, follower, text, k, filter))
 
-    async def follower_calibrate(self, index, follower, minrecall=None, numqueries=None, ksearch=None):
-        return await self._call(*p.follower_calibrate(index, follower, minrecall, numqueries, ksearch))
-
     async def posting_list(self, index, key, follower=None, limit=None):
         return await self._call(*p.posting_list(index, key, follower, limit))
-
-    async def migrate_partitions(self, index, name, disjoint):
-        return await self._call(*p.migrate_partitions(index, name, disjoint))
 
     async def get_group(self, index):
         return await self._call(*p.get_group(index))
@@ -167,18 +155,6 @@ class AsyncSimilaritySearchClient:
         return await self._call(*p.list_jobs(status, kind, offset, limit))
 
     # --- admin ------------------------------------------------------------------------
-
-    async def create_token(self, user="anonymous", permissions=None, expires_at=None):
-        return await self._call(*p.create_token(user, permissions, expires_at))
-
-    async def list_tokens(self):
-        return await self._call(*p.list_tokens())
-
-    async def prune_tokens(self):
-        return await self._call(*p.prune_tokens())
-
-    async def revoke_token(self, token):
-        return await self._call(*p.revoke_token(token))
 
     async def jobs_gc(self, retention_seconds=86400):
         return await self._call(*p.jobs_gc(retention_seconds))

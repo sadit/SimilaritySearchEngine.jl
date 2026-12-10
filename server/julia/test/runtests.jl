@@ -1,6 +1,6 @@
 using Test
 using SimilaritySearchClient
-using SimilaritySearchClient: response_error, wire_item, wire_meta_schema, ERROR_KINDS
+using SimilaritySearchClient: response_error, wire_item, _stored_item, ERROR_KINDS
 using SparseArrays
 using JSON
 
@@ -26,8 +26,10 @@ body(x) = Vector{UInt8}(JSON.json(x))
     @testset "without a known kind, the status selects the category" begin
         @test response_error(400, body(Dict("error" => "bad"))) isa RequestRejected
         @test response_error(400, body(Dict("error" => "bad", "kind" => "InvalidRequest"))) isa RequestRejected
-        @test response_error(401, body(Dict("error" => "a valid token is required"))) isa Unauthenticated
-        @test response_error(403, body(Dict("error" => "no"))) isa Forbidden
+        # The server has no authentication: a 401 or a 403 comes from something in front of it.
+        @test response_error(401, body(Dict("error" => "a valid token is required"))) isa UnexpectedResponse
+        @test response_error(403, body(Dict("error" => "no"))) isa UnexpectedResponse
+        @test !any(n -> n in names(SimilaritySearchClient), (:AccessDenied, :Unauthenticated, :Forbidden, :NoIndex))
         @test response_error(404, body(Dict("error" => "dataset_not_found"))) isa ResourceNotFound
         @test response_error(409, body(Dict("error" => "busy"))) isa StateConflict
         @test response_error(500, body(Dict("error" => "boom"))) isa ServerFailure
@@ -39,23 +41,41 @@ body(x) = Vector{UInt8}(JSON.json(x))
     end
 
     @testset "items are sent in the shape of the append route" begin
-        d = wire_item(DenseItem([1, 2, 3]; doc_id=7, keywords=[:a], meta=Dict(:year => 2020)))
-        @test d["vector"] == Float32[1, 2, 3] && d["doc_id"] == "7" && d["keywords"] == ["a"]
-        @test d["meta"] == Dict("year" => 2020) && d["refs"] == String[]
+        d = wire_item(DenseItem([1, 2, 3]; doc_id=7, keywords=[:a, "year=2020"]))
+        @test d["vector"] == Float32[1, 2, 3] && d["doc_id"] == "7" && d["keywords"] == ["a", "year=2020"]
+        @test sort!(collect(keys(d))) == ["doc_id", "keywords", "vector"]
+        @test fieldnames(DenseItem) == (:vector, :doc_id, :keywords)
+        @test fieldnames(TextItem) == (:text, :doc_id, :keywords)
+        @test fieldnames(SparseItem) == (:vector, :doc_id, :keywords)
         @test !haskey(wire_item(TextItem("hola")), "doc_id")
         @test wire_item(TextItem("hola"))["text"] == "hola"
         s = wire_item(SparseItem(sparsevec([2, 5], [1.0, 0.5], 9)))
         @test s["indices"] == Int32[2, 5] && s["values"] == Float32[1.0, 0.5] && s["dimension"] == 9
     end
 
+    @testset "a fetched item has the fields of the engine's StoredItem" begin
+        parsed(x) = JSON.parse(JSON.json(x))
+        @test fieldnames(StoredItem) == (:_id, :doc_id, :keywords, :payload)
+        @test fieldtype(StoredItem, :payload) == Union{Vector{Float32},SparseVector{Float32,Int32},Nothing}
+        it = _stored_item(parsed(Dict("_id" => 3, "doc_id" => "d3", "keywords" => ["lang=es"], "vector" => [1, 2.5])))
+        @test it._id === Int32(3) && it.doc_id == "d3" && it.keywords == ["lang=es"]
+        @test it.payload isa Vector{Float32} && it.payload == Float32[1, 2.5]
+        # An item of a text dataset arrives without a payload: the dataset keeps no text.
+        text = _stored_item(parsed(Dict("_id" => 1, "doc_id" => nothing, "keywords" => ["lang=es"])))
+        @test text.payload === nothing && text.doc_id === nothing && text.keywords == ["lang=es"]
+        sp = _stored_item(parsed(Dict("_id" => 2, "doc_id" => "s", "keywords" => [], "indices" => [2, 5],
+                                      "values" => [1.0, 0.5], "dimension" => 9)))
+        @test sp.payload isa SparseVector{Float32,Int32} && sp.payload == sparsevec([2, 5], Float32[1.0, 0.5], 9)
+        # A dataset that does not keep the payload sends the record alone.
+        none = _stored_item(parsed(Dict("_id" => 4, "doc_id" => "q", "keywords" => ["a"])))
+        @test none.payload === nothing && none.doc_id == "q" && none.keywords == ["a"]
+    end
+
     @testset "options are checked before a request is sent" begin
-        @test wire_meta_schema(["year" => :int64, ("lang", :string)]) ==
-              [Dict("name" => "year", "type" => "int64"), Dict("name" => "lang", "type" => "string")]
-        @test_throws ArgumentError wire_meta_schema(["year"])
         # Nothing listens on this port: each call must fail before it connects.
         h = RemoteProject(Connection("http://127.0.0.1:1"), "x")
-        @test_throws ArgumentError search(h, [1.0, 2.0]; filter=(r, m) -> true)
-        @test_throws ArgumentError ftsearch(h, "x"; filter=(r, m) -> true)
+        @test_throws ArgumentError search(h, [1.0, 2.0]; filter=r -> true)
+        @test_throws ArgumentError ftsearch(h, "x"; filter=r -> true)
         @test_throws ArgumentError exists(h, ["a,b"])
         @test_throws ArgumentError hybrid_search(h, RemoteProject(Connection("http://127.0.0.1:2"), "y"); text="x")
     end
@@ -86,11 +106,11 @@ body(x) = Vector{UInt8}(JSON.json(x))
         @test sprint(show, RemoteFollowerView(f, "x")) == "RemoteFollowerView(\"http://127.0.0.1:1\", \"repos/by_repo=x\")"
     end
 
-    @testset "a connection holds the url and the token" begin
-        c = Connection("http://host:8080/"; token="abc")
+    @testset "a connection holds the url, and no credentials" begin
+        c = Connection("http://host:8080/")
         @test c.url == "http://host:8080"
-        @test ("Authorization" => "Bearer abc") in c.headers
-        @test !any(p -> first(p) == "Authorization", Connection().headers)
+        @test c.headers == ["Content-Type" => "application/json"]
+        @test_throws MethodError Connection("http://host:8080"; token="abc")
         @test close_project!(RemoteProject(c, "x")) === nothing
         @test index!(RemoteProject(c, "x")) === nothing
     end

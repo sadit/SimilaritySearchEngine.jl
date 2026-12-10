@@ -3,30 +3,21 @@ module Project
 using RocksDB
 using JSON
 using ..Schema
+using ..Errors
 
-export ProjectManager, open_project, close_project, compact_all!, put_metadata!, get_metadata,
-       get_meta, get_raw_meta, find_by_doc_id, find_all_by_doc_id, generate_id
+export ProjectManager, open_project, close_project, compact_all!, put_metadata!, add_metadata!, replace_metadata!,
+       get_metadata,
+       find_all_by_doc_id, generate_id
 
 """
     DOCID_CF
 
 Column family holding the secondary index from `doc_id` to `_id`. Its keys are
-`doc_id`'s bytes followed by the 4 bytes of [`_id_key`](@ref), the same composite shape
-`cf_idx_keywords`/`cf_idx_refs` already use, so a seek to a `doc_id` lands on the run of
+`doc_id`'s bytes followed by the 4 bytes of [`_id_key`](@ref), so a seek to a `doc_id` lands on the run of
 entries that carry it -- see [`find_all_by_doc_id`](@ref). Composite because `doc_id` is not
 unique: a plain `doc_id` key would keep only the last item appended under it.
 """
 const DOCID_CF = "idx_docid"
-
-"""
-    DOCID_INDEX_MARKER
-
-Sentinel key written into [`DOCID_CF`](@ref) once its backfill has run, so a project whose
-`doc_id`s are all empty is not rescanned on every open. It starts with a NUL byte, which no
-`doc_id` produced by a caller realistically does, and [`find_all_by_doc_id`](@ref) ignores
-it anyway (its key is not `length(doc_id) + 4` bytes long).
-"""
-const DOCID_INDEX_MARKER = Vector{UInt8}("\0__docid_index_built__")
 
 """
     generate_id() -> String
@@ -48,31 +39,19 @@ Manages a project backed by RocksDB.
 # Fields
 - `dataset::String`: Unique identifier of the dataset stored in this project.
 - `db::RocksDB.DB`: The main RocksDB database handle.
-- `cf_records::RocksDB.ColumnFamily`: Column family for the fixed `Schema.MetadataRecord`
-  half of each item (see [`put_metadata!`](@ref)).
-- `cf_meta::RocksDB.ColumnFamily`: Column family for the free-form `meta` half -- kept
-  apart from `cf_records` so a caller that only wants `meta` (or only the record) never
-  pays to read/decode the other.
+- `cf_records::RocksDB.ColumnFamily`: the `Schema.MetadataRecord` of each item, by `_id` (see
+  [`put_metadata!`](@ref)).
 - `cf_op_log::RocksDB.ColumnFamily`: Column family for operation logs.
-- `cf_idx_keywords::RocksDB.ColumnFamily`: The column family `idx_keywords`. Until 2026-11-22
-  it held a secondary index from a keyword value to the `_id`s of the records that carry it.
-  No function read it, and it is no longer written (issue #5): keywords are metadata. It is
-  still opened, because projects written before that date have it.
-- `cf_idx_refs::RocksDB.ColumnFamily`: Secondary index from a referenced `doc_id` to the
-  `_id`s of records whose `refs` list it.
+- `cf_idx_docid::RocksDB.ColumnFamily`: the index from a `doc_id` to the `_id`s of the items
+  that have it ([`DOCID_CF`](@ref)).
 
-There is no per-project typed-field schema carried here anymore -- every project has
-exactly these column families, always. `doc_id` and `refs` are indexed, and that is fixed,
-not configurable per project. `keywords` are not indexed (issue #5).
+Every project has these column families. `keywords` are not indexed (issue #5).
 """
 mutable struct ProjectManager
     dataset::String
     db::RocksDB.DB
     cf_records::RocksDB.ColumnFamily
-    cf_meta::RocksDB.ColumnFamily
     cf_op_log::RocksDB.ColumnFamily
-    cf_idx_keywords::RocksDB.ColumnFamily
-    cf_idx_refs::RocksDB.ColumnFamily
     cf_idx_docid::RocksDB.ColumnFamily
 end
 
@@ -92,7 +71,7 @@ Opens or creates a RocksDB-backed project at the given path.
   for writing, instead of failing with a lock-contention error. Never pass this when the
   caller intends to write (e.g. `rebuild`): a read-only handle can't `put!`/`delete!`.
 - `extra_cf_names::Vector{String}`: additional column family names to open alongside this
-  module's own (`"records"`/`"meta"`/`"op_log"`/`"idx_keywords"`/`"idx_refs"`), for a
+  module's own (`"records"`/`"op_log"`/`"idx_docid"`), for a
   caller (e.g. `IndexEngine`'s persistence layer) that wants to share this same RocksDB
   connection/directory for its own column family rather than opening a second `DB`.
   `Project` doesn't interpret these names at all -- it just makes sure RocksDB knows about
@@ -103,9 +82,7 @@ Opens or creates a RocksDB-backed project at the given path.
 
   A writable open creates the listed column families that do not exist yet. A read-only open
   cannot create one, and RocksDB refuses to open a column family that does not exist, so a
-  read-only open opens only the listed ones that exist. A project written before a column
-  family was added (for example the partition ones, CHANGELOG.md §5.9) is then readable without a
-  writable open first. Code that reads such a column family must check that it is open.
+  read-only open opens only the listed ones that exist.
 
 # Returns
 - `ProjectManager`: The initialized project manager object.
@@ -113,51 +90,24 @@ Opens or creates a RocksDB-backed project at the given path.
 function open_project(path::String, dataset::String; read_only::Bool=false, extra_cf_names::Vector{String}=String[])
     # Note: In a production environment, we would also need to gracefully handle
     # the known ColumnFamily handle leak in RocksDB.jl when closing/reopening frequently.
-    cf_names = ["default", "records", "meta", "op_log", "idx_keywords", "idx_refs", DOCID_CF]
+    cf_names = ["default", "records", "op_log", DOCID_CF]
     append!(cf_names, extra_cf_names)
 
-    read_only && (cf_names = intersect(cf_names, RocksDB.list_column_families(path)))
+    # No earlier layout is read (PLAN.md §5.18). A project of an earlier version has column
+    # families that this version does not write, and it is refused with a message that says so,
+    # in place of the error of RocksDB about column families that were not opened.
+    existing = isfile(joinpath(path, "CURRENT")) ? RocksDB.list_column_families(path) : String[]
+    unknown = setdiff(existing, cf_names)
+    isempty(unknown) || corrupted_storage("the project at ", path, " has the column families ", join(unknown, ", "),
+        ", which this version does not write: an earlier version of the engine wrote it. Create the project ",
+        "again and append its items")
+    read_only && (cf_names = intersect(cf_names, existing))
     db = read_only ?
         RocksDB.opendb(path, column_families=cf_names, read_only=true) :
         RocksDB.opendb(path, column_families=cf_names, create_if_missing=true, create_missing_column_families=true)
 
     cfs = db.column_families
-    manager = ProjectManager(dataset, db, cfs["records"], cfs["meta"], cfs["op_log"],
-                             cfs["idx_keywords"], cfs["idx_refs"], cfs[DOCID_CF])
-    read_only || backfill_docid_index!(manager)
-    return manager
-end
-
-"""
-    backfill_docid_index!(manager::ProjectManager) -> Int
-
-Populates [`DOCID_CF`](@ref) from `cf_records` for a project written before that index
-existed, and returns how many entries it wrote (`0` when there was nothing to do).
-
-Runs at most once per project: the marker key ([`DOCID_INDEX_MARKER`](@ref)) is written at
-the end, and its presence is what later opens check -- not whether the column family holds
-anything, which would rescan forever a project whose records all carry an empty `doc_id`.
-The scan itself costs exactly one pass over `cf_records`, which is what a *single*
-`doc_id` lookup used to cost before this index existed (see [`find_by_doc_id`](@ref)), so
-the one-off migration is cheaper than the first lookup it replaces.
-
-Never called on a `read_only` handle: it writes, and a read-only handle cannot. Such a
-handle simply has no index to consult until a writer opens the project once.
-"""
-function backfill_docid_index!(manager::ProjectManager)
-    RocksDB.get(manager.db, DOCID_INDEX_MARKER, cf=manager.cf_idx_docid) === nothing || return 0
-
-    n = 0
-    b = RocksDB.WriteBatch()
-    for (_, v) in RocksDB.DBIterator(manager.db; cf=manager.cf_records)
-        record = JSON.parse(v, MetadataRecord)
-        something(record.doc_id, "") == "" && continue
-        RocksDB.put!(b, docid_key(record.doc_id, record._id), UInt8[], cf=manager.cf_idx_docid)
-        n += 1
-    end
-    RocksDB.put!(b, DOCID_INDEX_MARKER, UInt8[], cf=manager.cf_idx_docid)
-    RocksDB.write!(manager.db, b)
-    return n
+    return ProjectManager(dataset, db, cfs["records"], cfs["op_log"], cfs[DOCID_CF])
 end
 
 """
@@ -180,7 +130,7 @@ end
 Forces a full manual compaction of every column family in the project.
 
 Every one of them, not just the default: `RocksDB.compact!(db)` without a `cf` compacts the
-default column family alone, and a project keeps its records, metadata, secondary indexes and
+default column family alone, and a project keeps its records, the index of `doc_id` and
 the engine's own state in separate ones.
 
 This is what turns a bulk write session's leftovers into flat SST files. Without it the next
@@ -216,96 +166,60 @@ keep only the last of them.
 docid_key(doc_id::AbstractString, id::Int32) = vcat(Vector{UInt8}(String(doc_id)), _id_key(id))
 
 """
-    put_metadata!(manager::ProjectManager, record::MetadataRecord, meta)
+    put_metadata!(manager::ProjectManager, record::MetadataRecord)
 
-Inserts or updates `record` (and its accompanying free-form `meta`, if any -- see
-[`Schema.metadata_record`](@ref)) in the project, keyed by `record._id` in both `cf_records`
-and `cf_meta`. Also (re)writes the entries of `record`'s `doc_id` and `refs` into their
-secondary index column families -- this is *not* incremental: any previous index entries
-for this `_id` are left in place (an update that removes a ref leaks a stale index row
-pointing at an `_id` whose current record no longer carries it) -- acceptable for the
-append-mostly, rarely-updated workloads this targets, not a general upsert.
-
-`keywords` are stored in the record and indexed nowhere (issue #5). An index over keywords is
-a follower dataset of the project.
-
-# Arguments
-- `manager::ProjectManager`: The target project manager.
-- `record::MetadataRecord`: The fixed-shape record to insert or update.
-- `meta`: The free-form data to store alongside it (a `Dict`, `Vector`, `nothing`, or
-  anything else `Schema.encode_meta` accepts) -- omitted entirely from `cf_meta` when
-  `nothing` (not written as a JSON `null`).
+Writes `record` under its `_id`, and the entry of its `doc_id` in [`DOCID_CF`](@ref), in one
+batch. It is for a new record: it does not read the record that the `_id` had. To write another
+record over one that exists, use [`replace_metadata!`](@ref), which also removes the entry of the
+`doc_id` that the record had.
 """
-function put_metadata!(manager::ProjectManager, record::MetadataRecord, meta)
-    key_bytes = _id_key(record._id)
-    record_bytes = JSON.json(record)
-
+function put_metadata!(manager::ProjectManager, record::MetadataRecord)
     b = RocksDB.WriteBatch()
-    RocksDB.put!(b, key_bytes, record_bytes, cf=manager.cf_records)
-    meta === nothing || RocksDB.put!(b, key_bytes, Schema.encode_meta(meta), cf=manager.cf_meta)
+    add_metadata!(b, manager, record)
+    RocksDB.write!(manager.db, b)
+end
 
+"""
+    replace_metadata!(manager::ProjectManager, record::MetadataRecord)
+
+Writes `record` over the record that its `_id` has, in one batch: the record, the entry of its
+`doc_id` in [`DOCID_CF`](@ref), and the removal of the entry of the `doc_id` that the record had,
+when it is another one. A lookup by the earlier `doc_id` then does not find the item. It costs
+one read more than [`put_metadata!`](@ref), which is why an append does not use it.
+"""
+function replace_metadata!(manager::ProjectManager, record::MetadataRecord)
+    old = get_metadata(manager, record._id)
+    b = RocksDB.WriteBatch()
+    if old !== nothing && something(old.doc_id, "") != "" && old.doc_id != record.doc_id
+        RocksDB.delete!(b, docid_key(old.doc_id, old._id), cf=manager.cf_idx_docid)
+    end
+    add_metadata!(b, manager, record)
+    RocksDB.write!(manager.db, b)
+end
+
+"""
+    add_metadata!(b::RocksDB.WriteBatch, manager::ProjectManager, record::MetadataRecord)
+
+The writes of [`put_metadata!`](@ref), added to `b` instead of written. A text project writes
+the records of a block of documents in the batch of the block.
+"""
+function add_metadata!(b::RocksDB.WriteBatch, manager::ProjectManager, record::MetadataRecord)
+    RocksDB.put!(b, _id_key(record._id), JSON.json(record), cf=manager.cf_records)
     # `doc_id` is optional: an item without one has nothing to index under
     something(record.doc_id, "") == "" ||
         RocksDB.put!(b, docid_key(record.doc_id, record._id), UInt8[], cf=manager.cf_idx_docid)
-
-    for r in record.refs
-        idx_key = vcat(Vector{UInt8}(r), key_bytes)
-        RocksDB.put!(b, idx_key, UInt8[], cf=manager.cf_idx_refs)
-    end
-    RocksDB.write!(manager.db, b)
+    return b
 end
 
 """
     get_metadata(manager::ProjectManager, id::Integer) -> Union{MetadataRecord, Nothing}
 
-Retrieves a [`Schema.MetadataRecord`](@ref) from the project by its internal `_id`. Does
-*not* touch `cf_meta` -- use [`get_meta`](@ref)/[`get_raw_meta`](@ref) for that half.
+Retrieves a [`Schema.MetadataRecord`](@ref) from the project by its internal `_id`.
 """
 function get_metadata(manager::ProjectManager, id::Integer)
     val_bytes = get(manager.db, _id_key(Int32(id)), cf=manager.cf_records)
     val_bytes === nothing && return nothing
     return JSON.parse(val_bytes, MetadataRecord)
-end
-
-"""
-    get_meta(manager::ProjectManager, id::Integer; lazy::Bool=true) -> Any
-
-Retrieves and decodes the `meta` half for `id` via [`Schema.decode_meta`](@ref) (see its
-docstring for the `lazy` tradeoff). `nothing` if `id` has no stored `meta` at all (either
-it never had one, or `id` doesn't exist).
-"""
-function get_meta(manager::ProjectManager, id::Integer; lazy::Bool=true)
-    val_bytes = get(manager.db, _id_key(Int32(id)), cf=manager.cf_meta)
-    return Schema.decode_meta(val_bytes; lazy)
-end
-
-"""
-    get_raw_meta(manager::ProjectManager, id::Integer) -> Union{String, Nothing}
-
-The stored `meta` bytes for `id`, completely unparsed (see [`Schema.raw_meta`](@ref)) --
-for a caller that only forwards `meta` unmodified (e.g. straight into an HTTP response).
-"""
-function get_raw_meta(manager::ProjectManager, id::Integer)
-    val_bytes = get(manager.db, _id_key(Int32(id)), cf=manager.cf_meta)
-    return Schema.raw_meta(val_bytes)
-end
-
-"""
-    find_by_doc_id(manager::ProjectManager, doc_id::String) -> Union{MetadataRecord, Nothing}
-
-Linear scan over `cf_records` looking for a record whose `doc_id` matches. There is no
-secondary index from `doc_id` to `_id` in this pass, so this is the fallback path for
-`fetch` requests that use the caller-supplied external id rather than the internal `_id`
--- acceptable for the project sizes this prototype targets, not meant as a hot-path
-lookup. Only decodes the (small, fixed-shape) record for each row -- never touches
-`cf_meta` -- so this is cheaper than the old `extra`-scanning version, but still O(n).
-"""
-function find_by_doc_id(manager::ProjectManager, doc_id::String)
-    for (_, v) in RocksDB.DBIterator(manager.db; cf=manager.cf_records)
-        record = JSON.parse(v, MetadataRecord)
-        record.doc_id == doc_id && return record
-    end
-    return nothing
 end
 
 """
@@ -325,17 +239,9 @@ keeping only keys of exactly `length(doc_id) + 4` bytes: the longer ones belong 
 `"doc_20"`'s entries), and they are skipped rather than decoded. A `doc_id` that prefixes
 many others therefore costs a short walk over their keys -- never a record read, never a scan
 of the collection.
-
-Falls back to [`find_by_doc_id`](@ref)'s full scan when the index has not been built yet,
-which happens only on a `read_only` handle opened against a project written before this index
-existed: [`backfill_docid_index!`](@ref) fills it in on the first writable open.
 """
 function find_all_by_doc_id(manager::ProjectManager, doc_id::AbstractString)
     isempty(doc_id) && return MetadataRecord[]
-    if RocksDB.get(manager.db, DOCID_INDEX_MARKER, cf=manager.cf_idx_docid) === nothing
-        record = find_by_doc_id(manager, String(doc_id))
-        return record === nothing ? MetadataRecord[] : [record]
-    end
 
     dbytes = Vector{UInt8}(String(doc_id))
     n = length(dbytes)

@@ -25,15 +25,11 @@ function mktempworkdir(f)
     end
 end
 
-# The engine takes typed items, so a corpus read off disk has to be converted -- and doing it
-# here, in the caller, is the whole point of the change: the test knows that "vector" is the
-# payload and "verb_count" is metadata, and the library no longer has to guess from key names.
-const PAYLOAD_KEYS = ("vector", "text", "doc_id", "keywords", "ref")
-_meta_of(row) = Dict{String,Any}(k => v for (k, v) in row if !(k in PAYLOAD_KEYS))
-dense_items(rows) = [DenseItem(r["vector"]; doc_id=r["doc_id"], keywords=r["keywords"],
-                               refs=r["ref"], meta=_meta_of(r)) for r in rows]
-text_items(rows) = [TextItem(r["text"]; doc_id=r["doc_id"], keywords=r["keywords"],
-                             refs=r["ref"], meta=_meta_of(r)) for r in rows]
+# The engine takes typed items, so a corpus read from disk is converted here, by the caller: a
+# row of the corpus gives the payload, the `doc_id` and the `keywords` of an item, and it has
+# no other field.
+dense_items(rows) = [DenseItem(r["vector"]; doc_id=r["doc_id"], keywords=r["keywords"]) for r in rows]
+text_items(rows) = [TextItem(r["text"]; doc_id=r["doc_id"], keywords=r["keywords"]) for r in rows]
 
 # A sparse project's items are vectors the *caller* encoded -- the engine has no vocabulary and
 # never sees a token. Hashing words into a fixed dimension is the smallest honest stand-in for
@@ -50,8 +46,7 @@ function sparse_items(rows)
         ind = sort!(collect(keys(counts)))
         val = Float32[counts[i] for i in ind]
         val ./= sqrt(sum(abs2, val))          # NormCosine reads its inputs as already normalized
-        SparseItem(sparsevec(ind, val, SPARSE_DIM); doc_id=r["doc_id"], keywords=r["keywords"],
-                   refs=r["ref"], meta=_meta_of(r))
+        SparseItem(sparsevec(ind, val, SPARSE_DIM); doc_id=r["doc_id"], keywords=r["keywords"])
     end
 end
 

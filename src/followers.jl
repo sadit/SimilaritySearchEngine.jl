@@ -1,7 +1,7 @@
 # Leader and follower datasets (CHANGELOG.md §5.11, issue #5).
 #
-# A follower organizes the items of a leader without copying them. It reads the records, the
-# `meta` and, when its key source asks for it, the payload of each item of the leader, and it
+# A follower organizes the items of a leader without copying them. It reads the records and,
+# when its key source asks for it, the payload of each item of the leader, and it
 # stores its own structure, expressed with `_id`s of the leader, in its own RocksDB database.
 # This file holds the framework: key sources, the interface of a kind of follower, policies,
 # plugins, the handles, and the functions that create, open, process, rebuild and delete a
@@ -25,8 +25,8 @@ const FOLLOWER_SYNC_BLOCK = 16_384
     KeySource
 
 The part of an item of the leader that a follower uses (CHANGELOG.md §5.11). A key source is a type
-with a method of [`keys_of`](@ref). The engine includes [`Keywords`](@ref), [`Refs`](@ref),
-[`DocId`](@ref) and [`MetaValue`](@ref). A key source defined outside the engine belongs to a
+with a method of [`keys_of`](@ref). The engine includes [`Keywords`](@ref),
+[`KeywordField`](@ref) and [`DocId`](@ref). A key source defined outside the engine belongs to a
 module registered with [`register_plugin!`](@ref).
 """
 abstract type KeySource end
@@ -34,25 +34,30 @@ abstract type KeySource end
 "The keywords of an item (`record.keywords`)."
 struct Keywords <: KeySource end
 
-"The refs of an item (`record.refs`)."
-struct Refs <: KeySource end
-
 "The `doc_id` of an item. An item without one has no key."
 struct DocId <: KeySource end
 
 """
-    MetaValue(name)
+    KeywordField(name)
 
-The value of the field `name` of the `meta` of an item: a string, a list of strings, or absent.
+The values of the field `name` in the keywords of an item (PLAN.md §5.18): each keyword of the
+form `name=value` gives the key `value`. An item with the keywords `lang=es` and `topic=law`
+has the key `es` for `KeywordField("lang")`. An item can have several values of a field, and an
+item without a keyword of that form has no key. A keyword with an empty value, `lang=`, gives
+no key. `name` is not empty and has no `=`.
 """
-struct MetaValue <: KeySource
+struct KeywordField <: KeySource
     name::String
+    function KeywordField(name::AbstractString)
+        (isempty(name) || occursin('=', name)) && invalid_option(:source,
+            "the name of a keyword field is a non-empty string without '='; got ", repr(String(name)))
+        new(String(name))
+    end
 end
 
 Base.show(io::IO, ::Keywords) = print(io, "Keywords()")
-Base.show(io::IO, ::Refs) = print(io, "Refs()")
 Base.show(io::IO, ::DocId) = print(io, "DocId()")
-Base.show(io::IO, s::MetaValue) = print(io, "MetaValue(", repr(s.name), ")")
+Base.show(io::IO, s::KeywordField) = print(io, "KeywordField(", repr(s.name), ")")
 
 """
     keys_of(source::KeySource, item::StoredItem)
@@ -62,9 +67,11 @@ non-empty string. `item` is the item of the leader as [`fetch_items`](@ref) retu
 `payload` is `nothing` unless [`needs_payload`](@ref) of `source` is `true`.
 """
 keys_of(::Keywords, item::Schema.StoredItem) = item.keywords
-keys_of(::Refs, item::Schema.StoredItem) = item.refs
 keys_of(::DocId, item::Schema.StoredItem) = item.doc_id
-keys_of(s::MetaValue, item::Schema.StoredItem) = get(item.meta, s.name, nothing)
+function keys_of(s::KeywordField, item::Schema.StoredItem)
+    prefix = s.name * "="
+    String[k[nextind(k, lastindex(prefix)):end] for k in item.keywords if startswith(k, prefix) && k != prefix]
+end
 
 """
     needs_payload(source::KeySource) -> Bool
@@ -134,7 +141,7 @@ close_follower_state!(state) = nothing
     SyncPolicy
 
 When a follower processes the new items of its leader (CHANGELOG.md §5.11): [`OnIndex`](@ref),
-[`OnWrite`](@ref), [`Periodic`](@ref) or [`Manual`](@ref). The leader reports its new items to
+[`Periodic`](@ref) or [`Manual`](@ref). The leader reports its new items to
 its open followers with an [`ItemsIndexed`](@ref) event, and the policy says what the follower
 does with it (CHANGELOG.md §5.15).
 """
@@ -148,16 +155,6 @@ leader, and after each `append_items!` of a leader that indexes on insertion (an
 a sparse project). The default policy.
 """
 struct OnIndex <: SyncPolicy end
-
-"""
-    OnWrite()
-
-Another name of [`OnIndex`](@ref), since 2026-11-23 (CHANGELOG.md §5.15). It processed the new items
-after each `append_items!` of the leader. A follower processes indexed items only, so a leader
-that stages its items had nothing new for it until `index!`, and in the server, whose `append`
-indexes, it did the same work as `OnIndex`. A follower created with it keeps it.
-"""
-struct OnWrite <: SyncPolicy end
 
 """
     Manual()
@@ -189,7 +186,6 @@ end
 Periodic(; seconds=nothing, items=nothing) = Periodic(seconds, items)
 
 Base.show(io::IO, ::OnIndex) = print(io, "OnIndex()")
-Base.show(io::IO, ::OnWrite) = print(io, "OnWrite()")
 Base.show(io::IO, ::Manual) = print(io, "Manual()")
 Base.show(io::IO, p::Periodic) = print(io, "Periodic(seconds=", something(p.seconds, "nothing"),
                                        ", items=", something(p.items, "nothing"), ")")
@@ -600,8 +596,7 @@ end
 function _leader_item(leader::EmbeddedEngine, id::Int, payload::Bool)
     record = get_metadata(leader.project, id)
     record === nothing && corrupted_storage("the leader '", leader.dataset, "' has no record for its indexed item $id")
-    meta = something(get_meta(leader.project, id; lazy=false), Dict{String,Any}())
-    return Schema.StoredItem(record, payload ? _stored_payload(leader, id) : nothing, meta)
+    return Schema.StoredItem(record, payload ? _stored_payload(leader, id) : nothing)
 end
 
 # An open follower is registered in its leader handle by name, and it observes the events of
@@ -616,7 +611,7 @@ end
     on_event(f::Follower, leader::EmbeddedEngine, e::ItemsIndexed)
 
 What a follower does with new items of its leader, as its policy says (CHANGELOG.md §5.15):
-[`OnIndex`](@ref) and [`OnWrite`](@ref) process them with [`sync!`](@ref);
+[`OnIndex`](@ref) processes them with [`sync!`](@ref);
 [`Periodic`](@ref) with `items` processes them when its lag reaches `items`; [`Manual`](@ref)
 and `Periodic` with only `seconds` do nothing. A follower opened from a read-only handle does
 nothing. An error of `sync!` is in the log and in `follower_status(f).error`, and the call of
@@ -635,7 +630,7 @@ function on_event(f::Follower, leader::EmbeddedEngine, ::ItemsIndexed)
     return nothing
 end
 
-_processes_now(::Union{OnIndex,OnWrite}, ::Follower) = true
+_processes_now(::OnIndex, ::Follower) = true
 _processes_now(::Manual, ::Follower) = false
 _processes_now(p::Periodic, f::Follower) =
     p.items !== nothing && IndexEngine.indexed_length(f.leader.engine) - f.position >= p.items

@@ -1,6 +1,6 @@
 name = "SimilaritySearchClient"
 uuid = "75d86282-de3d-4ee9-a9ff-97bf3abee96b"
-version = "0.1.0"
+version = "0.2.0"
 authors = ["Eric S. Tellez <donsadit@gmail.com>"]
 
 # Only HTTP and JSON (CHANGELOG.md §8.3): this package talks to a remote server and must not need

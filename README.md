@@ -33,7 +33,7 @@ They are developed together and tested in one CI run, with separate dependency s
 - **Sparse Vector Search**: Direct indexing of user-provided sparse representations with fixed dimensionality via `InvertedFile`, evaluated under cosine distance or discrete set metrics (`Dist.Sets.*`).
 - **Full-Text Retrieval**: Lexical search with BM25 (`BM25InvertedFile`) or cosine-weighted TF-IDF (`TextInvertedFile`), configured through linguistic profiles (`TextProfile`).
 - **Persisted Text Index**: A text project -- BM25 or weighted TF-IDF -- stores its inverted index itself, posting lists and per-document vectors in dedicated column families, instead of storing the indexed objects and recomputing the index on every open. Reopening 265,000 Project Gutenberg paragraphs costs 1.4 s against 20.4 s, and indexing them 25.7 s against 147.3 s. Posting lists are read from storage on demand behind a least-frequently-used cache; document vectors stay resident, because scoring reads a vector per candidate.
-- **Decoupled Staging and Indexing**: Items are appended and made durable immediately via `append_items!`, while computationally demanding index construction (graph building or full-text vocabulary encoding) is deferred to explicit `index!` calls.
+- **Decoupled Staging and Indexing**: `append_items!` takes the items, and the index construction (graph building or the encoding of texts) is deferred to explicit `index!` calls. The vectors of a dense project are durable when they are appended. The items of a text project are durable when they are indexed, and the project keeps their index, not their text.
 - **Linguistic Profiles & Query Policies**: Explicit text modeling via `DefaultProfile`, `BaseProfile`, or `FitFromCorpus`, combined with query-time orthographic correction and semantic expansion via `QueryPolicy`.
 - **Logical Deletions**: Non-destructive soft deletes via `delete_item!`, reporting candidate deletion states without requiring costly index rebuilds.
 - **Target Recall Calibration**: Optimization of graph traversal hyperparameters via `calibrate!` for target recall values (`minrecall`), with the reached recall measured on held-out queries and reported with a bootstrap interval.
@@ -98,6 +98,75 @@ close_project!(h)
 ```
 
 ---
+
+## Incompatible Changes in 0.3.0
+
+Version 0.3.0 removes from the engine what an application that has its own documents keeps
+(`PLAN.md` §5.18). An item is a row of an index: its `_id`, its `doc_id`, its `keywords` and
+what is indexed. Each item says what to change in a program written for 0.2. The server changed
+to 0.3.0 on the same date, and [its list](#incompatible-changes-in-the-server-030) is in the
+section about the server.
+
+**Projects of 0.2 (2026-12-09).** 0.3.0 does not open a project written by 0.2: create it
+again and append its items. The code that read earlier layouts is removed too: a project
+without a saved spec, an exact project with its index in one field, a `doc_id` index to fill,
+and `dataset.avro` in a bundle.
+
+**`meta` (2026-12-09).** An item has no `meta`. `DenseItem`, `SparseItem` and `TextItem` take
+`doc_id` and `keywords`, and `StoredItem` and `MetadataRecord` have `_id`, `doc_id` and
+`keywords`. Removed: `MetaSchema`, `MetaField`, `meta_schema`, `declare_meta_schema!`,
+`get_meta`, `get_raw_meta`, the keyword `meta_schema` of `create_project`, and `schema_version`
+in `create_project`, `open_project` and the record. Keep the fields of a document in the
+storage of the application, and read them with the `doc_id` of a result. Put in `keywords` the
+values that a filter or a partition needs, as `field=value`.
+
+| 0.2 | 0.3 |
+|---|---|
+| `DenseItem(v; doc_id, meta=Dict("lang" => "es"))` | `DenseItem(v; doc_id, keywords=["lang=es"])` |
+| `filter=(record, meta) -> meta["lang"] == "es"` | `filter=record -> "lang=es" in record.keywords` |
+| `PartitionFollower(MetaValue("lang"))` | `PartitionFollower(KeywordField("lang"))` |
+| `KeywordFollower(MetaValue("tags"))` | `KeywordFollower(KeywordField("tags"))` |
+
+**`refs` (2026-12-09).** An item has no `refs`, and the key source `Refs()` is removed. A graph
+of citations is a graph of documents: keep it with the documents.
+
+**Partitions (2026-12-09).** A partition is a follower. Removed: `PartitionBy`, the keyword
+`partitions` of `create_project`, `declare_partition!`, `partition_field`,
+`partition_graph_min`, `partitions(handle)`, `migrate_partitions!`, and the keyword `partition`
+of `search`, `ftsearch` and `calibrate!`. Create a `PartitionFollower` and search
+`open_follower(h, "name=value")`. A partition has no graph: `graph_min` of `PartitionFollower`,
+`DEFAULT_PARTITION_GRAPH_MIN` and `calibrate!` of a partition are removed, and a partition of a
+dense project is searched with an exact scan of its members. `partitions(follower)` returns
+`name` and `items`, without `graph`.
+
+**`OnWrite()` (2026-12-09).** Removed. It was another name of `OnIndex()`, which is the default
+policy of a follower.
+
+**Text projects (2026-12-09).** A text project keeps the index of a text, and not the text.
+
+- `append_items!` holds the items in memory, and `index!` makes them durable: it writes the
+  block of the index and the records of the items in one batch. A process that stops between
+  the two calls loses the items appended since the last `index!`. Call `index!` before
+  `close_project!`, which warns when it drops pending items.
+- `fetch_items` returns `payload === nothing` for an item of a text project. Keep the texts in
+  the storage of the application, and read them with the `doc_id` of a result.
+- To fit a vocabulary again, create a project and append the texts again.
+- `vocabulary_report(h; scan=true, sample=n)` is `vocabulary_report(h; texts=documents)`: the
+  caller gives the documents to measure. The keys `live_tokens`, `live_oov_tokens` and
+  `live_oov_rate` are `texts_tokens`, `texts_oov_tokens` and `texts_oov_rate`, and
+  `texts_measured` replaces `live_documents_scanned`. `DEFAULT_OOV_SCAN_SAMPLE` is removed.
+- `delete_item!` of an item that is appended and not indexed raises `PendingBacklog`.
+  `discard_pending!(h)` drops the items that are appended and not indexed.
+- The error type `NoIndex` is removed. A text project with a profile and no indexed item is an
+  empty project, also after it is opened again.
+
+**Filters and dump records (2026-12-09).** `Schema.matches_filter(record, filter)` takes two
+arguments, and it raises `InvalidOption` for a field other than `_id`, `doc_id` and `keywords`,
+for a comparison that it does not know, and for a value of another type. Before, an unknown
+comparison was skipped. `Persistence.read_dump_records` raises `InvalidOption` for a line of
+`dataset.jsonl` with a field other than `_id`, `doc_id`, `keywords` and `deleted`.
+`Project.put_metadata!` takes the record alone, and `Project.replace_metadata!` writes a record
+over one that exists. `calibrate!` of a view of a follower raises `UnsupportedOperation`.
 
 ## Incompatible Changes in 0.2.0
 
@@ -213,7 +282,7 @@ MIT. See [LICENSE](LICENSE).
 
 ## The server subpackage
 
-[`server/`](server/) holds `SimilaritySearchServer`: a REST API (Oxygen), two CLIs, an asynchronous job queue with a filesystem spool, tokens and telemetry, plus three installable apps (`similarity-search`, `similarity-search-admin`, `similarity-search-serve`). It consumes this engine's public API and nothing below it.
+[`server/`](server/) holds `SimilaritySearchServer`: a REST API (Oxygen), two CLIs, an asynchronous job queue with a filesystem spool and telemetry, plus three installable apps (`similarity-search`, `similarity-search-admin`, `similarity-search-serve`). It consumes this engine's public API and nothing below it. The server has no authentication: it listens on `127.0.0.1` by default, and it is meant to be reached through an application or a reverse proxy that decides who can call it.
 
 ```julia
 using Pkg
@@ -225,6 +294,167 @@ Pkg.develop(path=".")            # ... and the server against it
 Julia 1.12 or later is required by both, and by the server outright: its `[apps]` entries need `Pkg.Apps`, which does not exist before 1.12.
 
 Its documentation is not separate either: the [server manual](https://sadit.github.io/SimilaritySearchEngine.jl/server/manual.html), the [server tutorial](https://sadit.github.io/SimilaritySearchEngine.jl/server/tutorial.html) and the [Server API](https://sadit.github.io/SimilaritySearchEngine.jl/api/server.html) are sections of the same site as the engine's.
+
+### Incompatible Changes in the Server 0.3.0
+
+The server changed from 0.2.0 to 0.3.0 on 2026-12-09, with the engine. It requires the engine
+0.3. It follows the engine (`PLAN.md` §5.18): an item is a row of an index, a partition is a
+follower, a text dataset keeps the index of its texts and not the texts, and the server has no
+tokens. Each item says what to change in a client, a script, a configuration file or a working
+directory made for 0.2.
+
+**Tokens and `[auth]` (2026-12-09).** The server has no authentication and no permissions. Every
+route answers every request that reaches the port, among them the routes under
+`/api/v1/admin/...`, whose paths did not change. The server does not read the `Authorization`
+header, and it answers no 401 and no 403. It is meant to be reached through an application or a
+reverse proxy that does the authentication: the default host is `127.0.0.1`, and `serve` writes
+a warning to its log when it starts with a host that is not a loopback address. Removed:
+
+- the section `[auth]` of `config.toml`: a configuration file that has it stops the server when
+  it starts, and the message says to remove it;
+- the permissions `read`, `write` and `admin` of a dataset, and the tokens, which were in
+  `<workdir>/system_tokens`: the server does not read that directory, and it can be deleted;
+- the routes `POST` and `GET /api/v1/admin/tokens`, `DELETE /api/v1/admin/tokens/{token}` and
+  `POST /api/v1/admin/tokens/prune`;
+- the command `similarity-search add-token`, and the commands `add-token`, `del-token`,
+  `prune-tokens` and `log-tokens` of `similarity-search-ctl`;
+- the fields `user` and `token_fingerprint` of a record of the operation log
+  (`GET /api/v1/datasets/{id}/log` and `similarity-search-ctl log`): a record does not say who
+  made the request, and an application that needs it keeps its own log;
+- the token of the three clients (see "Clients").
+
+A job has no owner: any caller lists, blocks, resumes, kills and cancels any job, and reads its
+result.
+
+**Configuration file (2026-12-09).** The server ignores no section and no key of `config.toml`.
+A section or a key that it does not read stops `serve`, its guided menu and
+`similarity-search --config` with exit code 1, and the message names it and lists the ones that
+exist. The sections are `[paths]` (`workdir`), `[server]` (`host`, `port`, `gzip`,
+`gzip_min_bytes`), `[resources]` (`query_threads_pct`, `batch_threads_pct`,
+`max_concurrent_queries`), `[followers]` (`check_seconds`) and `[plugins]`. Remove `[auth]`,
+`[search]` and the keys `datasets`, `indices` and `spool` of `[paths]` from a file made for 0.2:
+the default file of 0.2 had them, and the server read only `[auth]`.
+
+**No field is ignored (2026-12-09).** A field of a request body that the route does not read
+answers 400 with the kind `InvalidOption`, and the message names the field and the fields that
+the route takes. The same holds for a query parameter on the routes that read query parameters,
+for a body that is not a JSON object, and for a body with a field on a route that reads no
+body. Before, the server did not read such a field and answered as if it was absent. The
+message of a field that this version removed says what replaces it. The command lines follow
+the same rule for their input files: a line of `build --input`, of a queries file or of
+`dataset.jsonl` with a field that it does not take stops the command with exit code 2 and the
+number of the line.
+
+**Working directories and bundles of 0.2 (2026-12-09).** The engine 0.3 does not open a project
+of 0.2. `serve` does not start when its working directory has a dataset of 0.2: it stops with
+`CorruptedStorage`, and the message names the project. `load` of a bundle of 0.2 exits with
+code 70 and leaves no dataset. Create each dataset again and append its items.
+
+**Items (2026-12-09).** An item of `append`, and a line of `build --input`, has `doc_id`,
+`keywords` and the payload fields of the kind of its dataset: `vector` in a dense dataset,
+`text` in a text dataset, and `indices`, `values` and `dimension` in a sparse dataset. An item
+with another field answers 400 with the kind `InvalidOption`, and no item of that request is
+stored. `build` exits with code 2 and the number of the line, and it creates no dataset. Before,
+every other field was stored in `meta`. A payload field of another kind of dataset is another
+field: `text` in an item of a dense dataset, or `vector` in an item of a text dataset, is
+refused, and the message says what the dataset indexes. So a file of records that have a `text`
+and a `vector` is not the input of a dataset: write one file of items for the text dataset and
+one for the dense dataset. An item without what its dataset indexes is refused in the same way.
+Before, the server skipped it. `_id` is not a field of an item. Keep the fields of a document in
+the storage of the application, and read them with the `doc_id` of a result. Put in `keywords`
+the values that a filter or a partition needs, as `field=value`.
+
+| 0.2 | 0.3 |
+|---|---|
+| `"meta": {"lang": "es"}` in an item | `"keywords": ["lang=es"]` |
+| `{"doc_id": "a", "text": "...", "vector": [...]}` appended to a text and to a dense dataset | `{"doc_id": "a", "text": "..."}` to the text dataset, and `{"doc_id": "a", "vector": [...]}` to the dense one |
+| `"filter": {"lang": "es"}` | `"filter": {"keywords": "lang=es"}` |
+| `"partition_by": "lang"` at creation, `"partition": "es"` in a search | a follower `{"kind": "partition", "source": "keyword_field:lang"}`, and `POST .../followers/{name}=es/search` |
+| `"source": "meta:lang"` of a follower | `"source": "keyword_field:lang"` |
+| `Authorization: Bearer <token>` and `[auth] enabled = true` | an application or a reverse proxy in front of the server |
+
+**Text datasets (2026-12-09).** A text dataset indexes the `text` of an item and does not store
+it. The application keeps the texts, and reads them with the `doc_id` of a result.
+
+- `fetch` of a text dataset returns `_id`, `doc_id` and `keywords`, without `text`.
+- `rebuild` of a text dataset is refused with exit code 2. Create the dataset again with
+  `build`, from the texts of the application, which also fits a new vocabulary. `rebuild` of a
+  dense or a sparse dataset works as before.
+- `GET /api/v1/datasets/{id}/vocab` and `describe` report the counters of the queries. They
+  measure no documents: `scan` and `sample` answer 400, and the fields `live_*` were removed.
+
+**Fetch (2026-12-09).** A result of `POST /api/v1/datasets/{id}/fetch` has `_id`, `doc_id`,
+`keywords` and the vector that was indexed, under the field names of `append`. It no longer has
+`refs`, `schema_version` and the fields of `meta`. A `doc_id` that several items have gives one
+result per item. Before, it gave the first one. In `exists`, `deleted` is `true` only when every
+item with the `doc_id` is deleted.
+
+**Filters (2026-12-09).** A `filter` compares `_id`, `doc_id` and `keywords`. `_id` and `doc_id`
+take a value or an object with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in` and `nin`. `keywords`
+takes a keyword, a list of keywords, or `{"all": [...], "any": [...]}`. A condition on another
+field, a comparison that is not in this list, and a value of another type answer 400. Before, a
+filter compared the fields of `meta`.
+
+**Datasets (2026-12-09).** `POST /api/v1/datasets` answers 400 to `meta_schema`, `partition_by`
+and `partition_graph_min`, and `GET /api/v1/datasets/{id}` no longer reports them. `build` no
+longer has `--partition-by` and `--partition-graph-min`.
+
+**Partitions (2026-12-09).** A dataset has no partitions of its own. Removed:
+`GET /api/v1/datasets/{id}/partitions`, `POST /api/v1/datasets/{id}/migrate-partitions`,
+`POST .../followers/{name}={value}/calibrate`, `searchbatch --partition`, and the command
+`migrate-partitions` of `similarity-search` and `similarity-search-ctl`. `partition` in a
+search, a text search or a calibration answers 400, and so does `minrecall` in the search of a
+partition. A partition has no graph: the server searches a partition of a dense dataset with an
+exact scan of its members. `GET .../followers/{name}/partitions` gives `name` and `items` of
+each partition, without `graph`, and the statistics of a partition follower have no `graphs`.
+
+**Followers (2026-12-09).** The sources are `keywords`, `doc_id` and `keyword_field:<field>`,
+whose keys are the values `v` of the keywords `<field>=v`. The sources `refs` and `meta:<field>`,
+the field `graph_min`, the option `--graph-min` and the policy `on_write` were removed. Use
+`on_index` in place of `on_write`.
+
+**Queries files and jobs (2026-12-09).** A line of the queries file of `searchbatch` has the
+query of its target and no other field: `{"vector": [...]}`, `{"text": "..."}`, or
+`{"keys": [...], "t": 1}` for a keyword follower. A line of the queries file of `hsp` is
+`{"vector": [...]}`. A file of items is not a queries file, because its lines have `doc_id` and
+`keywords`. A line without its query stops the command. Before, it was skipped. The body of
+`POST /api/v1/jobs/{kind}` has the parameters of the kind, or `command` alone.
+
+**Dump bundles (2026-12-09).** A line of `dataset.jsonl` has `_id`, `doc_id`, `keywords` and
+`deleted`. It no longer has `schema_version`, `refs` and `meta`, and `load` refuses a line with
+another field, with exit code 2 and the number of the line, before it copies anything. `load`
+writes the `doc_id` and the `keywords` of each line over the copy of the project. An edited
+`doc_id` replaces the earlier one: a fetch by the earlier `doc_id` finds nothing. `load` no
+longer mentions `dataset.avro`.
+
+**Errors (2026-12-09).** The engine no longer has `NoIndex`, so no response has that `kind`,
+and the clients no longer have that type. The server answers no 401 and no 403.
+
+**Clients (2026-12-09).** No client sends a token: the `token` of `Connection` (Julia), of the
+options of `SimilaritySearchClient` (Node.js) and of `SimilaritySearchClient` and
+`AsyncSimilaritySearchClient` (Python) was removed. The Julia and the Node.js clients no longer
+have `AccessDenied`, `Unauthenticated`, `Forbidden` and `NoIndex`: a 401 or a 403 of a proxy in
+front of the server is an `UnexpectedResponse`.
+
+The Julia client is 0.2.0. `DenseItem`, `SparseItem` and `TextItem` take `doc_id` and
+`keywords`. `StoredItem` has `_id`, `doc_id`, `keywords` and `payload`, which is the vector of a
+dense or a sparse item and `nothing` for a text item. `vocabulary_report` takes no keyword.
+Removed: `meta_schema`, `partition_field`, `partition_graph_min`, `partitions` of a dataset,
+`migrate_partitions!`, `calibrate!` of a follower view, and the keywords `meta_schema`,
+`partition_by`, `partition_graph_min`, `partition`, `graph_min` and `minrecall` of a view.
+`partitions` of a follower returns `name` and `items`.
+
+The Node.js client is 0.2.0. Removed: `getPartitions`, `followerCalibrate`, `migratePartitions`,
+`createToken`, `listTokens`, `pruneTokens`, `revokeToken`, the options of `getVocab`, and their
+types. An item accepts only its declared fields, a `StoredRecord` has no `text`, and `Filter`
+has the fields `_id`, `doc_id` and `keywords`.
+
+The Python client is 0.3.0. Removed: `get_partitions`, `migrate_partitions`,
+`follower_calibrate`, `create_token`, `list_tokens`, `prune_tokens`, `revoke_token`, the
+parameters `meta_schema`, `partition_by`, `partition_graph_min`, `partition`, `graph_min` and
+`minrecall`, and `alpha` and `filter` of `hybrid_search`. `ftsearch(index, text, k, filter)` no
+longer has `partition` before `filter`, and `ftsearch_fields` takes `filter` and `follower` in
+place of `partition`.
 
 ### Incompatible Changes in the Server 0.2.0
 

@@ -164,63 +164,6 @@ function ctl_jobs_gc(base_url::String, cmd_args::Dict)
 end
 
 """
-    ctl_add_token(base_url::String, cmd_args::Dict) -> Int
-
-`similarity-search-ctl add-token [--user] [--permissions] [--expires-at]` -> `POST
-/api/v1/admin/tokens`. `--permissions` is a comma-separated list on the CLI, split into a
-real array for the JSON body (`""` becomes an empty permission list, matching the
-endpoint's own default).
-"""
-function ctl_add_token(base_url::String, cmd_args::Dict)
-    permissions = filter(!isempty, split(get(cmd_args, "permissions", ""), ","))
-    body = Dict{String, Any}("user" => cmd_args["user"], "permissions" => collect(permissions))
-    expires_at = get(cmd_args, "expires-at", nothing)
-    expires_at !== nothing && (body["expires_at"] = expires_at)
-
-    resp = _ctl_request(:post, "$base_url/admin/tokens"; body=body)
-    resp === nothing && return 1
-    println(String(resp.body))
-    return 0
-end
-
-"""
-    ctl_del_token(base_url::String, cmd_args::Dict) -> Int
-
-`similarity-search-ctl del-token --token <token>` -> `DELETE /api/v1/admin/tokens/{token}`.
-"""
-function ctl_del_token(base_url::String, cmd_args::Dict)
-    resp = _ctl_request(:delete, "$base_url/admin/tokens/$(cmd_args["token"])")
-    resp === nothing && return 1
-    println(String(resp.body))
-    return 0
-end
-
-"""
-    ctl_log_tokens(base_url::String) -> Int
-
-`similarity-search-ctl log-tokens` -> `GET /api/v1/admin/tokens` (CHANGELOG.md §1's admin
-surface: an audit listing of every token, expired or not).
-"""
-function ctl_log_tokens(base_url::String)
-    resp = _ctl_request(:get, "$base_url/admin/tokens")
-    resp === nothing && return 1
-    println(String(resp.body))
-    return 0
-end
-
-"""
-    ctl_prune_tokens(base_url::String) -> Int
-
-`similarity-search-ctl prune-tokens` -> `POST /api/v1/admin/tokens/prune`.
-"""
-function ctl_prune_tokens(base_url::String)
-    resp = _ctl_request(:post, "$base_url/admin/tokens/prune")
-    resp === nothing && return 1
-    println(String(resp.body))
-    return 0
-end
-
-"""
     _ctl_poll_job(base_url, job_id; interval=0.3, max_attempts=600) -> Union{String, Nothing}
 
 Polls `GET /api/v1/jobs/{job_id}` until it reaches a terminal status (`completed`/
@@ -357,16 +300,6 @@ ctl_follower_delete(base_url::String, cmd_args::AbstractDict) =
     _ctl_print(_ctl_request(:delete, _ctl_follower_url(base_url, cmd_args)))
 
 """
-    ctl_migrate_partitions(base_url::String, cmd_args::Dict) -> Int
-
-`similarity-search-ctl migrate-partitions --dataset <id> --name <n> --disjoint true|false` ->
-`POST /api/v1/datasets/{id}/migrate-partitions`.
-"""
-ctl_migrate_partitions(base_url::String, cmd_args::AbstractDict) =
-    _ctl_print(_ctl_request(:post, "$base_url/datasets/$(cmd_args["dataset"])/migrate-partitions";
-        body=Dict("name" => cmd_args["name"], "disjoint" => cmd_args["disjoint"] == "true")))
-
-"""
     CTL_COMMANDS::Dict{String,Function}
 
 The function that runs each command of `similarity-search-ctl`, by command name, except `jobs`
@@ -382,10 +315,6 @@ const CTL_COMMANDS = Dict{String,Function}(
     "list" => (base_url, _) -> ctl_list(base_url),
     "stats" => ctl_stats,
     "log" => ctl_log,
-    "add-token" => ctl_add_token,
-    "del-token" => ctl_del_token,
-    "log-tokens" => (base_url, _) -> ctl_log_tokens(base_url),
-    "prune-tokens" => (base_url, _) -> ctl_prune_tokens(base_url),
     "dump" => ctl_dump,
     "load" => ctl_load,
     "followers" => ctl_followers,
@@ -394,7 +323,6 @@ const CTL_COMMANDS = Dict{String,Function}(
     "follower-sync" => ctl_follower_sync,
     "follower-rebuild" => ctl_follower_rebuild,
     "follower-delete" => ctl_follower_delete,
-    "migrate-partitions" => ctl_migrate_partitions,
 )
 
 """

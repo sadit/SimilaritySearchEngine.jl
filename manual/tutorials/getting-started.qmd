@@ -8,7 +8,8 @@ This tutorial provides an end-to-end walkthrough of `SimilaritySearchEngine.jl`.
 - Dense vector similarity search using Latent Semantic Indexing (LSI) embeddings and `SearchGraph`.
 - Sparse vector indexing with `InvertedFile`.
 - Full-text retrieval with BM25 and TF-IDF models.
-- Logical soft deletions and metadata filtering.
+- Logical soft deletions, and filters over the record of each item.
+- Followers: the search of one partition, and an index of the keywords.
 - Target recall calibration with `calibrate!`.
 - Closing and reopening persistent projects.
 - Whole-dataset metric operations (`allknn`, `fft`, `closestpairs`, and `bichromatic_kclosestpairs`).
@@ -43,22 +44,34 @@ replace the paths below with a JSONL file of your own that has the same fields.
 
 ## The Reference Dataset: *Frankenstein*
 
-The test directory contains `test/data/frankenstein.jsonl`, which provides the complete novel partitioned into 724 paragraphs with metadata annotations:
+The test directory contains `test/data/frankenstein.jsonl`, which holds the complete novel divided into 724 paragraphs, one JSON object per line:
 
 ```julia
 using JSON
 
 items = [JSON.parse(l) for l in readlines("test/data/frankenstein.jsonl")]
 length(items)  # 724 paragraphs
-first(keys(items[1]))
 ```
 
-Each JSON object defines the following fields:
-- `"text"`: The raw paragraph string.
+Each JSON object has the following fields:
+
 - `"doc_id"`: An external string identifier (e.g., `"frankenstein_1"`).
-- `"keywords"`: Named entities and character names identified in the paragraph (e.g., `["Elizabeth", "Victor"]`).
-- `"ref"`: The `doc_id` of the preceding paragraph, representing narrative sequence.
-- `"word_count"`, `"verb_count"`: Arbitrary quantitative metadata stored in the free-form `meta` JSON dictionary.
+- `"keywords"`: Capitalized names found in the paragraph, mostly characters and places (e.g., `["Elizabeth", "Victor"]`).
+- `"text"`: The text of the paragraph.
+- `"vector"`: A vector of 128 dimensions of the paragraph, which the tests of the package use. This tutorial computes its own vectors.
+
+### The Program Keeps the Documents
+
+An item of a project is a row of an index. It has what the engine indexes, which is a vector or a text, the `doc_id` of the caller, and `keywords`. The engine keeps nothing else of a document. A text project does not keep the text of a paragraph either: it keeps the index of the text.
+
+The program therefore keeps its documents, and it reads the document of a result by its `doc_id`. In this tutorial the documents are the paragraphs, in a dictionary:
+
+```julia
+paragraphs = Dict(it["doc_id"] => it for it in items)
+paragraphs["frankenstein_2"]["text"]   # the text of one paragraph
+```
+
+An application with more documents keeps them in its own database, and uses the same pattern.
 
 ---
 
@@ -97,17 +110,22 @@ We partition the dataset, appending the first half (362 paragraphs) to the proje
 ```julia
 half = length(items) ÷ 2
 
+# A value that a filter or a partition needs goes in `keywords`, as `field=value`
+words(text) = length(split(text))
+length_of(it) = words(it["text"]) >= 250 ? "length=long" : "length=short"
+
 batch = [
     DenseItem(vectorize(lsi, it["text"]);
-              doc_id = it["doc_id"], keywords = it["keywords"], refs = it["ref"],
-              meta = Dict{String,Any}("word_count" => it["word_count"],
-                                      "verb_count" => it["verb_count"]))
+              doc_id = it["doc_id"],
+              keywords = vcat(it["keywords"], length_of(it)))
     for it in items[1:half]
 ]
 append_items!(h, batch)  # Stages 362 vectors into dense_vectors.mmapdb
 ```
 
-Each item carries metadata next to its vector. The engine indexes `doc_id`: [`fetch_items`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.fetch_items) finds an item by it. The engine stores `keywords` and `meta` with the item and returns them in every result. It does not index them. A filter function reads both, as in section 5, and a follower can organize the items by their keywords or by a field of `meta` (see [Searching One Partition](#searching-one-partition)).
+Each item carries a `doc_id` and `keywords` next to its vector. The engine indexes `doc_id`: [`fetch_items`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.fetch_items) finds an item by it. The engine stores `keywords` with the item and returns them. It does not index them. A filter function reads them, as in section 5, and a follower can organize the items by them (see [Searching One Partition](#searching-one-partition)).
+
+Here each item has the names that its paragraph mentions, and one keyword of the form `field=value`: `length=long` for a paragraph of 250 words or more, and `length=short` for the others.
 
 ### 4. Constructing the Proximity Graph
 
@@ -117,7 +135,7 @@ For a `SearchGraph` backend, `append_items!` writes vectors to disk immediately 
 index!(h)  # Builds graph connections over the 362 staged items
 ```
 
-### 5. Executing Queries and Metadata Filtering
+### 5. Executing Queries and Filtering
 
 Once indexed, queries are evaluated using [`search`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.search):
 
@@ -130,60 +148,50 @@ for r in results
 end
 ```
 
-To restrict query evaluation using metadata predicates, pass a `filter` function `(record, meta) -> Bool`:
+A result has the `_id` and the `doc_id` of an item, and its distance. The text of the paragraph is in the structure of the program:
 
 ```julia
-# Filter results to include only paragraphs with non-empty keywords
-filtered_results = search(h, query, 5; filter = (record, meta) -> !isempty(record.keywords))
+for r in results
+    println(r.doc_id, ": ", first(paragraphs[r.doc_id]["text"], 60))
+end
 ```
 
-The filter is applied to a fixed number of candidates read from the index. That number is the argument `candidates`, and its default value is `2k`. **A filtered search returns fewer than `k` results when fewer than `k` of those candidates satisfy the predicate.** No error is raised in that case. The alternative behavior, increasing the number of candidates until `k` results are obtained, would convert a selective predicate into a scan of the entire collection, at two RocksDB reads per candidate.
+To restrict a search to some items, pass a `filter` function `record -> Bool`. The engine calls it on the record of each candidate, which has the fields `_id`, `doc_id` and `keywords`:
+
+```julia
+# Only the paragraphs of fewer than 250 words
+filtered_results = search(h, query, 5; filter = record -> "length=short" in record.keywords)
+```
+
+The filter is applied to a fixed number of candidates read from the index. That number is the argument `candidates`, and its default value is `2k`. **A filtered search returns fewer than `k` results when fewer than `k` of those candidates satisfy the predicate.** No error is raised in that case. The alternative behavior, increasing the number of candidates until `k` results are obtained, would convert a selective predicate into a scan of the entire collection, at one RocksDB read per candidate.
 
 The value of `candidates` should correspond to the selectivity of the predicate. A predicate satisfied by approximately one item in $n$ requires approximately $n \cdot k$ candidates to return $k$ results:
 
 ```julia
-# About one paragraph in 18 has 13 verbs or more: 20 candidates are not enough for 10 results
-many_verbs(record, meta) = meta["verb_count"] >= 13
-rare = search(h, query, 10; filter = many_verbs)                     # 2 results
-enough = search(h, query, 10; filter = many_verbs, candidates=362)   # 10 results
+# About one paragraph in 15 has 250 words or more: 20 candidates are not enough for 10 results
+long(record) = "length=long" in record.keywords
+rare = search(h, query, 10; filter = long)                     # 4 results
+enough = search(h, query, 10; filter = long, candidates=362)   # 10 results
 ```
 
-### 6. Declaring What `meta` Holds
-
-A project may declare the fields of `meta` it expects, and the type of each one:
+A filter is a Julia function, so it can also read the documents of the program by `record.doc_id`. This filter returns the same results as `long`, without a keyword:
 
 ```julia
-htyped = create_project(workdir, "frankenstein_typed", DenseVectors();
-                        meta_schema = ["word_count" => :int64, "published" => :timestamp])
+by_document(record) = words(paragraphs[record.doc_id]["text"]) >= 250
+search(h, query, 10; filter = by_document, candidates=362)
 ```
 
-`append_items!` then checks those fields. A value that is not the declared type is rejected
-with `PayloadMismatch`; a value that converts without changing is converted, which is what
-turns the `2024.0` of a JSON document into the integer `2024`. Fields that were not declared
-are stored as they arrive, so declaring is a decision about a few fields rather than about
-the whole of `meta`.
-
-What this buys, since the declared fields are not indexed, is that a comparison happens in
-the declared type. A field declared `:timestamp` is compared as an instant:
+A filter can also arrive as data, for example in a JSON request. `Schema.matches_filter(record, condition)` evaluates a dictionary that compares `_id`, `doc_id` and `keywords`, and `Schema.check_filter` raises `InvalidOption` when the dictionary names another field:
 
 ```julia
 using SimilaritySearchEngine: Schema
 
-append_items!(htyped, [DenseItem(query; doc_id = "dated",
-    meta = Dict{String,Any}("word_count" => 2024.0, "published" => "2026-01-02T00:00:00"))])
-index!(htyped)
-
-# The same instant written two ways: "2026-01-02T00:00" matches the stored "2026-01-02T00:00:00"
-search(htyped, query, 5; filter = (record, meta) -> Schema.matches_filter(
-    record, meta, Dict("published" => "2026-01-02T00:00"), meta_schema(htyped)))
-close_project!(htyped)
+condition = Dict("keywords" => Dict("all" => ["length=long"]))
+Schema.check_filter(condition)
+search(h, query, 10; filter = record -> Schema.matches_filter(record, condition), candidates=362)
 ```
 
-Declaring on a project that already holds records reads none of them:
-`declare_meta_schema!(h, [...])` governs what is written from then on, and leaves what is
-stored as it is.
-
-### 7. Batch Queries
+### 6. Batch Queries
 
 A set of queries is answered in a single parallel pass rather than one call at a time. Passing a vector of query vectors to [`search`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.search) returns one result list per query, in the same order:
 
@@ -195,31 +203,32 @@ batched = search(h, queries, 5)     # Vector{Vector{SearchResult}}
 batched[2][1].doc_id
 ```
 
-[`searchbatch`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.searchbatch) returns the same neighborhoods without metadata: two matrices of size `(k, length(queries))`, one of internal identifiers and one of distances. This form is intended for evaluation procedures, offline scoring, and the construction of another index:
+[`searchbatch`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.searchbatch) returns the same neighborhoods without the `doc_id` of each result: two matrices of size `(k, length(queries))`, one of internal identifiers and one of distances. This form is intended for evaluation procedures, offline scoring, and the construction of another index:
 
 ```julia
 ids, dists = searchbatch(h, queries, 5)
 size(ids)     # (5, 3)
 ```
 
-Measured over 50,000 dense vectors on 8 threads, `searchbatch` answers 39,000 queries per second, compared with 3,800 queries per second when each query is issued separately. The form that returns metadata answers 12,600 queries per second; the difference is the reading and decoding of the metadata of each result.
+Measured over 50,000 dense vectors on 8 threads, `searchbatch` answers 39,000 queries per second, compared with 3,800 queries per second when each query is issued separately. The form that returns the `doc_id` answers 12,600 queries per second; the difference is the reading and decoding of the record of each result.
 
-Both forms are **operations over the entire dataset, not concurrent searches**. They acquire the write lock of the project, which excludes other batch calls, and they are rejected while items are staged but not indexed. The reason is their internal parallelism, which cannot be nested under the default thread scheduler. A text project has no batch entry point, because its queries are strings that the library resolves one at a time; call `ftsearch` in a loop.
+Both forms are **operations over the entire dataset, not concurrent searches**. They acquire the write lock of the project, which excludes other batch calls, and they are rejected while items are appended but not indexed. The reason is their internal parallelism, which cannot be nested under the default thread scheduler. A text project has no batch entry point, because its queries are strings that the library resolves one at a time; call `ftsearch` in a loop.
 
-### 8. Logical Soft Deletions
+### 7. Logical Soft Deletions
 
 The `delete_item!` function marks a document as deleted using its internal integer `_id`. The underlying proximity graph is not restructured:
 
 ```julia
 delete_item!(h, 1)  # Mark internal ID 1 as deleted
 
-results = search(h, query, 5)
-first(results).deleted  # Returns true if document 1 is among the top candidates
+results = search(h, batch[1].vector, 5)   # the vector of item 1 as the query
+first(results).deleted                   # true: item 1 is the nearest result, and it is marked
+first(results).doc_id                    # nothing: a deleted result has no doc_id
 ```
 
 A query returns such candidates with the field `deleted::Bool`, so that an application can identify a deleted record without the index being rebuilt.
 
-### 9. Calibrating Search Hyperparameters: `calibrate!`
+### 8. Calibrating Search Hyperparameters: `calibrate!`
 
 The `calibrate!` function tunes the `BeamSearch` parameters of the graph for each target recall in `levels`. It returns one `CalibrationLevel` per level, with the recall that the chosen parameters reach:
 
@@ -260,7 +269,7 @@ Each call overwrites the fields; the values are not accumulated, so the fields m
 
 This value cannot be obtained in another way. A query uses a context taken from a pool of the engine, and the context returns to the pool when the call ends, so counters read afterwards include the work of any query executed since. The server obtains the `distance_evaluations` field of its operation log from the same mechanism.
 
-### 10. Project Closure and Reopening
+### 9. Project Closure and Reopening
 
 To close all active RocksDB handles and memory-mapped files:
 
@@ -332,25 +341,33 @@ For text retrieval without manual vector encoding, a project created with [`Text
 ```julia
 hb = create_project(workdir, "frankenstein_bm25", TextDocuments(FitFromCorpus()))
 
-# Stage raw text paragraphs
+# Append the paragraphs. A text project holds them in memory until `index!`
 append_items!(hb, [
     TextItem(it["text"]; doc_id = it["doc_id"], keywords = it["keywords"])
     for it in items[1:200]
 ])
 
-# First invocation fits the TextProfile and builds the BM25 inverted index
+# The first call fits the TextProfile. Each call indexes the appended texts,
+# and writes the index and the records of the items to disk
 index!(hb)
 
-# Search using natural language queries
+# Search using natural language queries. The text of a result is in `paragraphs`
 hits = ftsearch(hb, "monster creature fear", 5)
 for r in hits
     println(r.doc_id, " => Score: ", r.distance)
+    println("    ", first(paragraphs[r.doc_id]["text"], 70))
 end
 
 close_project!(hb)
 ```
 
-A text project stores the inverted index, not the objects that were indexed, so opening it assembles the index instead of computing it again: 1.4 s against 20.4 s over 265,000 Project Gutenberg paragraphs. This applies to both text backends, BM25 and the weighted `TextInvertedFile`:
+A text project keeps the index of a text, and it does not keep the text. This has three consequences for a program:
+
+- **`index!` saves the items.** `append_items!` of a text project holds the items in memory, and `index!` writes them to disk with their index. A process that stops between the two calls loses the items appended since the last `index!`. Call `index!` before `close_project!`, which drops the items that are not indexed and writes a warning to the log.
+- **The program keeps the texts.** `fetch_items` returns the `_id`, the `doc_id` and the `keywords` of an item of a text project, and its `payload` is `nothing`. The loop above reads the text of each result from `paragraphs`.
+- **A vocabulary is fitted once.** To fit another vocabulary, create a project and append the texts again.
+
+A text project stores the inverted index, so opening it assembles the index instead of computing it again: 1.4 s against 20.4 s over 265,000 Project Gutenberg paragraphs (measured 2026-09-11). This applies to both text backends, BM25 and the weighted `TextInvertedFile`:
 
 ```julia
 hb2 = open_project(workdir, "frankenstein_bm25")
@@ -360,9 +377,7 @@ close_project!(hb2)
 
 Posting lists are read from storage when a query requires them, and are kept in a cache of the most frequently used lists. The size of that cache is set when the project is opened, with `postings_cache_max` and `postings_cache_base`: the maximum number of cached lists, and the number the cache is reduced to when the maximum is exceeded. The term vector of each document is read into memory instead, because BM25 computes the score of each candidate from its own vector, and a query that contains a frequent term makes most of the collection a candidate. The [architecture guide](../architecture.qmd) reports the measurements for both decisions.
 
-A project written by an earlier version stored the indexed objects instead of the index. Such a project opens with no index, and a search against it reports this condition. `index!(h)` builds the index from the staged text, which was always stored separately. This is the complete migration procedure.
-
-An insertion after the first `index!` writes only the data that the new block modifies, so a project can grow without being rebuilt. Under `FitFromCorpus`, however, the vocabulary is determined by the first `index!`. A word that is absent from the text staged at that moment remains outside the vocabulary, independently of how many blocks are added later. Stage the corpus to be fitted before the first call to `index!`, or use a [`BaseProfile`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.IndexEngine.BaseProfile).
+An insertion after the first `index!` writes only the data that the new block modifies, so a project can grow without being rebuilt. Under `FitFromCorpus`, however, the vocabulary is determined by the first `index!`. A word that is absent from the texts appended before that call remains outside the vocabulary, independently of how many blocks are added later. Append the corpus to be fitted before the first call to `index!`, or use a [`BaseProfile`](https://sadit.github.io/SimilaritySearchEngine.jl/api/engine.html#SimilaritySearchEngine.IndexEngine.BaseProfile).
 
 ### Filtering Text Results
 
@@ -370,7 +385,7 @@ An insertion after the first `index!` writes only the data that the new block mo
 
 ```julia
 hb2 = open_project(workdir, "frankenstein_bm25")
-with_keywords(record, meta) = !isempty(record.keywords)
+with_keywords(record) = !isempty(record.keywords)
 stats = SearchStats()
 
 ftsearch(hb2, "monster creature fear", 5; filter=with_keywords, candidates=10, stats)
@@ -404,38 +419,38 @@ Some searches are restricted to a group of documents that is known before the qu
 hp = create_project(workdir, "frankenstein_parts", TextDocuments(FitFromCorpus()))
 append_items!(hp, [
     TextItem(it["text"]; doc_id = it["doc_id"],
-             meta = Dict{String,Any}("volume" => i <= 100 ? "first" : "second"))
+             keywords = [i <= 100 ? "volume=first" : "volume=second"])
     for (i, it) in enumerate(items[1:200])
 ])
 index!(hp)
 
-volumes = create_follower(hp, "volume", PartitionFollower(MetaValue("volume")))
-partitions(volumes)   # [(name = "first", items = 100, graph = false), (name = "second", items = 100, graph = false)]
+volumes = create_follower(hp, "volume", PartitionFollower(KeywordField("volume")))
+partitions(volumes)   # [(name = "first", items = 100), (name = "second", items = 100)]
 
 second = open_follower(hp, "volume=second")
 ftsearch(hp, "monster creature fear", 5)       # all 200 paragraphs
 ftsearch(second, "monster creature fear", 5)   # paragraphs 101 to 200
 ```
 
-`create_follower` processes every indexed item of the leader before it returns. The follower is stored next to the leader, in `workdir/frankenstein_parts.followers/volume`. Its name is `frankenstein_parts/volume`, and `open_follower(hp, "volume=second")` returns the partition `second`.
+`KeywordField("volume")` takes the partition of an item from its keywords: the keyword `volume=first` puts the item in the partition `first`. `create_follower` processes every indexed item of the leader before it returns. The follower is stored next to the leader, in `workdir/frankenstein_parts.followers/volume`. Its name is `frankenstein_parts/volume`, and `open_follower(hp, "volume=second")` returns the partition `second`.
 
 A search in a partition reads only the posting lists of that partition, so it evaluates only the documents of that partition. It returns the same identifiers, in the same order and with the same scores, as the global search restricted to the partition. The scores do not change because the follower uses the vocabulary, the scoring statistics and the document vectors of the leader. The profile fixes those values when it is fitted, and documents indexed later do not change them.
 
-The key of an item comes from a *key source*: `MetaValue("volume")` reads a field of `meta`, `Keywords()` the keywords of the item, `DocId()` its `doc_id`, and `Refs()` its refs. An item without a key belongs to no partition, and only the global search finds it. By default a partition is disjoint: an item has at most one key, and an item with several keys raises `PayloadMismatch`. `PartitionFollower(MetaValue("institution"); disjoint=false)` puts an item in each partition it names, for example an author in each institution where they have documents.
+The key of an item comes from a *key source*. `KeywordField("volume")` reads the values `v` of the keywords `volume=v`. `Keywords()` reads every keyword of the item, and `DocId()` its `doc_id`. An item without a key belongs to no partition, and only the search of the leader finds it. By default a partition is disjoint: an item has at most one key, and an item with several keys raises `PayloadMismatch`. `PartitionFollower(KeywordField("institution"); disjoint=false)` puts an item in each partition it names, for example an author in each institution where they have documents.
 
 A follower processes the new items of its leader after each `index!` of the leader, which is when they become searchable:
 
 ```julia
-append_items!(hp, [TextItem(it["text"]; doc_id = it["doc_id"],
-                            meta = Dict{String,Any}("volume" => "third")) for it in items[201:220]])
-follower_status(volumes).lag    # 0: the 20 items are staged, not indexed yet
+append_items!(hp, [TextItem(it["text"]; doc_id = it["doc_id"], keywords = ["volume=third"])
+                   for it in items[201:220]])
+follower_status(volumes).lag    # 0: the 20 items are appended, not indexed yet
 index!(hp)                      # the leader indexes them, and the follower processes them
-partitions(volumes)             # now also (name = "third", items = 20, graph = false)
+partitions(volumes)             # now also (name = "third", items = 20)
 ```
 
-An exact dense project of `Float32` vectors and a sparse project index their items in `append_items!`, so their followers process the new items there. The policy `Manual()` waits for an explicit `sync!(volumes)`. `Periodic(items=1000)` processes the new items when the follower is 1,000 or more items behind its leader. `OnWrite()` is another name of `OnIndex()` since 2026-11-23. `followers(hp)` reports every follower of a project, with its position and whether it is synchronized.
+An exact dense project of `Float32` vectors and a sparse project index their items in `append_items!`, so their followers process the new items there. The policy `Manual()` waits for an explicit `sync!(volumes)`. `Periodic(items=1000)` processes the new items when the follower is 1,000 or more items behind its leader. `followers(hp)` reports every follower of a project, with its position and whether it is synchronized.
 
-A follower of a dense project works in the same way, with `search` in place of `ftsearch`. A partition with fewer than `graph_min` members, 4,096 by default, is searched with an exact scan of its members. A larger one has its own graph over the vectors of the leader, and `calibrate!(open_follower(h, "name=value"))` calibrates it.
+A follower of a dense project works in the same way, with `search` in place of `ftsearch`. A partition of a dense project has no graph: it is searched with an exact scan of its members, which returns the exact answer. A collection that needs a graph has it over all its items, and a search of the project with a `filter` then restricts its results.
 
 Errors are raised, not returned as empty results:
 
@@ -443,9 +458,7 @@ Errors are raised, not returned as empty results:
 - A follower name that the project does not have raises `UnknownFollower`, also a `NotFound`.
 - `append_items!` or `delete_item!` on a follower raises `UnsupportedOperation`. A follower changes only when it processes the items of its leader.
 
-A follower that cannot process an item does not raise in the call of its leader. An example is an item whose `volume` is a number. `index!(hp)` returns, and the leader keeps the item. The follower stays at the item before it, and `follower_status(volumes).error` holds the message until a `sync!` succeeds.
-
-A project can also hold its partitions inside itself, declared with `create_project(...; partitions=PartitionBy("volume"))` or with `declare_partition!(h, "volume")`, and searched with `ftsearch(h, q, k; partition="second")`. That was the only form until 2026-11-22. `migrate_partitions!(h, "volume"; disjoint=true)` moves them to a follower and removes them from the project. The caller chooses `disjoint`, and a project whose field holds lists needs `disjoint=false`.
+A follower that cannot process an item does not raise in the call of its leader. An example is an item with the keywords `volume=first` and `volume=second`, which has two keys for a disjoint follower. `index!(hp)` returns, and the leader keeps the item. The follower stays at the item before it, and `follower_status(volumes).error` holds the message until a `sync!` succeeds.
 
 ## Organizing Items by Keywords
 
@@ -462,7 +475,7 @@ follower_status(characters).stats                       # number of keywords, le
 
 `posting_list` returns the `_id`s of the items that hold one key, in ascending order. With `limit=n` it returns the first `n`. A whole list is copied, so in a large index a caller that needs only part of a frequent key passes `limit`. A text project gives the posting list of a token in the same way, `posting_list(hk, "monster")`, and a sparse project the posting list of a dimension.
 
-`search` ranks the items of the leader by the distance between their keywords and the query, `Dist.Sets.Jaccard()` by default. `t` is the number of query keys that an item must hold: `t=1` takes every item with any of them, and `t=2` here takes only the paragraphs that name both characters. `KeywordFollower(MetaValue("tags"))` indexes a field of `meta` that holds a list of strings in the same way.
+`search` ranks the items of the leader by the distance between their keywords and the query, `Dist.Sets.Jaccard()` by default. `t` is the number of query keys that an item must hold: `t=1` takes every item with any of them, and `t=2` here takes only the paragraphs that name both characters. `KeywordFollower(KeywordField("tag"))` indexes only the values of the keywords `tag=value`, in the same way.
 
 ```julia
 close_project!(hk)
@@ -483,13 +496,13 @@ seen = observe!(hp, IndexedRanges(UnitRange{Int}[]))
 observers(hp)     # [Follower("frankenstein_parts/volume"), IndexedRanges(UnitRange{Int64}[])]
 
 append_items!(hp, [TextItem(it["text"]; doc_id = it["doc_id"]) for it in items[221:230]])
-seen.ranges       # empty: the 10 items are staged
+seen.ranges       # empty: the 10 items are appended, not indexed yet
 index!(hp)
 seen.ranges       # [221:230]
 [it.doc_id for it in fetch_items(hp, collect(only(seen.ranges)))]   # the doc_ids of the 10 items
 ```
 
-`index!` reports one event for the 10 items. A call reports one event, whatever the number of items. The event holds two integers, and an observer reads the items it needs with `fetch_items`. A text project stages its items, so its `append_items!` reports nothing. An exact dense project of `Float32` vectors and a sparse project index their items in `append_items!`, and their `append_items!` reports them.
+`index!` reports one event for the 10 items. A call reports one event, whatever the number of items. The event holds two integers, and an observer reads the records of the items it needs with `fetch_items`. The items of a text project become searchable in `index!`, so its `append_items!` reports nothing. An exact dense project of `Float32` vectors and a sparse project index their items in `append_items!`, and their `append_items!` reports them.
 
 `on_event` runs in the task that called `index!`, after the items are saved, in the order of `observers(hp)`. The follower `volume` therefore processed the 10 items before `seen` received the event. The 10 items have no `volume`, so they belong to no partition.
 
@@ -506,7 +519,7 @@ close_project!(hp)
 
 ## What the Vocabulary Does Not Cover
 
-A text project fits its vocabulary once, from the documents staged when `index!` first ran.
+A text project fits its vocabulary once, from the documents appended before `index!` first ran.
 A word that vocabulary does not contain cannot be searched for: it is dropped when a query is
 encoded, and dropped again when a document that contains it is indexed. `vocabulary_report`
 measures how much of that is happening:
@@ -522,22 +535,25 @@ report["query_oov_rate"]     # of the tokens they carried, the fraction it did n
 The query counters are accumulated as queries arrive, at the cost of tokenizing each query
 string, and they are stored in the project: closing and reopening it does not reset them.
 
-The second reading costs a pass over the project and is asked for explicitly:
+The second reading measures documents. The project keeps no text, so the caller gives the texts to measure, all of them or a sample:
 
 ```julia
-scanned = vocabulary_report(hb; scan=true)
-scanned["live_oov_rate"]     # of the tokens in the stored documents, the fraction missing
+measured = vocabulary_report(hb; texts = [it["text"] for it in items[201:400]])
+measured["texts_measured"]   # 200
+measured["texts_oov_rate"]   # 0.10: of the tokens of these paragraphs, the fraction missing
 close_project!(hb)
 ```
+
+The project was fitted on the paragraphs 1 to 200. The paragraphs 201 to 400 are new to it, and one token in ten of them is not in its vocabulary. The same call over the paragraphs 1 to 200 gives 0.
 
 The two answer different questions, and the difference decides what to do:
 
 - A high rate **over the queries** says people are asking for words this project does not
-  index. If those words are not in the documents either, no rebuild helps: the corpus does
-  not contain what is being asked for.
-- A high rate **over the documents** says the project stores words its vocabulary does not
-  have, which happens to any project that keeps growing after its first `index!`. That is
-  what `rebuild` corrects, by refitting the vocabulary over the documents that are there now.
+  index. If those words are not in the documents either, a new vocabulary does not help: the
+  corpus does not contain what is being asked for.
+- A high rate **over the documents** says the documents have words that the vocabulary does not
+  have. This happens to any project that keeps growing after its first `index!`. To correct it,
+  create a project and append the documents again, so that the vocabulary is fitted over them.
 
 ## Configuring Linguistic Models (`AbstractTextModelSpec`)
 
@@ -545,7 +561,7 @@ A text project requires an explicit linguistic model. It is the first argument o
 
 ### 1. `DefaultProfile`
 
-Loads a published language profile, for example Spanish or English, and refits its vocabulary statistics against the staged corpus during the first call to `index!`. This is the recommended option when a profile for the language is installed:
+Loads a published language profile, for example Spanish or English, and refits its vocabulary statistics against the appended documents during the first call to `index!`. This is the recommended option when a profile for the language is installed:
 
 ```julia
 hes = create_project(workdir, "news_es", TextDocuments(DefaultProfile(:es)))
@@ -565,7 +581,7 @@ The profiles are installed under `~/.textsearch/profiles`. TextSearch 1.2 reads 
 
 ### 2. `FitFromCorpus`
 
-Fits a `TextProfile` directly from the staged corpus without an external reference profile:
+Fits a `TextProfile` directly from the appended documents, at the first call to `index!`, without an external reference profile:
 
 ```julia
 using TextSearch: NormalizationConfig
@@ -582,7 +598,7 @@ The number of documents used for fitting is limited by `max_documents`, whose de
 Creates a text project from a `TextProfile` that was computed earlier and read from disk:
 
 ```julia
-hp = create_project(workdir, "wiki_base", TextDocuments(BaseProfile(load_profile("wiki-es.zip"))))
+hw = create_project(workdir, "wiki_base", TextDocuments(BaseProfile(load_profile("wiki-es.zip"))))
 ```
 
 ---
@@ -665,7 +681,7 @@ Computes the $k$ nearest neighbors for every indexed element:
 
 ```julia
 neighbors = allknn(h2; k=5)
-first(neighbors)  # Returns (id=1, neighbors=[...], dists=[...])
+first(neighbors)  # a KnnRow: _id, neighbors and dists
 ```
 
 ### 2. Center Selection: `fft`
@@ -712,18 +728,21 @@ end
 
 ---
 
-## Metadata Retrieval: `fetch_items` and `exists`
+## Retrieval by Identifier: `fetch_items` and `exists`
 
-To retrieve stored records by internal `_id` or external `doc_id`:
+To retrieve the stored record of an item by internal `_id` or external `doc_id`:
 
 ```julia
-# Retrieve full stored record including payload
+# Retrieve the stored record and the payload
 items_fetched = fetch_items(h2, ["frankenstein_2"])
 it = only(items_fetched)
+it._id            # 2
 it.doc_id         # "frankenstein_2"
-it.keywords       # Keywords, stored as metadata
-it.meta           # Free-form metadata dictionary
-it.payload        # Stored vector or text
+it.keywords       # ["length=short"]
+it.payload        # the stored vector; `nothing` for an item of a text project
+
+# The rest of the document is in the structure of the program
+paragraphs[it.doc_id]["text"]
 
 # Check record existence and deletion status
 exists(h2, [1, "frankenstein_2", "non_existent_id"])
@@ -751,7 +770,7 @@ catch e
         index!(h2)
         searchbatch(h2, queries, 10)
     elseif e isa ConflictingState
-        rethrow()          # some other state problem: not trained, empty, no index
+        rethrow()          # some other state problem: not trained, empty, closed
     else
         rethrow()
     end
@@ -765,8 +784,8 @@ The categories, and when each one appears:
 | :--- | :--- | :--- |
 | `InvalidRequest` | the call cannot be honoured as written | a `DenseItem` appended to a text project, a query or an item of the wrong dimension, `dimension` on a dense project |
 | `NotFound` | something the call named does not exist | `DefaultProfile(:es)` with no profile installed |
-| `ConflictingState` | the project is not in a state that can serve the request | whole-dataset operations against a staged backlog, `ftsearch` before the first `index!`, a handle used after `close_project!` |
-| `StorageFailure` | stored data this version cannot interpret | a project written by a newer layout |
+| `ConflictingState` | the project is not in a state that can serve the request | whole-dataset operations while items are appended and not indexed, `delete_item!` of a text item that is not indexed yet, `ftexplain` before the first `index!`, a handle used after `close_project!` |
+| `StorageFailure` | stored data this version cannot interpret | a project written by an earlier version of the engine, which `open_project` refuses with `CorruptedStorage` |
 
 A test against a category matches every concrete type under it. Code written this way continues to work when a new `EngineError` is added under `ConflictingState`. A test against a concrete type (`PendingBacklog`, `WrongDimension`, `InvalidOption`) is appropriate when the distinction is required; those types carry the corresponding values: the counts, the expected dimension, and the rejected keyword.
 
@@ -776,10 +795,10 @@ A test against a category matches every concrete type under it. Code written thi
 
 This tutorial covered the following operations:
 1. Creation of a project from a specification of its payload and its index.
-2. Insertion with `append_items!` and construction of the graph or the vocabulary with `index!`.
-3. Nearest-neighbor queries with metadata filtering, an explicit number of candidates, and deleted records.
-4. A declared schema for `meta`, which states what a field holds and how a filter compares it.
-5. Batch queries, with metadata (`search`) or without it (`searchbatch`).
+2. Insertion with `append_items!` and construction of the graph or the vocabulary with `index!`, which is also the call that saves the items of a text project.
+3. Items as rows: the engine keeps `doc_id`, `keywords` and what is indexed, and the program keeps its documents and reads them by `doc_id`.
+4. Nearest-neighbor queries with a filter over the record of each candidate, an explicit number of candidates, and deleted records.
+5. Batch queries, with the `doc_id` of each result (`search`) or without it (`searchbatch`).
 6. Calibration of the search parameters (`calibrate!`) for a target recall, and measurement of the cost of a query.
 7. Operations over the entire dataset, executed in the calling process.
 8. Retrieval by external identifier, and compaction of the storage when the project is closed.

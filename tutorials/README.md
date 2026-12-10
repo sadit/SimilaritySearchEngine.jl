@@ -36,9 +36,19 @@ julia --project=tutorials tutorials/prepare.jl --force
 
 1. **`corpora`**: Downloads raw texts and segments documents into paragraph-delimited JSONL files under `data/`.
 2. **`profiles`**: Executes `textsearch fit` to construct `TextProfile` models with LSI embeddings and query-expansion networks under `profiles/`.
-3. **`projects`**: Indexes paragraph corpora into persistent `SimilaritySearchEngine` project databases under `projects/`.
+3. **`projects`**: Indexes paragraph corpora into persistent `SimilaritySearchEngine` project databases under `projects/`. A project holds the index of its corpus and the `doc_id` of each paragraph. It does not hold the text or the other fields of a paragraph: the tutorial page reads them from the JSONL files under `data/`, by the `doc_id` of each result.
 
 Each stage caches intermediate artifacts to disk, allowing interrupted runs to resume without re-downloading or re-fitting data.
+
+A project built by an earlier version of the engine is not opened by this version: `open_project` raises `CorruptedStorage`. Build the projects again from the corpora and the profiles that are on disk:
+
+```sh
+julia -t 8 --project=tutorials tutorials/prepare.jl projects --force
+```
+
+A text project holds the appended paragraphs in memory until `index!` writes them. A run of the `projects` stage that stops before it finishes a project leaves that project without items, so build it again with `--force`.
+
+The script writes the counts and the times of each stage to `data/manifest.json`. An entry with times also has the date of the measurement, and the entry of a project has the number of threads and the versions of the packages. The tutorial page prints them.
 
 ---
 

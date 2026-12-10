@@ -1,6 +1,6 @@
 {
   "name": "similarity-search-client",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "A client of the HTTP API of similarity-search-serve, the server of SimilaritySearchEngine.jl.",
   "license": "MIT",
   "author": "Eric S. Tellez <donsadit@gmail.com>",

@@ -86,7 +86,7 @@ quantized_distance(d) =
 """
     enable_quantization!(engine::AbstractSearchEngine, spec::Union{Quantized,Sketched}, distance) -> DenseEngine
 
-Returns `engine` as an engine that stores codes: a quantized or a sketched engine. `engine` must be empty and have no partitions yet, and
+Returns `engine` as an engine that stores codes: a quantized or a sketched engine. `engine` must be empty, and
 `distance` is the distance it was created with.
 
 An exact engine is rebuilt around an `ExactBackend` whose type names the index type without its

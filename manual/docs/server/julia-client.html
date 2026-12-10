@@ -257,6 +257,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <p>The functions have the names, the arguments and the result types of the engine’s functions. A script written for the engine runs against a remote server when it opens its project with a <code>Connection</code> instead of a directory. Section 3 lists the differences.</p>
 <section id="installation" class="level2">
 <h2 class="anchored" data-anchor-id="installation">1. Installation</h2>
+<p>The version of the package is 0.2.0 since 2026-12-09. It follows the server 0.3.0, and its functions and types changed with it: this page says “until version 0.3.0” of the server for each change. The version before it, 0.1.0, is the client of the server 0.2.</p>
 <p>The package is not registered. Add it from a copy of this repository, or from the repository URL with its subdirectory:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">Pkg</span></span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="bu">Pkg</span>.<span class="fu">develop</span>(path<span class="op">=</span><span class="st">"server/julia"</span>)</span>
@@ -267,25 +268,25 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <h2 class="anchored" data-anchor-id="use">2. Use</h2>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="im">using</span> <span class="bu">SimilaritySearchClient</span></span>
 <span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>conn <span class="op">=</span> <span class="fu">Connection</span>(<span class="st">"http://127.0.0.1:8080"</span>)             <span class="co"># token="..." if the server requires one</span></span>
-<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>h <span class="op">=</span> <span class="fu">create_project</span>(conn, <span class="st">"papers"</span>; index_type<span class="op">=</span><span class="st">"searchgraph"</span>, partition_by<span class="op">=</span><span class="st">"repo"</span>)</span>
-<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="fu">append_items!</span>(h, [<span class="fu">DenseItem</span>(v; doc_id<span class="op">=</span><span class="st">"p</span><span class="sc">$</span>i<span class="st">"</span>, meta<span class="op">=</span><span class="fu">Dict</span>(<span class="st">"repo"</span> <span class="op">=&gt;</span> r))</span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a>conn <span class="op">=</span> <span class="fu">Connection</span>(<span class="st">"http://127.0.0.1:8080"</span>)             <span class="co"># the server has no authentication</span></span>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a>h <span class="op">=</span> <span class="fu">create_project</span>(conn, <span class="st">"papers"</span>; index_type<span class="op">=</span><span class="st">"searchgraph"</span>)</span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="fu">append_items!</span>(h, [<span class="fu">DenseItem</span>(v; doc_id<span class="op">=</span><span class="st">"p</span><span class="sc">$</span>i<span class="st">"</span>, keywords<span class="op">=</span>[<span class="st">"repo=</span><span class="sc">$</span>r<span class="st">"</span>])</span>
 <span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>                  for (i, (v, r)) <span class="kw">in</span> <span class="fu">enumerate</span>(<span class="fu">zip</span>(vectors, repos))])</span>
 <span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(h, q, <span class="fl">10</span>)                                       <span class="co"># Vector{SearchResult}</span></span>
-<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(h, q, <span class="fl">10</span>; partition<span class="op">=</span><span class="st">"repo-a"</span>)                   <span class="co"># one partition</span></span>
-<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(h, q, <span class="fl">10</span>; filter<span class="op">=</span><span class="fu">Dict</span>(<span class="st">"year"</span> <span class="op">=&gt;</span> <span class="fu">Dict</span>(<span class="st">"gte"</span> <span class="op">=&gt;</span> <span class="fl">2020</span>)))</span>
-<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(h, queries, <span class="fl">10</span>)                                 <span class="co"># one inner vector per query</span></span>
-<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a><span class="fu">fetch_items</span>(h, [<span class="st">"p1"</span>, <span class="st">"p2"</span>])                           <span class="co"># Vector{StoredItem}</span></span>
-<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a><span class="fu">exists</span>(h, [<span class="st">"p1"</span>, <span class="fl">3</span>])                                   <span class="co"># Vector{ExistsResult}</span></span>
-<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a><span class="fu">delete_item!</span>(h, <span class="fl">3</span>)</span>
-<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a><span class="fu">calibrate!</span>(h; levels<span class="op">=</span><span class="fl">0.9</span>)                              <span class="co"># Vector{CalibrationLevel}, one element</span></span>
-<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a><span class="fu">partitions</span>(h)                                          <span class="co"># (name, items, graph) per partition</span></span>
-<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>t <span class="op">=</span> <span class="fu">create_project</span>(conn, <span class="st">"papers_text"</span>; index_type<span class="op">=</span><span class="st">"bm25_invfile"</span>)</span>
-<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a><span class="fu">append_items!</span>(t, [<span class="fu">TextItem</span>(s; doc_id<span class="op">=</span><span class="st">"p</span><span class="sc">$</span>i<span class="st">"</span>) for (i, s) <span class="kw">in</span> <span class="fu">enumerate</span>(texts)])</span>
-<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a><span class="fu">ftsearch</span>(t, <span class="st">"redes neuronales"</span>, <span class="fl">5</span>)</span>
-<span id="cb2-21"><a href="#cb2-21" aria-hidden="true" tabindex="-1"></a><span class="fu">hybrid_search</span>(h, t; vector<span class="op">=</span>q, text<span class="op">=</span><span class="st">"redes neuronales"</span>, k<span class="op">=</span><span class="fl">5</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(h, q, <span class="fl">10</span>; filter<span class="op">=</span><span class="fu">Dict</span>(<span class="st">"keywords"</span> <span class="op">=&gt;</span> <span class="st">"repo=repo-a"</span>))</span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(h, queries, <span class="fl">10</span>)                                 <span class="co"># one inner vector per query</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a><span class="fu">fetch_items</span>(h, [<span class="st">"p1"</span>, <span class="st">"p2"</span>])                           <span class="co"># Vector{StoredItem}, with the vectors</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a><span class="fu">exists</span>(h, [<span class="st">"p1"</span>, <span class="fl">3</span>])                                   <span class="co"># Vector{ExistsResult}</span></span>
+<span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a><span class="fu">delete_item!</span>(h, <span class="fl">3</span>)</span>
+<span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a><span class="fu">calibrate!</span>(h; levels<span class="op">=</span><span class="fl">0.9</span>)                              <span class="co"># Vector{CalibrationLevel}, one element</span></span>
+<span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-16"><a href="#cb2-16" aria-hidden="true" tabindex="-1"></a>t <span class="op">=</span> <span class="fu">create_project</span>(conn, <span class="st">"papers_text"</span>; index_type<span class="op">=</span><span class="st">"bm25_invfile"</span>)</span>
+<span id="cb2-17"><a href="#cb2-17" aria-hidden="true" tabindex="-1"></a><span class="fu">append_items!</span>(t, [<span class="fu">TextItem</span>(s; doc_id<span class="op">=</span><span class="st">"p</span><span class="sc">$</span>i<span class="st">"</span>) for (i, s) <span class="kw">in</span> <span class="fu">enumerate</span>(texts)])</span>
+<span id="cb2-18"><a href="#cb2-18" aria-hidden="true" tabindex="-1"></a>hits <span class="op">=</span> <span class="fu">ftsearch</span>(t, <span class="st">"redes neuronales"</span>, <span class="fl">5</span>)</span>
+<span id="cb2-19"><a href="#cb2-19" aria-hidden="true" tabindex="-1"></a>[texts[<span class="fu">parse</span>(<span class="dt">Int</span>, r.doc_id[<span class="fl">2</span><span class="op">:</span><span class="kw">end</span>])] for r <span class="kw">in</span> hits]     <span class="co"># the application keeps the texts</span></span>
+<span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a><span class="fu">hybrid_search</span>(h, t; vector<span class="op">=</span>q, text<span class="op">=</span><span class="st">"redes neuronales"</span>, k<span class="op">=</span><span class="fl">5</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>An item has what is indexed, a <code>doc_id</code> and <code>keywords</code>, as in the engine. The client sends these fields and no other. The server ignores no field of a request: <code>submit_job(conn, kind; params...)</code> sends the parameters that it receives, and a parameter that the kind of job does not take raises <code>InvalidOption</code>. The application keeps the other fields of a document in its own storage, and it reads them with the <code>doc_id</code> of a result. A value that a filter or a partition needs goes in <code>keywords</code>, as <code>repo=repo-a</code>. Section 7 shows how to search the items of one value with a partition follower. A text dataset keeps the index of its texts, and not the texts: the application keeps them, and reads them with the <code>doc_id</code> of a result, as the last line of the text dataset above does. Until version 0.3.0, on 2026-12-09, an item had <code>meta</code> and <code>refs</code>, and a dataset had <code>meta_schema</code> and <code>partition_by</code>. The functions <code>meta_schema</code>, <code>partition_field</code>, <code>partition_graph_min</code>, <code>partitions</code> of a dataset and <code>migrate_partitions!</code> were removed with them.</p>
 <p><code>open_project(conn, "papers")</code> returns the handle of a dataset that already exists. <code>list_projects(conn)</code> returns the ids of the datasets of the server. <code>project_info(h)</code> returns the descriptor of a dataset. <code>delete_project!(h)</code> deletes a dataset.</p>
 <p>The index types are <code>searchgraph</code>, <code>exhaustive_search</code>, <code>parallel_exhaustive_search</code>, <code>bm25_invfile</code>, <code>invfile</code> and <code>sparse_invfile</code>. Section 3 of the <a href="../server/manual.html">server manual</a> describes them. A keyword of <code>create_project</code> that is <code>nothing</code> is not sent, and the server applies its own default.</p>
 <p><code>storage</code> selects how a dense dataset stores its vectors. It is a <code>Dict</code> or a <code>NamedTuple</code> with the fields of the <code>storage</code> object of the server, which “Storage of Dense Vectors” in the <a href="../server/manual.html">server manual</a> describes. The client sends it without changes. <code>project_info(h)</code> reports the storage with every field, and its encoder:</p>
@@ -318,8 +319,8 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 <tr class="even">
 <td style="text-align: left;"><code>search</code>, <code>ftsearch</code></td>
-<td style="text-align: left;"><code>filter</code> is a <code>(record, meta) -&gt; Bool</code> function</td>
-<td style="text-align: left;"><code>filter</code> is a filter object of the server, such as <code>Dict("year" =&gt; Dict("gte" =&gt; 2020))</code></td>
+<td style="text-align: left;"><code>filter</code> is a <code>record -&gt; Bool</code> function</td>
+<td style="text-align: left;"><code>filter</code> is a filter object of the server over <code>_id</code>, <code>doc_id</code> and <code>keywords</code>, such as <code>Dict("keywords" =&gt; "repo=repo-a")</code></td>
 </tr>
 <tr class="odd">
 <td style="text-align: left;"><code>search</code>, <code>ftsearch</code></td>
@@ -347,9 +348,9 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <td style="text-align: left;">a string</td>
 </tr>
 <tr class="even">
-<td style="text-align: left;"><code>fetch_items</code></td>
-<td style="text-align: left;"><code>payload</code> is the vector or the text</td>
-<td style="text-align: left;"><code>payload</code> is <code>nothing</code></td>
+<td style="text-align: left;"><code>vocabulary_report</code></td>
+<td style="text-align: left;"><code>texts</code> measures the texts that the caller gives</td>
+<td style="text-align: left;">no keyword; the report has the counters of the queries</td>
 </tr>
 <tr class="odd">
 <td style="text-align: left;"><code>calibrate!</code></td>
@@ -378,13 +379,15 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 </tbody>
 </table>
-<p>A filtered search on the server reads <code>max(5k, k+20)</code> candidates before it applies the filter, so a result can have fewer than <code>k</code> items.</p>
+<p>A filtered search on the server reads <code>max(5k, k+20)</code> candidates before it applies the filter, so a result can have fewer than <code>k</code> items. “Filters” in the <a href="../server/manual.html#filters">server manual</a> lists the conditions of a filter object. A condition on a field that an item does not have raises <code>InvalidOption</code>.</p>
+<p><code>fetch_items</code> returns <code>StoredItem</code>s with the fields of the engine: <code>_id</code>, <code>doc_id</code>, <code>keywords</code> and <code>payload</code>. <code>payload</code> is the vector that was indexed. It is <code>nothing</code> for a dataset that does not keep it: a text dataset, and a quantized or sketched dataset without <code>keep_vectors</code>. Until version 0.3.0 the server did not send it.</p>
+<p><code>vocabulary_report(t)</code> takes no keywords. Until version 0.3.0 it took <code>scan</code> and <code>sample</code>, which read the documents that a text dataset stored. The engine’s keyword <code>texts</code> does not exist in the client, because the server has no route that takes texts.</p>
 </section>
 <section id="errors" class="level2">
 <h2 class="anchored" data-anchor-id="errors">4. Errors</h2>
 <p>The client raises the error types of the engine, with the same names and the same four categories: <code>InvalidRequest</code>, <code>NotFound</code>, <code>ConflictingState</code> and <code>StorageFailure</code>. A script that catches <code>NotFound</code> works the same against an embedded project and against a remote one.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span></span>
-<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    <span class="fu">search</span>(h, q, <span class="fl">10</span>; partition<span class="op">=</span><span class="st">"repo-x"</span>)</span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>    <span class="fu">search</span>(<span class="fu">open_follower</span>(h, <span class="st">"by_repo=repo-x"</span>), q, <span class="fl">10</span>)</span>
 <span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a><span class="cf">catch</span> <span class="cn">e</span></span>
 <span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>    <span class="cn">e</span> isa UnknownPartition <span class="op">||</span> <span class="fu">rethrow</span>()</span>
 <span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="cn">e</span>.msg)                <span class="co"># the message lists the closest partition names</span></span>
@@ -420,22 +423,18 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <td style="text-align: left;"><code>ConflictingState</code></td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">401, 403</td>
-<td style="text-align: left;"><code>Unauthenticated</code>, <code>Forbidden</code></td>
-<td style="text-align: left;"><code>AccessDenied</code></td>
-</tr>
-<tr class="odd">
 <td style="text-align: left;">500</td>
 <td style="text-align: left;"><code>ServerFailure</code></td>
 <td style="text-align: left;">none</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;">other</td>
 <td style="text-align: left;"><code>UnexpectedResponse</code></td>
 <td style="text-align: left;">none</td>
 </tr>
 </tbody>
 </table>
+<p>The server has no authentication, so it answers no <code>401</code> and no <code>403</code>. Such a status comes from an application or a proxy in front of the server, and it raises <code>UnexpectedResponse</code>. Until version 0.2.0 of the client, <code>Connection</code> took a <code>token</code>, and the client had the types <code>AccessDenied</code>, <code>Unauthenticated</code> and <code>Forbidden</code>.</p>
 <p>All of them are subtypes of <code>RemoteError</code>. A connection that fails, for example because no server listens on the address, raises the exception of HTTP.jl.</p>
 <p>The server’s test suite checks that the client has a type for every error type of the engine, in the same category. A new error type in the engine makes that test fail until the client has it.</p>
 </section>
@@ -451,7 +450,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <span id="cb5-7"><a href="#cb5-7" aria-hidden="true" tabindex="-1"></a>t2 <span class="op">=</span> <span class="pp">@async</span> <span class="fu">allknn</span>(h2; k<span class="op">=</span><span class="fl">16</span>)</span>
 <span id="cb5-8"><a href="#cb5-8" aria-hidden="true" tabindex="-1"></a>rows1, rows2 <span class="op">=</span> <span class="fu">fetch</span>(t1), <span class="fu">fetch</span>(t2)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>A job that fails raises <code>JobFailed</code>. Its <code>exit_code</code> is the exit status of the job’s process, and its <code>category</code> is the engine error category that this status names: <code>2</code> is <code>InvalidRequest</code>, <code>4</code> is <code>NotFound</code>, <code>5</code> is <code>ConflictingState</code> and <code>70</code> is <code>StorageFailure</code>. Other statuses have no category; <code>1</code> is a dataset directory that does not exist. For example, <code>fft</code> on a text dataset fails with <code>exit_code == 2</code> and <code>category === InvalidRequest</code>. The message of the engine error stays in the output of the process on the server.</p>
-<p><code>dump_project(h)</code> writes a copy of the dataset to a bundle directory on the server, and <code>load_project(conn, bundle_dir, "copy")</code> creates a dataset from it and loads it. The bundle is not sent over HTTP: <code>bundle_dir</code> is a path on the server’s file system. <code>load_project</code> needs the <code>admin</code> permission.</p>
+<p><code>dump_project(h)</code> writes a copy of the dataset to a bundle directory on the server, and <code>load_project(conn, bundle_dir, "copy")</code> creates a dataset from it and loads it. The bundle is not sent over HTTP: <code>bundle_dir</code> is a path on the server’s file system.</p>
 <p>The functions that work with any job are these:</p>
 <table class="caption-top table">
 <colgroup>
@@ -487,7 +486,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 <tr class="even">
 <td style="text-align: left;"><code>cancel_job!</code>, <code>kill_job!</code>, <code>block_job!</code>, <code>resume_job!</code></td>
-<td style="text-align: left;">the control routes; they need the <code>admin</code> permission</td>
+<td style="text-align: left;">the control routes; a job has no owner, so any caller controls any job</td>
 </tr>
 </tbody>
 </table>
@@ -500,26 +499,24 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <section id="followers" class="level2">
 <h2 class="anchored" data-anchor-id="followers">7. Followers</h2>
 <p>A follower of a dataset reads the items of the dataset and organizes them by keys. A partition follower restricts a search to the items of one key. A keyword follower indexes the keys of each item in an inverted file. The <a href="../architecture.html#leader-and-follower-datasets">architecture page</a> describes both kinds. The client has the functions of the engine for them:</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>f <span class="op">=</span> <span class="fu">create_follower</span>(h, <span class="st">"by_repo"</span>; kind<span class="op">=</span><span class="st">"partition"</span>, source<span class="op">=</span><span class="st">"meta:repo"</span>, disjoint<span class="op">=</span><span class="cn">false</span>)</span>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb6"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb6-1"><a href="#cb6-1" aria-hidden="true" tabindex="-1"></a>f <span class="op">=</span> <span class="fu">create_follower</span>(h, <span class="st">"by_repo"</span>; kind<span class="op">=</span><span class="st">"partition"</span>, source<span class="op">=</span><span class="st">"keyword_field:repo"</span>, disjoint<span class="op">=</span><span class="cn">false</span>)</span>
 <span id="cb6-2"><a href="#cb6-2" aria-hidden="true" tabindex="-1"></a>kw <span class="op">=</span> <span class="fu">create_follower</span>(t, <span class="st">"kw"</span>; kind<span class="op">=</span><span class="st">"keyword"</span>, source<span class="op">=</span><span class="st">"keywords"</span>, policy<span class="op">=</span><span class="st">"manual"</span>)</span>
 <span id="cb6-3"><a href="#cb6-3" aria-hidden="true" tabindex="-1"></a></span>
 <span id="cb6-4"><a href="#cb6-4" aria-hidden="true" tabindex="-1"></a>v <span class="op">=</span> <span class="fu">open_follower</span>(h, <span class="st">"by_repo=unicach"</span>)          <span class="co"># RemoteFollowerView</span></span>
-<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(v, q, <span class="fl">10</span>)                                 <span class="co"># one partition of a dense dataset</span></span>
+<span id="cb6-5"><a href="#cb6-5" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(v, q, <span class="fl">10</span>)                                 <span class="co"># one partition of a dense dataset, an exact scan</span></span>
 <span id="cb6-6"><a href="#cb6-6" aria-hidden="true" tabindex="-1"></a><span class="fu">ftsearch</span>(<span class="fu">open_follower</span>(t, <span class="st">"by_repo=unicach"</span>), <span class="st">"redes neuronales"</span>, <span class="fl">10</span>)  <span class="co"># a text dataset</span></span>
-<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a><span class="fu">calibrate!</span>(v; levels<span class="op">=</span><span class="fl">0.9</span>)                        <span class="co"># the graph of the partition</span></span>
-<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a><span class="fu">partitions</span>(f)                                    <span class="co"># (name, items, graph) per partition</span></span>
-<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(kw, [<span class="st">"Elizabeth"</span>, <span class="st">"Geneva"</span>], <span class="fl">10</span>; t<span class="op">=</span><span class="fl">1</span>)     <span class="co"># items ranked by their keys</span></span>
-<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a><span class="fu">posting_list</span>(kw, <span class="st">"Elizabeth"</span>; limit<span class="op">=</span><span class="fl">100</span>)         <span class="co"># Vector{Int32}, in ascending order</span></span>
-<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a><span class="fu">posting_list</span>(t, <span class="st">"monster"</span>)                       <span class="co"># a token of a text dataset</span></span>
-<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb6-14"><a href="#cb6-14" aria-hidden="true" tabindex="-1"></a><span class="fu">followers</span>(h)                                     <span class="co"># Vector{FollowerStatus}</span></span>
-<span id="cb6-15"><a href="#cb6-15" aria-hidden="true" tabindex="-1"></a><span class="fu">follower_status</span>(kw).lag                          <span class="co"># items not processed yet</span></span>
-<span id="cb6-16"><a href="#cb6-16" aria-hidden="true" tabindex="-1"></a><span class="fu">sync!</span>(kw)                                        <span class="co"># processes them; returns their number</span></span>
-<span id="cb6-17"><a href="#cb6-17" aria-hidden="true" tabindex="-1"></a><span class="fu">rebuild_follower!</span>(t, <span class="st">"kw"</span>)</span>
-<span id="cb6-18"><a href="#cb6-18" aria-hidden="true" tabindex="-1"></a><span class="fu">delete_follower!</span>(t, <span class="st">"kw"</span>)</span>
-<span id="cb6-19"><a href="#cb6-19" aria-hidden="true" tabindex="-1"></a><span class="fu">migrate_partitions!</span>(h, <span class="st">"repo"</span>; disjoint<span class="op">=</span><span class="cn">true</span>)    <span class="co"># the partitions of partition_by, to a follower</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p><code>create_follower</code>, <code>rebuild_follower!</code>, <code>delete_follower!</code> and <code>migrate_partitions!</code> need the <code>admin</code> permission. <code>sync!</code> and <code>calibrate!</code> need the <code>write</code> permission.</p>
+<span id="cb6-7"><a href="#cb6-7" aria-hidden="true" tabindex="-1"></a><span class="fu">partitions</span>(f)                                    <span class="co"># (name, items) per partition</span></span>
+<span id="cb6-8"><a href="#cb6-8" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb6-9"><a href="#cb6-9" aria-hidden="true" tabindex="-1"></a><span class="fu">search</span>(kw, [<span class="st">"Elizabeth"</span>, <span class="st">"Geneva"</span>], <span class="fl">10</span>; t<span class="op">=</span><span class="fl">1</span>)     <span class="co"># items ranked by their keys</span></span>
+<span id="cb6-10"><a href="#cb6-10" aria-hidden="true" tabindex="-1"></a><span class="fu">posting_list</span>(kw, <span class="st">"Elizabeth"</span>; limit<span class="op">=</span><span class="fl">100</span>)         <span class="co"># Vector{Int32}, in ascending order</span></span>
+<span id="cb6-11"><a href="#cb6-11" aria-hidden="true" tabindex="-1"></a><span class="fu">posting_list</span>(t, <span class="st">"monster"</span>)                       <span class="co"># a token of a text dataset</span></span>
+<span id="cb6-12"><a href="#cb6-12" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb6-13"><a href="#cb6-13" aria-hidden="true" tabindex="-1"></a><span class="fu">followers</span>(h)                                     <span class="co"># Vector{FollowerStatus}</span></span>
+<span id="cb6-14"><a href="#cb6-14" aria-hidden="true" tabindex="-1"></a><span class="fu">follower_status</span>(kw).lag                          <span class="co"># items not processed yet</span></span>
+<span id="cb6-15"><a href="#cb6-15" aria-hidden="true" tabindex="-1"></a><span class="fu">sync!</span>(kw)                                        <span class="co"># processes them; returns their number</span></span>
+<span id="cb6-16"><a href="#cb6-16" aria-hidden="true" tabindex="-1"></a><span class="fu">rebuild_follower!</span>(t, <span class="st">"kw"</span>)</span>
+<span id="cb6-17"><a href="#cb6-17" aria-hidden="true" tabindex="-1"></a><span class="fu">delete_follower!</span>(t, <span class="st">"kw"</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>The source <code>keyword_field:repo</code> is the engine’s <code>KeywordField("repo")</code>: the keys of an item are the values <code>v</code> of its keywords <code>repo=v</code>. The other sources are <code>keywords</code> and <code>doc_id</code>. A partition has no graph: the server searches it with an exact scan of its members, so <code>calibrate!</code> of a view and the keyword <code>minrecall</code> of its <code>search</code> were removed in version 0.3.0.</p>
 <p><code>posting_list</code> of a frequent key in a large dataset can return most of the items of the dataset in one response. Pass <code>limit</code> when only some of them are needed.</p>
 <p>The differences with the engine are these:</p>
 <table class="caption-top table">
@@ -538,8 +535,8 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <tbody>
 <tr class="odd">
 <td style="text-align: left;"><code>create_follower</code></td>
-<td style="text-align: left;">a spec, such as <code>PartitionFollower(MetaValue("repo"); disjoint=false)</code></td>
-<td style="text-align: left;">the names of the HTTP API: <code>kind="partition", source="meta:repo", disjoint=false</code></td>
+<td style="text-align: left;">a spec, such as <code>PartitionFollower(KeywordField("repo"); disjoint=false)</code></td>
+<td style="text-align: left;">the names of the HTTP API: <code>kind="partition", source="keyword_field:repo", disjoint=false</code></td>
 </tr>
 <tr class="even">
 <td style="text-align: left;"><code>open_follower(h, "name=value")</code></td>
@@ -548,8 +545,8 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 <tr class="odd">
 <td style="text-align: left;"><code>search</code> of a view</td>
-<td style="text-align: left;">a filter function, <code>minrecall</code>, <code>candidates</code>, <code>stats</code></td>
-<td style="text-align: left;">a filter object and <code>minrecall</code></td>
+<td style="text-align: left;">a filter function, <code>candidates</code>, <code>stats</code></td>
+<td style="text-align: left;">a filter object</td>
 </tr>
 <tr class="even">
 <td style="text-align: left;"><code>FollowerStatus</code></td>
@@ -583,13 +580,13 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <section id="what-the-client-does-not-cover-yet" class="level2">
 <h2 class="anchored" data-anchor-id="what-the-client-does-not-cover-yet">8. What the Client Does Not Cover Yet</h2>
 <ul>
-<li>The administration routes: tokens, unloading and reloading a dataset, and the operation log. The Python client in <code>server/python/</code> covers them.</li>
+<li>The administration routes: unloading and reloading a dataset, and the operation log. The Python client in <code>server/python/</code> covers them.</li>
 <li>The jobs <code>searchbatch</code>, <code>closestpair</code> and <code>build</code> have no function of their own. The server accepts them with an explicit command line, which <code>submit_job(conn, kind; command=[...])</code> sends.</li>
 </ul>
 </section>
 <section id="tests" class="level2">
 <h2 class="anchored" data-anchor-id="tests">9. Tests</h2>
-<p>The package’s own tests need no server: they check the error mapping, the shape of the items sent, and the options checked before a request. The tests against a server are part of the full level of the server’s suite (<code>server/test/api/test_17_julia_client.jl</code>), which starts one.</p>
+<p>The package’s own tests need no server: they check the error mapping, the shape of the items sent and of the items fetched, and the options checked before a request. The tests against a server are part of the full level of the server’s suite (<code>server/test/api/test_17_julia_client.jl</code>), which starts one.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb8"><pre class="sourceCode bash code-with-copy"><code class="sourceCode bash"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="ex">julia</span> <span class="at">--project</span><span class="op">=</span>server/julia <span class="at">-e</span> <span class="st">'using Pkg; Pkg.test()'</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 
 

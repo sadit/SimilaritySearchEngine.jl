@@ -126,7 +126,7 @@ cleanup does these steps:
 Each design has a number of the form §5.N, and it keeps that number when it moves to
 `CHANGELOG.md`. The numbers start with 5 because the first designs were subsections of section
 5 of the first specification. A new design takes the next number. The last number used is
-§5.16, so the next design is §5.17. The code cites a design by its number: `PLAN.md §5.17`
+§5.18, so the next design is §5.19. The code cites a design by its number: `PLAN.md §5.17`
 while it is in this file, and `CHANGELOG.md §5.17` after the cleanup that moves it.
 
 A design is written in this file before it is implemented. The user decides the open questions
@@ -135,6 +135,13 @@ of a design before its phases start.
 Cleanups: 2026-11-24, the first one.
 
 ## State on 2026-11-24
+
+**Read §5.18 first.** The design "The Engine Keeps Rows" was built on 2026-12-09, after this
+section was written, and it removed part of what the section describes: `meta`, `refs`, the
+partitions inside a project, the graphs of the partitions, `OnWrite()`, the text that a text
+project stored, and the tokens of the server. The next cleanup rewrites this section. Until
+then, "As built" of §5.18 and the two lists "Incompatible Changes in 0.3.0" of the README say
+what the packages do.
 
 ### Engine
 
@@ -324,8 +331,8 @@ before a commit that changes the job model, the dispatcher or the shared test se
 
 ## Planned Work
 
-No phase is queued on 2026-11-24. The last design, §5.17, a client for Node.js, was built on
-2026-11-24. The user sets the next queue.
+The design in progress is §5.18, "The Engine Keeps Rows" (2026-12-09). §5.17, a client for
+Node.js, was built on 2026-11-24, and the next cleanup moves it to `CHANGELOG.md`.
 
 ### §5.17. A Client for Node.js (design, 2026-11-24)
 
@@ -500,13 +507,252 @@ style files of 1.10.18 that no page uses were removed. `paragraph-search.qmd` ru
 data of its tutorial, so its page was not rendered again: the link of the bar was added to its
 HTML, with the text that Quarto generated in the other pages.
 
+### §5.18. The Engine Keeps Rows (design, 2026-12-09)
+
+The engine grew as a store of documents and as an index of them. It keeps a JSON object per
+item (`meta`), the text of every item of a text project, an index of references between items,
+partitions in two forms, and the code that reads five earlier layouts of a project. The
+applications that use it keep their own documents, in their own storage, and they need the
+engine for the index. This design removes from the engine what an application keeps, and what
+only reads an earlier layout. The version becomes 0.3.0.
+
+After it, an item of a project is a **row**: the `_id` that the engine assigns, the `doc_id`
+of the caller, the `keywords`, and what is indexed (a vector, or the tokens of a text). The
+engine keeps the rows, the index over them, the deleted marks, the followers, the events, the
+generation, the concurrency and the operations over a whole project.
+
+#### Decided (the user, 2026-12-08)
+
+1. **No earlier layout is read.** A project written by an earlier version is created again.
+   Removed: the spec built from the fields saved before `:spec`, the backfill of `idx_docid`,
+   the exact index saved in `:index`, the column family `idx_keywords`, and `dataset.avro` in a
+   bundle.
+2. **A partition is a follower.** `PartitionBy`, `declare_partition!`, `partition_field`,
+   `partition_graph_min`, the keyword `partition` of `search`, `ftsearch` and `calibrate!`, and
+   `migrate_partitions!` are removed. This answers open question 1.
+3. **A partition has no graph.** A partition of a dense leader is searched with an exact scan
+   of its members, which reads the vectors of the leader. `graph_min`,
+   `DEFAULT_PARTITION_GRAPH_MIN` and `calibrate!` of a partition are removed. A collection
+   that needs a graph has it over all its rows, and a partition is then a filter over its
+   results, or a project of its own.
+4. **`refs` and `idx_refs` are removed**, with the key source `Refs()`. No user of the engine
+   reads them. A graph of citations is a graph of documents, and the application that has the
+   documents keeps it. This answers open question 3.
+5. **`meta` is removed**: the field of an item, the column family, `MetaSchema`, `MetaField`,
+   `meta_schema`, `declare_meta_schema!`, `get_meta`, `get_raw_meta`, the key source
+   `MetaValue` and `schema_version`. A filter is a function of the row. The values that a
+   partition or a filter needs go in `keywords`, as `field=value`.
+6. **The engine keeps no text.** A text project keeps its index: the posting lists and the
+   document vectors. `staged_text` is removed.
+7. **One name per event.** `OnWrite()` is removed: it was another name of `OnIndex()`.
+8. **The server answers behind an application**, on 127.0.0.1. Its tokens and `[auth]` are
+   removed: the application decides who can call it. The jobs, the operation log and the
+   bundles stay.
+
+#### Proposed
+
+1. **`KeywordField(name)`**, a key source: the keys of a row are its keywords that start with
+   `name=`, without that prefix. `PartitionFollower(KeywordField("lang"))` makes one partition
+   per value. `Keywords()` and `DocId()` stay.
+2. **The filter of the REST API** compares `_id` and `doc_id` as before. For `keywords` it takes
+   `{"keywords": {"all": [...]}}` and `{"keywords": {"any": [...]}}`.
+3. **`ItemsIndexed` keeps its name.** The design of the applications proposed one name,
+   `:add!`, for the event of an index of SimilaritySearch.jl and for the event of a project.
+   They are two events. The first one reports a range that entered the structure of an index,
+   before it is saved, and the engine uses it to save the links of a graph. The second one
+   reports the rows that became searchable, after they are saved, and it has a type, so that
+   an observer defines a method for it. Each one has one name already.
+4. **`fetch_items` of a text project returns `payload === nothing`.**
+
+#### Who gives the text of a text project, and when (decided, the user, 2026-12-09: A)
+
+Before, `append_items!` wrote each text to `staged_text`, and `index!` read the texts from
+there. Every text was also in memory while the project was open (`FullTextEngine.staged`). Two
+ways to remove them were considered:
+
+- **A. The caller gives the text once, and a row exists when it is indexed** (chosen).
+  `append_items!` holds the batch in memory, and `index!` indexes it and writes the rows and
+  the block of the index together. A process that stops between the two calls loses the batch,
+  and the project never holds a row without its index entry. To fit a vocabulary again, the
+  caller creates a project and appends its texts. `vocabulary_report` measures the texts that
+  it receives as an argument. The engine has no function of the caller to call.
+- **B. The caller gives a function that returns the text of a row**, in `Runtime` (not chosen).
+  `append_items!` writes the rows, and `index!` asks the function for the texts that are not in
+  memory: after a restart, or to fit again. A project opened without the function cannot index
+  a backlog. The command line and the server have no such function, so their text datasets
+  need a second mechanism.
+
+#### Phases
+
+1. Partitions as followers only, without graphs, and no earlier layouts (decisions 1 to 3).
+2. `refs` and `OnWrite` (decisions 4 and 7).
+3. `meta` and `schema_version`, with `KeywordField` and the filter (decision 5).
+4. The text (decision 6), after the open question.
+5. The tokens of the server (decision 8).
+
+The engine is changed first, phase by phase, with its suite passing after each one. The
+server, the three clients and their manual pages follow the engine once for phases 1 to 3,
+and again after phases 4 and 5. The design is finished when the manual, the tutorials and the
+README describe it and the suites of the three packages pass.
+
+#### As built
+
+**Phases 1 to 3 in the engine (2026-12-09).** The suite of the engine has 954 assertions and
+takes 2 min 51 s with 8 threads. Before the design it had 1,152: the test files of the
+partitions inside a project (`text_partitions.jl`, `dense_partitions.jl`) and the testsets of
+the earlier layouts, of `migrate_partitions!` and of the meta schema were removed, and
+`filters_and_schema.jl` became `filters.jl`. `src/` has 9,047 lines, against 10,787.
+
+- `src/dense_partitions.jl` holds the partitions of a dense leader for a partition follower
+  only: the members of each partition and an exact scan (79 lines, against 318).
+- `Project.open_project` refuses a project that has a column family that this version does
+  not write, with `CorruptedStorage` and a message that says that an earlier version wrote it.
+  Without the check, a writable open raised the error of RocksDB about column families that
+  were not opened, and a read-only open, which opens the column families that it knows,
+  opened the project.
+- A partition follower of a `SearchGraph` leader is exact: its partitions are scanned.
+- `matches_filter(record, filter)` reads `_id`, `doc_id` and `keywords`. Another field name
+  fails the filter.
+- The version of the engine is 0.3.0 in `Project.toml`. The README has "Incompatible Changes
+  in 0.3.0".
+
+**Phase 4 in the engine (2026-12-09), option A.** The suite had 962 assertions after it, and
+it has 972 after the three corrections below.
+
+- `FullTextEngine.pending` holds the texts appended since the last `index!`, and the handle
+  holds their records (`EmbeddedEngine.pending_records`). `index!` indexes the pending texts as
+  one block, and `Persistence.LazyPostings` calls a function of the handle with the
+  `WriteBatch` of the block, which adds the records. The block and the records are written in
+  one batch. Then both lists are emptied.
+- A profile fitted at the first `index!` is saved before the first block is written
+  (`IndexEngine.fit_text_profile!`). Before, it was saved after the block, and a process that
+  stopped between the two left an index without its profile.
+- While an item is pending, `fetch_items` and `exists` find it in the handle, a search does
+  not return it, and `delete_item!` raises `PendingBacklog`: a deleted mark is saved, and the
+  item is not. `close_project!` with pending items writes a warning with their number.
+- `fetch_items` of a text project returns `payload === nothing`.
+- `vocabulary_report(h; texts)` measures the texts that it receives. The keywords `scan` and
+  `sample`, the keys `live_*` of the report and `DEFAULT_OOV_SCAN_SAMPLE` are removed. The
+  report has `texts_measured`, `texts_tokens`, `texts_oov_tokens` and `texts_oov_rate`.
+- Removed: `staged_text`, `StagedTextStore`, and the testset of a project with a profile and
+  no index, which `index!` built again from the staged texts.
+
+Consequences for the server and the command line, to do with phase 4 there: `rebuild` of a
+text dataset cannot read the texts from the project, so it takes them from a file of the
+caller, or it is refused for a text dataset; `describe` cannot measure the stored documents;
+a fetch of a text dataset returns no text.
+
+**The server and the clients, phases 1 to 3 (2026-12-09).** The full suite of the server
+passed with 1,461 assertions in 4 min 35 s, after a run with one failure that did not repeat:
+`api/02`, the first `ftsearch` of a dataset with `edit_correction` returned no result. The
+cause is not known. The Julia client passed 70 assertions and the Node.js client 70 tests. The
+REST API has 42 routes under `/api/v1`, against 45. A removed field of a request answers 400
+with `InvalidOption` and names what replaces it. The source of a follower over a keyword field
+is `keyword_field:<field>`.
+
+**Three corrections in the engine, found while the server was adapted (2026-12-09).**
+
+- `Schema.check_filter` validates a filter, and `matches_filter` calls it. Before, an unknown
+  comparison (`{"_id": {"ge": 5}}`) was skipped, so the filter accepted every record, and a
+  value of another type raised `MethodError`. Both raise `InvalidOption` now, and so does a
+  field that a record does not have.
+- A keyword with an empty value, `lang=`, gives no key for `KeywordField("lang")`. Before, it
+  gave the key `""`, which a follower refuses, and the follower stopped at that item.
+- `ftsearch` of a follower view does not take `minrecall`.
+
+Known and not changed: `Project.put_metadata!` leaves the entry of the first `doc_id` in
+`idx_docid` when a record is written again with another `doc_id`. `load` does that for a line
+of `dataset.jsonl` that a person edited.
+
+**Unknown fields fail (decided, the user, 2026-12-09).** Nothing ignores a field that it does
+not know. An item is `doc_id`, `keywords` and what is indexed, and the server answers 400 to an
+item or to a request with another field. The policy can change later; while the applications
+move to 0.3, a field that is lost without an error hides an incomplete change. For this, the
+rows of `test/data/*.jsonl` have exactly `doc_id`, `keywords`, `text` and `vector`:
+`frankenstein.jsonl` lost `ref`, `word_count` and `verb_count`, and the other nine files, which
+had `id` and `meta`, have `doc_id` and `keywords`. The vectors and the texts are the same, and
+`generate_datasets.jl` writes that shape. The suite of the engine passes with them (972).
+
+**The manual of the engine (2026-12-09).** `architecture.qmd`, `index.qmd` and the two
+tutorials describe 0.3.0. The 47 Julia blocks of "Getting Started" ran in order on
+`test/data/frankenstein.jsonl`, and the 18 cells of the paragraph-search page ran on projects
+built again with `tutorials/prepare.jl`. New measurements, with 8 threads: 265,424 paragraphs
+indexed as one block in 9.9 s, and 50,000 paragraphs in 2.2 to 2.6 s as one block, 4.1 to 4.2 s
+as ten, and 10.0 to 10.1 s as fifty. The pages are not rendered yet.
+
+**More corrections in the engine, found while the manual and the server were adapted
+(2026-12-09).** The suite has 988 assertions.
+
+- A text project created with a `BaseProfile` and closed before it indexed an item raised
+  `NoIndex` on a search after it was opened again, with a message about an earlier layout. Now a
+  project with a profile and no document has an empty index when it is opened, as when it is
+  created. The error type `NoIndex` is removed.
+- `discard_pending!(h)` drops the pending items of a text project. The server needed it after an
+  `index!` that failed, and it was reading a field of the handle.
+- `append_items!` checks every item of a batch before it takes one. Before, an item of another
+  kind in the middle of a batch left the items before it in the project.
+- `StoredItem.payload` has no `String` in its type.
+- `Persistence.read_dump_records` refuses a line with a field that it does not know.
+- `Project.replace_metadata!` writes a record over one that exists, and removes the entry of
+  the `doc_id` that the record had. `load` uses it for a line that a person edited.
+- `calibrate!` of a view of a follower raises `UnsupportedOperation`. It raised `MethodError`.
+- About twenty docstrings and comments described what was removed, and they were corrected.
+
+**The server and the clients, phase 4 and the unknown fields (2026-12-09).** The full suite of
+the server passed with 1,570 assertions in 4 min 30 s, and `api/02` alone passed six times of
+six. `rebuild` of a text dataset is refused: the caller builds it again from its texts. The
+bodies of the requests, the query parameters and the lines of the input files of the command
+lines are strict. The user also decided that an item with the payload field of another kind of
+dataset is refused, for example `text` sent to a dense dataset: one file with `text` and
+`vector` is not the input of two datasets.
+
+**The server and the clients, the payload of another kind and phase 5 (2026-12-09).** The
+full suite of the server passed with 1,533 assertions in 4 min 26 s, and the light one with 434
+in 23 s. The Julia client passed 69 assertions and the Node.js client 65 tests without a server
+and 11 against one. The Python client has no tests: `stress_client.py` and the code of the
+tutorial ran against a server.
+
+- An item takes the payload fields of the kind of its dataset and no other.
+- The server has no tokens, no permissions and no `[auth]`. `tokens.jl` is removed, with its
+  four routes, the commands of both command lines, the token of the three clients and the
+  fields `user` and `token_fingerprint` of the operation log. The REST API has 38 routes under
+  `/api/v1`. `serve` writes a warning when its host is not a loopback address.
+- The reader of `config.toml` refuses a section or a key that it does not read. The default
+  file of 0.2 had `[search]` and three keys of `[paths]` that no code read.
+- The clients no longer have `Unauthenticated`, `Forbidden`, `AccessDenied` and `NoIndex`. The
+  light suite requires that the error lists of the clients equal the list of the engine.
+
+**The manual (2026-12-09).** The nine pages were rendered with Quarto 1.9.38. The page of the
+paragraph search runs Julia: its projects were built again with `tutorials/prepare.jl projects
+--force`, and `tutorials/Manifest.toml` was resolved again, because it named the engine 0.1.0.
+
+**Known and not changed.**
+
+- The correction of a token by edit distance sometimes finds nothing on a text project that
+  was just indexed. With 8 threads, 2 of 60 trials of the engine alone returned no result for
+  `ftsearch(h, "Frankenstien", 10)` after indexing 200 paragraphs with
+  `Runtime(edit_correction=true)`. With 1 thread, 0 of 80. In a failing project `ftexplain` is
+  empty and a second search is also empty, so the structure that `_query_pipeline` builds with
+  `TextSearch.derive_edits` lacks the correction. The cause was not found. It is older than this
+  design: the test `api/02` of the server failed for it 2 times in about 15 runs.
+- The installed application of `similarity-search-ctl` is named `similarity-search-admin` in
+  `server/Project.toml`.
+
+Pending: the commit; the cleanup of this file, which moves §5.17 and §5.18 to `CHANGELOG.md`
+and rewrites "State".
+
+Not in this design: keeping a project in a directory of a tree of keys in place of its own
+RocksDB database, which is the next design; a `searchbatch` as fast as one query per thread;
+and one query over several threads.
+
 ### Known Work, Not Scheduled
 
-1. **Tokens stored as a hash.** The token database stores each token as a RocksDB key, and
+1. ~~**Tokens stored as a hash.**~~ Void since 2026-12-09: §5.18 removed the tokens. The token database stores each token as a RocksDB key, and
    `GET /api/v1/admin/tokens` returns the tokens in full. With a hash, a token is shown once,
    when it is created, and it is revoked by its fingerprint. The operation log stores a
    fingerprint since 2026-09-14 (`CHANGELOG.md` §0, item 8).
-2. **The default `graph_min` of a dense partition.** `DEFAULT_PARTITION_GRAPH_MIN` was not
+2. ~~**The default `graph_min` of a dense partition.**~~ Void since 2026-12-09: a partition has
+   no graph (§5.18). `DEFAULT_PARTITION_GRAPH_MIN` was not
    measured on real embeddings. This was phase 3 of §5.10.
 3. **A second evaluation for `Quantized`.** `Sketched` scores `rerank * k` candidates again
    with the kept vectors. `Quantized` has no second evaluation (issue #1).
@@ -588,16 +834,16 @@ The designs recorded most of these as "not in this version". None of them is pla
 
 ## Open Questions
 
-1. **When are `PartitionBy` and `declare_partition!` removed?** The partition follower
-   replaces them, and `migrate_partitions!` moves a project to it (issue #5).
+1. ~~**When are `PartitionBy` and `declare_partition!` removed?**~~ Answered on 2026-12-09:
+   §5.18 removed them, with `migrate_partitions!`.
 2. **Does a request collector add anything over the limit of concurrent searches?** §2 of the
    first specification proposed a channel of pending requests and a pool of worker tasks. The
    server has a semaphore. The metrics `simsearch_queries_waiting` and
    `simsearch_query_wait_seconds_total` answer the question (§0, item 9).
-3. **Is an index of `refs` worth its cost?** The engine writes `idx_refs`, and the benefit was
-   not measured (issue #5). A keyword follower with the key source `Refs()` is the other way to
-   index them.
-4. **What happens with `[search] long_query_policy`?** The key is in `config.toml`, and no code
+3. ~~**Is an index of `refs` worth its cost?**~~ Answered on 2026-12-09: §5.18 removed `refs`
+   and `idx_refs`.
+4. ~~**What happens with `[search] long_query_policy`?**~~ Answered on 2026-12-09: the key was
+   removed. The reader of `config.toml` refuses a section that no code reads (§5.18). The key was in `config.toml`, and no code
    reads it. §3 of the first specification proposed to answer `429` to a search whose cost
    exceeds a threshold, with a pointer to a job. The options are to build it or to remove the
    key.

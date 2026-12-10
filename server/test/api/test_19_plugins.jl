@@ -17,12 +17,12 @@ using JSON
         @test listed.key_sources == ["SSETestPlugin.decade"] && listed.follower_kinds == ["SSETestPlugin.key_counts"]
         @test endswith(listed.path, "sse_test_plugin.jl")
 
-        # A text dataset whose items have a year: 1961 to 2020, six decades.
+        # A text dataset whose items have a keyword `year=<n>`: 1961 to 2020 in the first 60 items.
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         year(i) = 1960 + i
         docs = map(enumerate(readlines(data_path)[1:70])) do (i, line)
             d = JSON.parse(line; dicttype=Dict{String,Any})
-            Dict{String,Any}("doc_id" => d["doc_id"], "text" => d["text"], "keywords" => d["keywords"], "year" => year(i))
+            Dict{String,Any}("doc_id" => d["doc_id"], "text" => d["text"], "keywords" => vcat(d["keywords"], "year=$(year(i))"))
         end
         @test HTTP.post("$base_url/datasets", [], JSON.json(Dict("id" => "pl_txt", "index_type" => "bm25_invfile"))).status == 201
         @test HTTP.post("$base_url/datasets/pl_txt/append", [], JSON.json(Dict("items" => docs[1:60]))).status == 200

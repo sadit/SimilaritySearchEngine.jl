@@ -258,6 +258,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <p>The client has the shape of the Python client: one class, <code>SimilaritySearchClient</code>, with one method per route. A method returns the JSON of the response, with the field names of the server. Section 3 explains why the names are not converted to camelCase.</p>
 <section id="installation" class="level2">
 <h2 class="anchored" data-anchor-id="installation">1. Installation</h2>
+<p>The version of the package is 0.2.0 since 2026-12-09. It follows the server 0.3.0, and its methods and types changed with it. The version before it, 0.1.0, is the client of the server 0.2.</p>
 <p>The package is not published on npm. Build it from a copy of this repository, and install it in a project from that directory:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb1"><pre class="sourceCode bash code-with-copy"><code class="sourceCode bash"><span id="cb1-1"><a href="#cb1-1" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> SimilaritySearchEngine.jl/server/node</span>
 <span id="cb1-2"><a href="#cb1-2" aria-hidden="true" tabindex="-1"></a><span class="ex">npm</span> install                  <span class="co"># installs TypeScript and builds dist/</span></span>
@@ -271,16 +272,16 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <h2 class="anchored" data-anchor-id="use">2. Use</h2>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode ts code-with-copy"><code class="sourceCode typescript"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="im">import</span> { SimilaritySearchClient<span class="op">,</span> NotFound } <span class="im">from</span> <span class="st">"similarity-search-client"</span><span class="op">;</span></span>
 <span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="kw">const</span> client <span class="op">=</span> <span class="kw">new</span> <span class="fu">SimilaritySearchClient</span>(<span class="st">"http://127.0.0.1:8080"</span><span class="op">,</span> { token<span class="op">:</span> <span class="bu">process</span><span class="op">.</span><span class="at">env</span><span class="op">.</span><span class="at">SSE_TOKEN</span> })<span class="op">;</span></span>
+<span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="kw">const</span> client <span class="op">=</span> <span class="kw">new</span> <span class="fu">SimilaritySearchClient</span>(<span class="st">"http://127.0.0.1:8080"</span>)<span class="op">;</span></span>
 <span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">createDataset</span>({ id<span class="op">:</span> <span class="st">"papers"</span><span class="op">,</span> index_kind<span class="op">:</span> <span class="st">"searchgraph"</span><span class="op">,</span> distance<span class="op">:</span> <span class="st">"NormCosine"</span><span class="op">,</span></span>
-<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a>                             partition_by<span class="op">:</span> <span class="st">"repo"</span><span class="op">,</span> max_k<span class="op">:</span> <span class="dv">1000</span> })<span class="op">;</span></span>
-<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">append</span>(<span class="st">"papers"</span><span class="op">,</span> vectors<span class="op">.</span><span class="fu">map</span>((v<span class="op">,</span> i) <span class="kw">=&gt;</span> ({ doc_id<span class="op">:</span> <span class="vs">`p</span><span class="sc">${</span>i<span class="sc">}</span><span class="vs">`</span><span class="op">,</span> vector<span class="op">:</span> v<span class="op">,</span> repo<span class="op">:</span> repos[i] })))<span class="op">;</span></span>
-<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="kw">const</span> { results } <span class="op">=</span> <span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span> })<span class="op">;</span>       <span class="co">// [{ doc_id, _id, distance }, ...]</span></span>
-<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span><span class="op">,</span> partition<span class="op">:</span> <span class="st">"repo-a"</span> })<span class="op">;</span></span>
-<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span><span class="op">,</span> filter<span class="op">:</span> { year<span class="op">:</span> { gte<span class="op">:</span> <span class="dv">2020</span> } } })<span class="op">;</span></span>
-<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">fetch</span>(<span class="st">"papers"</span><span class="op">,</span> [<span class="st">"p1"</span><span class="op">,</span> <span class="dv">3</span>])<span class="op">;</span>                                <span class="co">// by doc_id or by _id</span></span>
+<span id="cb2-5"><a href="#cb2-5" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">createDataset</span>({ id<span class="op">:</span> <span class="st">"papers"</span><span class="op">,</span> index_kind<span class="op">:</span> <span class="st">"searchgraph"</span><span class="op">,</span> distance<span class="op">:</span> <span class="st">"NormCosine"</span><span class="op">,</span> max_k<span class="op">:</span> <span class="dv">1000</span> })<span class="op">;</span></span>
+<span id="cb2-6"><a href="#cb2-6" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">append</span>(<span class="st">"papers"</span><span class="op">,</span> vectors<span class="op">.</span><span class="fu">map</span>((v<span class="op">,</span> i) <span class="kw">=&gt;</span> ({ doc_id<span class="op">:</span> <span class="vs">`p</span><span class="sc">${</span>i<span class="sc">}</span><span class="vs">`</span><span class="op">,</span> vector<span class="op">:</span> v<span class="op">,</span> keywords<span class="op">:</span> [<span class="vs">`repo=</span><span class="sc">${</span>repos[i]<span class="sc">}</span><span class="vs">`</span>] })))<span class="op">;</span></span>
+<span id="cb2-7"><a href="#cb2-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb2-8"><a href="#cb2-8" aria-hidden="true" tabindex="-1"></a><span class="kw">const</span> { results } <span class="op">=</span> <span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span> })<span class="op">;</span>       <span class="co">// [{ doc_id, _id, distance }, ...]</span></span>
+<span id="cb2-9"><a href="#cb2-9" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span><span class="op">,</span> filter<span class="op">:</span> { keywords<span class="op">:</span> <span class="st">"repo=repo-a"</span> } })<span class="op">;</span></span>
+<span id="cb2-10"><a href="#cb2-10" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span><span class="op">,</span> filter<span class="op">:</span> { keywords<span class="op">:</span> { <span class="dt">any</span><span class="op">:</span> [<span class="st">"repo=repo-a"</span><span class="op">,</span> <span class="st">"repo=repo-b"</span>] }<span class="op">,</span> _id<span class="op">:</span> { gt<span class="op">:</span> <span class="dv">100</span> } } })<span class="op">;</span></span>
+<span id="cb2-11"><a href="#cb2-11" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">fetch</span>(<span class="st">"papers"</span><span class="op">,</span> [<span class="st">"p1"</span><span class="op">,</span> <span class="dv">3</span>])<span class="op">;</span>                                <span class="co">// by doc_id or by _id: { _id, doc_id, keywords, vector }</span></span>
+<span id="cb2-12"><a href="#cb2-12" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">fetch</span>(<span class="st">"papers_text"</span><span class="op">,</span> [<span class="st">"p1"</span>])<span class="op">;</span>                              <span class="co">// a text dataset: { _id, doc_id, keywords }, without the text</span></span>
 <span id="cb2-13"><a href="#cb2-13" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">exists</span>(<span class="st">"papers"</span><span class="op">,</span> [<span class="st">"p1"</span><span class="op">,</span> <span class="dv">3</span>])<span class="op">;</span></span>
 <span id="cb2-14"><a href="#cb2-14" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">deleteItem</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="dv">3</span>)<span class="op">;</span>                                   <span class="co">// the _id</span></span>
 <span id="cb2-15"><a href="#cb2-15" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">calibrate</span>(<span class="st">"papers"</span><span class="op">,</span> { minrecall<span class="op">:</span> <span class="fl">0.9</span> })<span class="op">;</span></span>
@@ -291,7 +292,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <span id="cb2-20"><a href="#cb2-20" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">hybridSearch</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"papers_text"</span><span class="op">,</span> { vector<span class="op">:</span> q<span class="op">,</span> text<span class="op">:</span> <span class="st">"redes neuronales"</span><span class="op">,</span> k<span class="op">:</span> <span class="dv">5</span> })<span class="op">;</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Every method is <code>async</code>. Several requests at the same time are several promises:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb3"><pre class="sourceCode ts code-with-copy"><code class="sourceCode typescript"><span id="cb3-1"><a href="#cb3-1" aria-hidden="true" tabindex="-1"></a><span class="kw">const</span> [a<span class="op">,</span> b] <span class="op">=</span> <span class="cf">await</span> <span class="bu">Promise</span><span class="op">.</span><span class="fu">all</span>([client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q1)<span class="op">,</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q2)])<span class="op">;</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>The constructor takes the root of the server, without <code>/api/v1</code>, and three options:</p>
+<p>The constructor takes the root of the server, without <code>/api/v1</code>, and two options:</p>
 <table class="caption-top table">
 <colgroup>
 <col style="width: 33%">
@@ -307,16 +308,11 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </thead>
 <tbody>
 <tr class="odd">
-<td style="text-align: left;"><code>token</code></td>
-<td style="text-align: left;">sent as <code>Authorization: Bearer &lt;token&gt;</code> with every request</td>
-<td style="text-align: left;">no token</td>
-</tr>
-<tr class="even">
 <td style="text-align: left;"><code>timeout</code></td>
 <td style="text-align: left;">milliseconds to wait for a response; <code>0</code> waits without a limit</td>
 <td style="text-align: left;">60,000</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td style="text-align: left;"><code>fetch</code></td>
 <td style="text-align: left;">a function with the signature of <code>fetch</code>, used in place of the global one</td>
 <td style="text-align: left;">the global <code>fetch</code></td>
@@ -328,8 +324,10 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </section>
 <section id="the-names-of-the-fields" class="level2">
 <h2 class="anchored" data-anchor-id="the-names-of-the-fields">3. The Names of the Fields</h2>
-<p>The options of a method and the responses have the field names of the server, in snake_case: <code>index_kind</code>, <code>meta_schema</code>, <code>max_k</code>, <code>doc_id</code>, <code>beamsearch_overrides</code>. The JSON examples of the <a href="../server/manual.html">server manual</a> apply without changes. The names of the methods are in camelCase.</p>
-<p>The client does not convert the names. The metadata fields of an item have the names that the user gave them, and a <code>fetch</code> returns them merged with the fields of the record. A conversion would change the names of the user. The options that belong to the client and not to the server are in camelCase: <code>pollInterval</code> and <code>timeout</code> of <code>waitJob</code>, and the fields <code>jobId</code>, <code>jobKind</code> and <code>exitCode</code> of the errors.</p>
+<p>The options of a method and the responses have the field names of the server, in snake_case: <code>index_kind</code>, <code>max_k</code>, <code>doc_id</code>, <code>beamsearch_overrides</code>. The JSON examples of the <a href="../server/manual.html">server manual</a> apply without changes. The names of the methods are in camelCase.</p>
+<p>The client does not convert the names, so the JSON of the server manual and the objects of the client have the same fields. The options that belong to the client and not to the server are in camelCase: <code>pollInterval</code> and <code>timeout</code> of <code>waitJob</code>, and the fields <code>jobId</code>, <code>jobKind</code> and <code>exitCode</code> of the errors.</p>
+<p>An item has what is indexed, <code>doc_id</code> and <code>keywords</code>. The server refuses an item with another field, and the interface of an item does not declare one. The server ignores no field of a request: a field that a route does not read answers <code>InvalidOption</code>. The application keeps the other fields of a document in its own storage, and it reads them with the <code>doc_id</code> of a result. A value that a filter or a partition needs goes in <code>keywords</code>, as <code>repo=repo-a</code>. A <code>fetch</code> returns <code>_id</code>, <code>doc_id</code>, <code>keywords</code> and the vector that was indexed, under the field names of <code>append</code>: <code>vector</code>, or <code>indices</code>, <code>values</code> and <code>dimension</code>. A text dataset keeps the index of its texts and not the texts, so a <code>fetch</code> of it returns no <code>text</code>: the application keeps the texts, and reads them with the <code>doc_id</code> of a result. A <code>Filter</code> has the fields <code>_id</code>, <code>doc_id</code> and <code>keywords</code>, and “Filters” in the <a href="../server/manual.html#filters">server manual</a> lists its conditions.</p>
+<p>Until version 0.3.0, on 2026-12-09, an item had <code>meta</code> and <code>refs</code>, and a dataset had <code>meta_schema</code> and <code>partition_by</code>. The types <code>MetaField</code>, <code>MetaType</code>, <code>PartitionList</code>, <code>FollowerCalibrateOptions</code> and <code>MigratePartitionsOptions</code>, and the methods <code>getPartitions</code>, <code>followerCalibrate</code> and <code>migratePartitions</code>, were removed with them. The interface of an item no longer accepts other fields. <code>getVocab</code> takes no options: <code>scan</code> and <code>sample</code> read the documents that a text dataset stored, and the type <code>VocabOptions</code> and the fields <code>live_*</code> of <code>VocabReport</code> were removed with them.</p>
 <p><code>src/types.ts</code> declares an interface for each request and each response that the server manual documents. A response can have more fields than its interface: the server adds a field without changing its version.</p>
 </section>
 <section id="methods" class="level2">
@@ -371,100 +369,84 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <td style="text-align: left;"><code>GET /api/v1/datasets/{id}/log</code></td>
 </tr>
 <tr class="odd">
-<td style="text-align: left;"><code>getVocab(id, { scan, sample })</code></td>
+<td style="text-align: left;"><code>getVocab(id)</code></td>
 <td style="text-align: left;"><code>GET /api/v1/datasets/{id}/vocab</code></td>
 </tr>
 <tr class="even">
-<td style="text-align: left;"><code>getPartitions(id)</code></td>
-<td style="text-align: left;"><code>GET /api/v1/datasets/{id}/partitions</code></td>
-</tr>
-<tr class="odd">
 <td style="text-align: left;"><code>append(id, items)</code></td>
 <td style="text-align: left;"><code>POST /api/v1/datasets/{id}/append</code></td>
 </tr>
-<tr class="even">
-<td style="text-align: left;"><code>search(id, vector, { k, filter, beamsearch_overrides, partition })</code></td>
+<tr class="odd">
+<td style="text-align: left;"><code>search(id, vector, { k, filter, beamsearch_overrides })</code></td>
 <td style="text-align: left;"><code>POST /api/v1/datasets/{id}/search</code></td>
 </tr>
-<tr class="odd">
-<td style="text-align: left;"><code>ftsearch(id, text, { k, filter, partition })</code></td>
+<tr class="even">
+<td style="text-align: left;"><code>ftsearch(id, text, { k, filter })</code></td>
 <td style="text-align: left;"><code>POST /api/v1/datasets/{id}/ftsearch</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>hybridSearch(denseId, lexicalId, { vector, text, k })</code></td>
 <td style="text-align: left;"><code>POST /api/v1/search/hybrid</code></td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td style="text-align: left;"><code>fetch(id, ids)</code>, <code>exists(id, ids)</code></td>
 <td style="text-align: left;"><code>POST .../fetch</code>, <code>GET .../exists</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>deleteItem(id, _id)</code></td>
 <td style="text-align: left;"><code>POST /api/v1/datasets/{id}/delete</code></td>
 </tr>
-<tr class="odd">
-<td style="text-align: left;"><code>calibrate(id, { minrecall, numqueries, ksearch, queries, partition })</code></td>
+<tr class="even">
+<td style="text-align: left;"><code>calibrate(id, { minrecall, numqueries, ksearch, queries })</code></td>
 <td style="text-align: left;"><code>POST /api/v1/datasets/{id}/calibrate</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>postingList(id, key, { follower, limit })</code></td>
 <td style="text-align: left;"><code>GET .../postings</code>, or <code>GET .../followers/{follower}/postings</code></td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td style="text-align: left;"><code>createFollower(id, options)</code>, <code>listFollowers(id)</code></td>
 <td style="text-align: left;"><code>POST</code>, <code>GET /api/v1/datasets/{id}/followers</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>getFollower(id, name)</code>, <code>deleteFollower(id, name)</code></td>
 <td style="text-align: left;"><code>GET</code>, <code>DELETE .../followers/{name}</code></td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td style="text-align: left;"><code>syncFollower(id, name)</code>, <code>rebuildFollower(id, name)</code></td>
 <td style="text-align: left;"><code>POST .../followers/{name}/sync</code>, <code>/rebuild</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>followerPartitions(id, name)</code></td>
 <td style="text-align: left;"><code>GET .../followers/{name}/partitions</code></td>
 </tr>
-<tr class="odd">
-<td style="text-align: left;"><code>followerSearch(id, follower, { vector or keys, k, t, filter, minrecall })</code></td>
+<tr class="even">
+<td style="text-align: left;"><code>followerSearch(id, follower, { vector or keys, k, t, filter })</code></td>
 <td style="text-align: left;"><code>POST .../followers/{follower}/search</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>followerFtsearch(id, follower, text, { k, filter })</code></td>
 <td style="text-align: left;"><code>POST .../followers/{follower}/ftsearch</code></td>
 </tr>
-<tr class="odd">
-<td style="text-align: left;"><code>followerCalibrate(id, follower, { minrecall, numqueries, ksearch })</code></td>
-<td style="text-align: left;"><code>POST .../followers/{follower}/calibrate</code></td>
-</tr>
 <tr class="even">
-<td style="text-align: left;"><code>migratePartitions(id, { name, disjoint })</code></td>
-<td style="text-align: left;"><code>POST /api/v1/datasets/{id}/migrate-partitions</code></td>
-</tr>
-<tr class="odd">
 <td style="text-align: left;"><code>getGroup(id)</code></td>
 <td style="text-align: left;"><code>GET /api/v1/datasets/{id}/group</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>listPlugins()</code></td>
 <td style="text-align: left;"><code>GET /api/v1/plugins</code></td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td style="text-align: left;"><code>submitJob(kind, params)</code>, <code>getJob(jobId)</code>, <code>listJobs(options)</code></td>
 <td style="text-align: left;"><code>POST /api/v1/jobs/{kind}</code>, <code>GET /api/v1/jobs/{jobId}</code>, <code>GET /api/v1/jobs</code></td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;"><code>getJobResult(jobId)</code></td>
 <td style="text-align: left;"><code>GET /api/v1/jobs/{jobId}/result</code>; returns the text of the result</td>
 </tr>
-<tr class="odd">
+<tr class="even">
 <td style="text-align: left;"><code>blockJob</code>, <code>resumeJob</code>, <code>killJob</code>, <code>cancelJob</code></td>
 <td style="text-align: left;"><code>POST .../block</code>, <code>/resume</code>, <code>/kill</code>, <code>DELETE /api/v1/jobs/{jobId}</code></td>
-</tr>
-<tr class="even">
-<td style="text-align: left;"><code>createToken</code>, <code>listTokens</code>, <code>pruneTokens</code>, <code>revokeToken</code></td>
-<td style="text-align: left;"><code>/api/v1/admin/tokens</code></td>
 </tr>
 <tr class="odd">
 <td style="text-align: left;"><code>jobsGc({ retention_seconds })</code></td>
@@ -476,7 +458,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </tr>
 </tbody>
 </table>
-<p>The client escapes a dataset id, a follower name, a job id and a token as one segment of the path. A follower of one partition is written <code>name=value</code>, as in the HTTP API: <code>client.followerSearch("papers", "by_repo=unicach", { vector: q })</code>.</p>
+<p>The client escapes a dataset id, a follower name and a job id as one segment of the path. A follower of one partition is written <code>name=value</code>, as in the HTTP API: <code>client.followerSearch("papers", "by_repo=unicach", { vector: q })</code>.</p>
 <p><code>request(method, path, { body, query, text })</code> sends a request to a route that has no method. <code>path</code> starts with <code>/</code>, and <code>text: true</code> returns the text of the response instead of its JSON.</p>
 <p>The Python client has no method for <code>GET .../vocab</code>, and its <code>create_dataset</code> does not take <code>dimension</code> or <code>edit_correction</code>. This client has them. <code>hybridSearch</code> sends <code>vector</code>, <code>text</code> and <code>k</code>, which are the fields that the server reads.</p>
 </section>
@@ -484,7 +466,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <h2 class="anchored" data-anchor-id="errors">5. Errors</h2>
 <p>The client throws the error classes of the engine, with the same names and the same four categories: <code>InvalidRequest</code>, <code>NotFound</code>, <code>ConflictingState</code> and <code>StorageFailure</code>. <code>e instanceof NotFound</code> is true for every error of that category.</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb4"><pre class="sourceCode ts code-with-copy"><code class="sourceCode typescript"><span id="cb4-1"><a href="#cb4-1" aria-hidden="true" tabindex="-1"></a><span class="cf">try</span> {</span>
-<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>  <span class="cf">await</span> client<span class="op">.</span><span class="fu">search</span>(<span class="st">"papers"</span><span class="op">,</span> q<span class="op">,</span> { partition<span class="op">:</span> <span class="st">"repo-x"</span> })<span class="op">;</span></span>
+<span id="cb4-2"><a href="#cb4-2" aria-hidden="true" tabindex="-1"></a>  <span class="cf">await</span> client<span class="op">.</span><span class="fu">followerSearch</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"by_repo=repo-x"</span><span class="op">,</span> { vector<span class="op">:</span> q })<span class="op">;</span></span>
 <span id="cb4-3"><a href="#cb4-3" aria-hidden="true" tabindex="-1"></a>} <span class="cf">catch</span> (e) {</span>
 <span id="cb4-4"><a href="#cb4-4" aria-hidden="true" tabindex="-1"></a>  <span class="cf">if</span> (<span class="op">!</span>(e <span class="kw">instanceof</span> UnknownPartition)) <span class="cf">throw</span> e<span class="op">;</span></span>
 <span id="cb4-5"><a href="#cb4-5" aria-hidden="true" tabindex="-1"></a>  <span class="bu">console</span><span class="op">.</span><span class="fu">log</span>(e<span class="op">.</span><span class="at">message</span>)<span class="op">;</span>          <span class="co">// the message lists the closest partition names</span></span>
@@ -520,22 +502,18 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <td style="text-align: left;"><code>ConflictingState</code></td>
 </tr>
 <tr class="even">
-<td style="text-align: left;">401, 403</td>
-<td style="text-align: left;"><code>Unauthenticated</code>, <code>Forbidden</code></td>
-<td style="text-align: left;"><code>AccessDenied</code></td>
-</tr>
-<tr class="odd">
 <td style="text-align: left;">500</td>
 <td style="text-align: left;"><code>ServerFailure</code></td>
 <td style="text-align: left;">none</td>
 </tr>
-<tr class="even">
+<tr class="odd">
 <td style="text-align: left;">other</td>
 <td style="text-align: left;"><code>UnexpectedResponse</code></td>
 <td style="text-align: left;">none</td>
 </tr>
 </tbody>
 </table>
+<p>The server has no authentication, so it answers no <code>401</code> and no <code>403</code>. Such a status comes from an application or a proxy in front of the server, and it throws <code>UnexpectedResponse</code>. Until version 0.2.0 of the client, the constructor took a <code>token</code> option, and the client had the classes <code>AccessDenied</code>, <code>Unauthenticated</code> and <code>Forbidden</code> and the methods <code>createToken</code>, <code>listTokens</code>, <code>pruneTokens</code> and <code>revokeToken</code>.</p>
 <p>All of them extend <code>RemoteError</code>, which extends <code>Error</code>. A connection that fails is not wrapped. If no server listens on the address, the error is the <code>TypeError</code> of <code>fetch</code>. If the response takes longer than <code>timeout</code>, the error is a <code>DOMException</code> named <code>TimeoutError</code>.</p>
 <p>The light suite of the server reads <code>src/errors.ts</code> and checks that it has a class for every error of the engine, in the same category. A new error of the engine makes that test fail until the client has it.</p>
 </section>
@@ -566,22 +544,20 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <section id="followers" class="level2">
 <h2 class="anchored" data-anchor-id="followers">8. Followers</h2>
 <p>A follower of a dataset reads the items of the dataset and organizes them by keys. A partition follower restricts a search to the items of one key. A keyword follower indexes the keys of each item in an inverted file. The <a href="../server/manual.html#followers">server manual</a> describes both kinds and their routes.</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode ts code-with-copy"><code class="sourceCode typescript"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">createFollower</span>(<span class="st">"papers"</span><span class="op">,</span> { name<span class="op">:</span> <span class="st">"by_repo"</span><span class="op">,</span> kind<span class="op">:</span> <span class="st">"partition"</span><span class="op">,</span> source<span class="op">:</span> <span class="st">"meta:repo"</span><span class="op">,</span> disjoint<span class="op">:</span> <span class="kw">false</span> })<span class="op">;</span></span>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode ts code-with-copy"><code class="sourceCode typescript"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">createFollower</span>(<span class="st">"papers"</span><span class="op">,</span> { name<span class="op">:</span> <span class="st">"by_repo"</span><span class="op">,</span> kind<span class="op">:</span> <span class="st">"partition"</span><span class="op">,</span> source<span class="op">:</span> <span class="st">"keyword_field:repo"</span><span class="op">,</span> disjoint<span class="op">:</span> <span class="kw">false</span> })<span class="op">;</span></span>
 <span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">createFollower</span>(<span class="st">"papers_text"</span><span class="op">,</span> { name<span class="op">:</span> <span class="st">"kw"</span><span class="op">,</span> kind<span class="op">:</span> <span class="st">"keyword"</span><span class="op">,</span> source<span class="op">:</span> <span class="st">"keywords"</span><span class="op">,</span> policy<span class="op">:</span> <span class="st">"manual"</span> })<span class="op">;</span></span>
 <span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerSearch</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"by_repo=unicach"</span><span class="op">,</span> { vector<span class="op">:</span> q<span class="op">,</span> k<span class="op">:</span> <span class="dv">10</span> })<span class="op">;</span>     <span class="co">// one partition</span></span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerSearch</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"by_repo=unicach"</span><span class="op">,</span> { vector<span class="op">:</span> q<span class="op">,</span> k<span class="op">:</span> <span class="dv">10</span> })<span class="op">;</span>     <span class="co">// one partition, an exact scan</span></span>
 <span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerFtsearch</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"by_repo=unicach"</span><span class="op">,</span> <span class="st">"redes"</span><span class="op">,</span> { k<span class="op">:</span> <span class="dv">10</span> })<span class="op">;</span></span>
-<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerCalibrate</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"by_repo=unicach"</span><span class="op">,</span> { minrecall<span class="op">:</span> <span class="fl">0.9</span> })<span class="op">;</span></span>
-<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerPartitions</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"by_repo"</span>)<span class="op">;</span></span>
-<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerSearch</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"kw"</span><span class="op">,</span> { keys<span class="op">:</span> [<span class="st">"Elizabeth"</span><span class="op">,</span> <span class="st">"Geneva"</span>]<span class="op">,</span> k<span class="op">:</span> <span class="dv">10</span><span class="op">,</span> t<span class="op">:</span> <span class="dv">1</span> })<span class="op">;</span></span>
-<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">postingList</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"Elizabeth"</span><span class="op">,</span> { follower<span class="op">:</span> <span class="st">"kw"</span><span class="op">,</span> limit<span class="op">:</span> <span class="dv">100</span> })<span class="op">;</span></span>
-<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">postingList</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"monster"</span>)<span class="op">;</span>                                 <span class="co">// a token of the dataset</span></span>
-<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a>(<span class="cf">await</span> client<span class="op">.</span><span class="fu">getFollower</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"kw"</span>))<span class="op">.</span><span class="at">lag</span><span class="op">;</span>      <span class="co">// items not processed yet</span></span>
-<span id="cb7-14"><a href="#cb7-14" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">syncFollower</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"kw"</span>)<span class="op">;</span>           <span class="co">// processes them</span></span>
-<span id="cb7-15"><a href="#cb7-15" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">migratePartitions</span>(<span class="st">"papers"</span><span class="op">,</span> { name<span class="op">:</span> <span class="st">"repo"</span><span class="op">,</span> disjoint<span class="op">:</span> <span class="kw">true</span> })<span class="op">;</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p><code>followerSearch</code> takes <code>vector</code> for one partition, <code>name=value</code>, or <code>keys</code> for a keyword follower. It throws a <code>TypeError</code> before the request when it receives both or neither. <code>migratePartitions</code> throws a <code>TypeError</code> when <code>disjoint</code> is not <code>true</code> or <code>false</code>, because the server has no default for it.</p>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerPartitions</span>(<span class="st">"papers"</span><span class="op">,</span> <span class="st">"by_repo"</span>)<span class="op">;</span>                               <span class="co">// [{ name, items }, ...]</span></span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">followerSearch</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"kw"</span><span class="op">,</span> { keys<span class="op">:</span> [<span class="st">"Elizabeth"</span><span class="op">,</span> <span class="st">"Geneva"</span>]<span class="op">,</span> k<span class="op">:</span> <span class="dv">10</span><span class="op">,</span> t<span class="op">:</span> <span class="dv">1</span> })<span class="op">;</span></span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">postingList</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"Elizabeth"</span><span class="op">,</span> { follower<span class="op">:</span> <span class="st">"kw"</span><span class="op">,</span> limit<span class="op">:</span> <span class="dv">100</span> })<span class="op">;</span></span>
+<span id="cb7-10"><a href="#cb7-10" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">postingList</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"monster"</span>)<span class="op">;</span>                                 <span class="co">// a token of the dataset</span></span>
+<span id="cb7-11"><a href="#cb7-11" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-12"><a href="#cb7-12" aria-hidden="true" tabindex="-1"></a>(<span class="cf">await</span> client<span class="op">.</span><span class="fu">getFollower</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"kw"</span>))<span class="op">.</span><span class="at">lag</span><span class="op">;</span>      <span class="co">// items not processed yet</span></span>
+<span id="cb7-13"><a href="#cb7-13" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">syncFollower</span>(<span class="st">"papers_text"</span><span class="op">,</span> <span class="st">"kw"</span>)<span class="op">;</span>           <span class="co">// processes them</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>The source <code>keyword_field:repo</code> gives the keys of an item from its keywords: the values <code>v</code> of the keywords <code>repo=v</code>. The other sources are <code>keywords</code> and <code>doc_id</code>. <code>followerSearch</code> takes <code>vector</code> for one partition, <code>name=value</code>, or <code>keys</code> for a keyword follower. It throws a <code>TypeError</code> before the request when it receives both or neither. A partition has no graph, so it has no calibration and its search takes no <code>minrecall</code>.</p>
 <p>A key source or a kind of a plugin of the server is named <code>Plugin.name</code>. With options, it is an object:</p>
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb8"><pre class="sourceCode ts code-with-copy"><code class="sourceCode typescript"><span id="cb8-1"><a href="#cb8-1" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">listPlugins</span>()<span class="op">;</span>     <span class="co">// { plugins: [{ name: "Decades", key_sources: ["Decades.decade"], ... }] }</span></span>
 <span id="cb8-2"><a href="#cb8-2" aria-hidden="true" tabindex="-1"></a><span class="cf">await</span> client<span class="op">.</span><span class="fu">createFollower</span>(<span class="st">"papers"</span><span class="op">,</span> { name<span class="op">:</span> <span class="st">"by_decade"</span><span class="op">,</span> kind<span class="op">:</span> <span class="st">"partition"</span><span class="op">,</span></span>
@@ -589,7 +565,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 </section>
 <section id="administration" class="level2">
 <h2 class="anchored" data-anchor-id="administration">9. Administration</h2>
-<p><code>createToken</code>, <code>listTokens</code>, <code>revokeToken</code> and <code>pruneTokens</code> manage the tokens, and need the <code>admin</code> permission. The token is in the response of <code>createToken</code> only. <code>unloadDataset</code> and <code>reloadDataset</code> close and open a dataset without stopping the server. <code>getLog</code> reads the operation log of a dataset. <code>jobsGc</code> removes the finished jobs older than <code>retention_seconds</code>, one day by default. The <a href="../server/manual.html#tokens">server manual</a> describes the permissions.</p>
+<p><code>unloadDataset</code> and <code>reloadDataset</code> close and open a dataset without stopping the server. <code>getLog</code> reads the operation log of a dataset. <code>jobsGc</code> removes the finished jobs older than <code>retention_seconds</code>, one day by default. The server has no authentication: the <a href="../server/manual.html#access">server manual</a> says who can call these routes.</p>
 </section>
 <section id="tests" class="level2">
 <h2 class="anchored" data-anchor-id="tests">10. Tests</h2>
@@ -597,7 +573,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb9"><pre class="sourceCode bash code-with-copy"><code class="sourceCode bash"><span id="cb9-1"><a href="#cb9-1" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> server/node</span>
 <span id="cb9-2"><a href="#cb9-2" aria-hidden="true" tabindex="-1"></a><span class="ex">npm</span> install</span>
 <span id="cb9-3"><a href="#cb9-3" aria-hidden="true" tabindex="-1"></a><span class="ex">npm</span> test</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
-<p>The tests against a server are in <code>test/server.test.ts</code> and <code>test/auth.test.ts</code>. They run in the full level of the server’s suite, in <code>server/test/api/test_21_node_client.jl</code>, which starts the server, builds the client and runs them. That file uses the <code>node</code> of the environment variable <code>SSE_NODE</code>, or the one in <code>PATH</code>. When that <code>node</code> is older than 22, the file skips the tests and prints why. CI runs the tests without a server with Node.js 22 and 24.</p>
+<p>The tests against a server are in <code>test/server.test.ts</code>. They run in the full level of the server’s suite, in <code>server/test/api/test_21_node_client.jl</code>, which starts the server, builds the client and runs them. That file uses the <code>node</code> of the environment variable <code>SSE_NODE</code>, or the one in <code>PATH</code>. When that <code>node</code> is older than 22, the file skips the tests and prints why. CI runs the tests without a server with Node.js 22 and 24.</p>
 
 
 </section>

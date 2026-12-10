@@ -16,9 +16,8 @@ using Dates
     admin_workdir = mktempdir()
     job_mgr = Jobs.init_job_manager(admin_workdir)
     executor = LocalCLIExecutor()
-    token_mgr = Tokens.open_token_manager(admin_workdir)
     app2 = AppState(
-        admin_workdir, job_mgr, executor, token_mgr,
+        admin_workdir, job_mgr, executor,
         Dict{String, SimilaritySearchEngine.EmbeddedEngine}(), ReentrantLock(),
     )
 
@@ -108,7 +107,7 @@ using Dates
 
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:10]]
-        resp = HTTP.post("$base_url/datasets/admin_reload_ds/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/admin_reload_ds/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
 
         resp = HTTP.post("$base_url/datasets/admin_reload_ds/delete", [], JSON.json(Dict("_id" => 4)))

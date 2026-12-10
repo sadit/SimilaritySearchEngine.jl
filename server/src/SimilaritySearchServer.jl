@@ -16,7 +16,7 @@ import SimilaritySearchEngine as SSE
 # Schema/Persistence/Dataset/IndexEngine used to be defined locally here (include'd from
 # schema.jl/persistence.jl/dataset.jl/index_engine.jl) -- extracted verbatim into the new
 # SimilaritySearchEngine.jl package (CHANGELOG.md §8.5, chunk 22), since none of the four ever
-# depended on anything else in this package (Jobs/Tokens/Telemetry/Executors/Server
+# depended on anything else in this package (Jobs/Telemetry/Executors/Server
 # are HTTP/CLI-specific glue that stayed behind). The bare `using SimilaritySearchEngine.X`
 # form below reproduces the exact same bare-name availability the old `include`d-then-
 # nested-`module` definitions gave -- both the plain module-name binding every nested
@@ -38,13 +38,11 @@ include("interactive.jl")
 include("ctl.jl")
 include("ctl_handlers.jl")
 include("telemetry.jl")
-include("tokens.jl")
 include("jobs.jl")
 include("executors.jl")
 include("server.jl")
 
 using .Telemetry
-using .Tokens
 using .Server
 using .Jobs
 using .Executors
@@ -75,6 +73,31 @@ function resolve_batch_threads_pct(resources_cfg::AbstractDict)
 end
 
 """
+    is_loopback_host(host) -> Bool
+
+Whether `host` is an address of the loopback interface: `localhost`, `::1`, or an IPv4 address
+of `127.0.0.0/8`. `serve` writes a warning when it listens on another address, because the
+server has no authentication.
+"""
+is_loopback_host(host::AbstractString) =
+    lowercase(host) == "localhost" || host in ("::1", "[::1]") || occursin(r"^127\.\d{1,3}\.\d{1,3}\.\d{1,3}$", host)
+
+"""
+    warn_open_host(host, port) -> Bool
+
+Writes one warning to the log when `host` is not a loopback address, and returns whether it
+wrote it. The server has no authentication (PLAN.md §5.18): an application or a reverse proxy
+in front of it decides who can call it, and on another address every route is open.
+"""
+function warn_open_host(host::AbstractString, port::Integer)
+    is_loopback_host(host) && return false
+    @warn "The server has no authentication, and it listens on $host, which is not a loopback address: every " *
+        "route is open to whoever can reach $host:$port. Listen on 127.0.0.1 and put an application or a " *
+        "reverse proxy that authenticates its callers in front of the server."
+    return true
+end
+
+"""
     run_serve(host::String, port::Int, workdir::String) -> Cint
 
 The actual "start serving" body -- extracted out of `main`'s `serve` branch so both the
@@ -84,34 +107,21 @@ handler mapping regardless of how the arguments were collected" principle
 `dispatch_command`/`dispatch_ctl_command` already apply to their own binaries.
 """
 function run_serve(host::String, port::Int, workdir::String;
-                   auth_enabled::Bool=false, batch_threads_pct::Real=20,
+                   batch_threads_pct::Real=20,
                    max_concurrent_queries::Int=0,
                    follower_check_seconds::Real=Server.DEFAULT_FOLLOWER_CHECK_SECONDS,
                    gzip::Bool=Server.DEFAULT_GZIP, gzip_min_bytes::Int=Server.DEFAULT_GZIP_MIN_BYTES)::Cint
     job_mgr = Jobs.init_job_manager(workdir)
     executor = Executors.LocalCLIExecutor()
-    token_mgr = Tokens.open_token_manager(workdir)
 
-    # Refused here rather than at the first request: with authentication enabled and no token
-    # defined, every endpoint would answer 401 and the server would serve nothing.
-    if auth_enabled && !Tokens.any_token_exists(token_mgr)
-        println(stderr, "Error: [auth] enabled is true and this workdir holds no token, so no request could be answered.")
-        println(stderr, "Create the first one against the workdir, then start the server again:")
-        println(stderr, "    similarity-search add-token --user admin --permissions \"admin:*\" --workdir ", workdir)
-        println(stderr, "(`similarity-search-ctl add-token` talks to a running server, so it cannot create this one.)")
-        Tokens.close_token_manager(token_mgr)
-        return 1
-    end
-    auth_enabled || println("Authentication is disabled: every /api/v1 endpoint answers without a token ([auth] enabled in config.toml).")
+    warn_open_host(host, port)
 
     app = Server.AppState(
         workdir,
         job_mgr,
         executor,
-        token_mgr,
         Dict{String, SimilaritySearchEngine.EmbeddedEngine}(),
         ReentrantLock(),
-        auth_enabled,
         Server.query_slot_count(Threads.nthreads(), batch_threads_pct, max_concurrent_queries),
         Server.inprocess_batch_cap(Threads.nthreads(), batch_threads_pct)
     )
@@ -236,20 +246,25 @@ function main_serve(args::Vector{String})::Cint
         return Base.invokelatest(run_interactive_serve, config_path)
     end
 
-    config = load_config(config_path)
+    config = try
+        load_config(config_path)
+    catch e
+        e isa Union{ConfigError,TOML.ParserError} || rethrow()
+        println("Error: ", sprint(showerror, e))
+        println("Correct ", config_path, ", and start the server again.")
+        return Cint(1)
+    end
     println("Starting SimilaritySearchServer with config from ", config_path)
 
     server_cfg = get(config, "server", Dict{String, Any}())
     paths_cfg = get(config, "paths", Dict{String, Any}())
     serve_args = parsed_args["serve"]
 
-    auth_cfg = get(config, "auth", Dict{String, Any}())
     resources_cfg = get(config, "resources", Dict{String, Any}())
 
     host = something(get(serve_args, "host", nothing), get(server_cfg, "host", "127.0.0.1"))
     port = something(get(serve_args, "port", nothing), get(server_cfg, "port", 8080))
     workdir = something(get(serve_args, "workdir", nothing), get(paths_cfg, "workdir", "data"))
-    auth_enabled = get(auth_cfg, "enabled", false) === true
     batch_threads_pct = resolve_batch_threads_pct(resources_cfg)
     configured_slots = get(resources_cfg, "max_concurrent_queries", 0)
     max_concurrent_queries = configured_slots isa Integer ? Int(configured_slots) : 0
@@ -273,7 +288,7 @@ function main_serve(args::Vector{String})::Cint
 
     # The code of a plugin was defined after this function was compiled; `invokelatest` runs the
     # server in the world that has it.
-    return Base.invokelatest(run_serve, host, port, workdir; auth_enabled, batch_threads_pct, max_concurrent_queries,
+    return Base.invokelatest(run_serve, host, port, workdir; batch_threads_pct, max_concurrent_queries,
                              follower_check_seconds, gzip, gzip_min_bytes)
 end
 

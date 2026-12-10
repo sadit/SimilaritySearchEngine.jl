@@ -145,17 +145,17 @@ end
 
 @testset "quantized project: filters, batches and partitions" begin
     rows = quant_rows(300)
-    items = [DenseItem(Float32.(r["vector"]); doc_id=r["doc_id"], meta=Dict{String,Any}("part" => isodd(i) ? "odd" : "even"))
+    items = [DenseItem(Float32.(r["vector"]); doc_id=r["doc_id"], keywords=["part=" * (isodd(i) ? "odd" : "even")])
              for (i, r) in enumerate(rows)]
     for index in (Exhaustive(), Graph())
         mktempworkdir() do workdir
-            h = create_project(workdir, "p", DenseVectors(; index, storage=Quantized(SQ(8)));
-                               partitions=PartitionBy("part"; graph_min=index isa Graph ? 50 : nothing))
+            h = create_project(workdir, "p", DenseVectors(; index, storage=Quantized(SQ(8))))
+            create_follower(h, "part", PartitionFollower(KeywordField("part")))
             append_items!(h, items)
             index!(h)
-            res = search(h, items[2].vector, 10; partition="even")
+            res = search(open_follower(h, "part=even"), items[2].vector, 10)
             @test length(res) == 10 && all(r -> iseven(r._id), res)
-            res = search(h, items[3].vector, 10; filter=(rec, m) -> m !== nothing && m["part"] == "odd")
+            res = search(h, items[3].vector, 10; filter=rec -> "part=odd" in rec.keywords)
             @test all(r -> isodd(r._id), res)
             batch = search(h, [items[i].vector for i in 1:5], 3)
             @test all(b -> length(b) == 3, batch)
@@ -165,7 +165,7 @@ end
                 @test [_ids(b) for b in batch] == [_ids(search(h, items[i].vector, 3)) for i in 1:5]
             close_project!(h)
             h = open_project(workdir, "p")
-            @test all(r -> iseven(r._id), search(h, items[2].vector, 10; partition="even"))
+            @test all(r -> iseven(r._id), search(open_follower(h, "part=even"), items[2].vector, 10))
             close_project!(h)
         end
     end

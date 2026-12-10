@@ -15,7 +15,7 @@ export AbstractSearchEngine, DenseEngine, SparseEngine, FullTextEngine
 export GraphBackend, ExactBackend, SparseBackend, TextBackend, backend_tag, payload_kind
 export ReadWriteLock, read_lock, write_lock
 export ContextPool, checkout!, checkin!
-export create_engine, restore_engine, snapshot_state, extra_state_fields, build_exact_index, indexed_length, document_tokens, add_item!, index!, search_live, mark_deleted!
+export create_engine, restore_engine, snapshot_state, extra_state_fields, build_exact_index, indexed_length, document_tokens, add_item!, index!, fit_text_profile!, search_live, mark_deleted!
 export stored_payload
 export calibrate!, current_beamsearch, OptBeamSearch, CalibrationLevel, DEFAULT_MINRECALL_LEVELS
 export direct_neighbors, apply_searchgraph_vectors!, build_searchgraph
@@ -236,8 +236,8 @@ does this project's vocabulary come from", in the order worth preferring them:
    inherited rather than derived. Read its docstring for what the refit narrows and what
    `refit=false` keeps -- the two answer different needs.
 2. [`BaseProfile`](@ref)`(profile)` -- a profile the caller already has, used as it is.
-3. [`FitFromCorpus`](@ref)`(textconfig)` -- no base profile: fit one here, from this project's
-   own staged corpus.
+3. [`FitFromCorpus`](@ref)`(textconfig)` -- no base profile: fit one here, from the texts
+   appended to this project before its first `index!`.
 
 There is no default and no `nothing`, because the third is a trap worth being made to choose.
 Fitting from the project's own corpus is delegated to `TextSearch.fit_profile`, which runs the
@@ -283,7 +283,7 @@ end
                   min_ndocs=1, max_documents=1000, stopwords=nothing,
                   encoder=NamedTuple(), expansion=NamedTuple(), lemmas=NamedTuple())
 
-Fit this project's text model from its own staged corpus, under `textconfig` -- the
+Fit this project's text model from the texts appended before its first `index!`, under `textconfig` -- the
 corpus-independent policy (normalization, tokenization, `language`), with no base profile.
 This is the explicit form of "I have no pre-fitted model", and the least good of the three
 choices: see [`AbstractTextModelSpec`](@ref) for what it costs and [`DefaultProfile`](@ref)
@@ -298,9 +298,9 @@ bare vocabulary-and-weights pass takes 0.2s.
 
 # `max_documents` is why this is affordable at all
 
-The fit reads at most `max_documents` of the staged corpus (1,000 by default), sampled by an
-even stride across it rather than taken from the front -- the front is whatever batch arrived
-first, one book or one import, and a stride spans everything staged. Without the cap the cost
+The fit reads at most `max_documents` of those texts (1,000 by default), sampled by an
+even stride across them rather than taken from the front -- the front is whatever batch arrived
+first, one book or one import, and a stride spans everything appended. Without the cap the cost
 grows with the corpus: the same pipeline over 300,000 paragraphs took 863s.
 
 The cap is a real trade, not a free win, and it cuts the wrong way from the one thing this path
@@ -604,47 +604,17 @@ returns -- never during one.
 maybe_trim_cache!(adj) = nothing
 
 """
-    DensePartition
-
-One partition of a dense project (CHANGELOG.md §5.10): the `_id`s of its members, and the graph that
-searches them once there are enough of them.
-
-- `ids`: the `_id`s of the members, ascending. It is the `map` of the `SubDatabase` that the
-  graph and the exact scan read, so appending to it adds members to both. On a `SearchGraph`
-  project it holds only indexed items.
-- `graph`: a `SearchGraph` over that `SubDatabase`, or `nothing` while the partition has fewer
-  members than the threshold. Its ids are positions in `ids`.
-- `ctx`: the context that inserts into `graph`, with the observer that saves its ranges.
-- `opt_beamsearch`: the levels [`calibrate!`](@ref) tuned for this graph. A search never fills
-  it.
-"""
-mutable struct DensePartition
-    ids::Vector{UInt32}
-    graph::Union{Nothing,SearchGraph}
-    ctx::Union{Nothing,SearchGraphContext}
-    opt_beamsearch::OptBeamSearch
-end
-
-"""
     DensePartitions
 
-The partitions of a dense project (CHANGELOG.md §5.10), by partition number.
+The partitions of a dense leader that a partition follower holds (CHANGELOG.md §5.11), by partition
+number. A partition has no index of its own: a search scans its members.
 
-- `graph_min`: the number of members from which a partition has its own graph. `typemax(Int)`
-  on an exact project, which never builds one.
-- `on_change`: `number -> (index, sp, ep) -> nothing`, the observer that saves a range of the
-  graph of partition `number`, or `nothing`.
-- `minrecall`: the target the context of each graph tunes its `BeamSearch` toward while it
-  grows, the one of the global graph.
-- `maxbatches`: the batch cap of the context of each graph, the one of the global graph.
-- `scan_pool`: the contexts of the exact scans of the partitions without a graph.
+- `parts`: the `_id`s of the members of each partition, ascending. Each list is the `map` of the
+  `SubDatabase` that the scan reads. On a `SearchGraph` leader it holds only indexed items.
+- `scan_pool`: the contexts of the scans.
 """
 mutable struct DensePartitions
-    graph_min::Int
-    parts::Dict{UInt32,DensePartition}
-    on_change::Union{Nothing,Function}
-    minrecall::Union{Nothing,Float32}
-    maxbatches::Union{Nothing,Int}
+    parts::Dict{UInt32,Vector{UInt32}}
     scan_pool::ContextPool
 end
 
@@ -671,8 +641,6 @@ being defined-but-inert on the other.
 - `deleted_ids::Set{UInt32}`: logically deleted document ids -- `UInt32` across every engine
   kind, matching the id type search results come back as.
 - `lock::ReadWriteLock`: see its docstring for why a reader/writer lock and not a mutex.
-- `partitions::Union{Nothing,DensePartitions}`: the partitions of the project (CHANGELOG.md §5.10),
-  or `nothing` when it declares no partition field.
 - `quant::Union{Nothing,QuantState}`: the codes of the project, quantized (issue #1) or sketched
   (CHANGELOG.md §5.14), or `nothing` for a project of `Float32` vectors. See [`Quantized`](@ref) and
   [`Sketched`](@ref).
@@ -682,16 +650,13 @@ mutable struct DenseEngine{B} <: AbstractSearchEngine
     search_ctx_pool::ContextPool
     deleted_ids::Set{UInt32}
     lock::ReadWriteLock
-    # The partitions of the project (CHANGELOG.md §5.10), or `nothing` when it declares no partition
-    # field. Set by `enable_partitions!`.
-    partitions::Union{Nothing,DensePartitions}
     # The codes of the project, quantized (issue #1) or sketched (CHANGELOG.md §5.14), or `nothing`
     # for a project of `Float32` vectors. Set by `enable_quantization!`.
     quant::Union{Nothing,QuantState}
 end
 
 DenseEngine(backend::B, search_ctx_pool::ContextPool, deleted_ids::Set{UInt32}, lock::ReadWriteLock) where {B} =
-    DenseEngine{B}(backend, search_ctx_pool, deleted_ids, lock, nothing, nothing)
+    DenseEngine{B}(backend, search_ctx_pool, deleted_ids, lock, nothing)
 
 """
     isquantized(engine) -> Bool
@@ -734,8 +699,8 @@ over the weights, or one of `Dist.Sets.*` over the nonzero positions.
 
 New with this restructuring, and the point of it. An inverted file and its distance used to be
 reachable only through a text engine, which meant a caller holding sparse vectors had to
-pretend to have text: fit a profile it did not want, stage strings it did not have. This is the
-layer that was implied and missing -- vocabulary-free, no profile, no staged text.
+pretend to have text: fit a profile it did not want, append strings it did not have. This is the
+layer that was implied and missing -- vocabulary-free, no profile, no text.
 
 Which is also why BM25 is not one of its distances. `BM25InvertedFile` holds a `Vocabulary` and
 scores from `getndocs`/`avgdoclen`; BM25 is not a metric over sparse vectors but a scoring rule
@@ -761,16 +726,16 @@ them into something an inverted file can index, and searches through whichever i
 backend names.
 
 This replaced BM25Engine and InvertedFileEngine, which were near-duplicates -- the same
-staged text, the same profile, the same deferred fit -- differing in which library index they
+pending texts, the same profile, the same deferred fit -- differing in which library index they
 built and how a query was encoded against it. Both of those are the backend's business now (see
 [`GraphBackend`](@ref) for the family), so the scheme a caller wants (BM25, tf-idf, a set
 similarity) is a field rather than a type.
 
 Untrained (`backend.index === nothing`, `profile === nothing`) until either a
 [`BaseProfile`](@ref)/[`DefaultProfile`](@ref) supplies a profile at creation or the first
-[`index!`](@ref index!(::FullTextEngine)) call produces one. `add_item!`/`append_items!` only
-ever *stage* raw text; `index!` is the explicit step that trains, when it has to, and
-encodes/indexes the backlog.
+[`index!`](@ref index!(::FullTextEngine)) call produces one. `add_item!` holds a text in memory;
+`index!` is the explicit step that trains, when it has to, and indexes the texts it holds. The
+engine keeps the index of a text, not the text (PLAN.md §5.18).
 
 # Fields
 - `backend::TextBackend`: the inverted file (or `nothing`), its context, which kind it is, and
@@ -782,16 +747,15 @@ encodes/indexes the backlog.
 - `fitspec::Union{Nothing, DeferredFit}`: what the deferred training does, consulted only by the
   `index!` call that has to produce a profile and never again. `nothing` for a project created
   from a [`BaseProfile`](@ref), which has nothing to defer.
-- `staged::Vector{String}`: every raw text ever staged, in insertion order -- the text-engine
-  counterpart of a dense backend's `.db`. `index!` catches up the range
-  `(index === nothing ? 0 : length(index))+1:length(staged)`.
+- `pending::Vector{String}`: the texts added since the last `index!`, in insertion order. They
+  are in memory only, and `index!` indexes them as one block and empties the list.
 - `search_ctx_pool`, `deleted_ids`, `lock`: as on [`DenseEngine`](@ref).
 """
 mutable struct FullTextEngine <: AbstractSearchEngine
     backend::TextBackend
     profile::Union{Nothing, TextProfile}
     fitspec::Union{Nothing, DeferredFit}
-    staged::Vector{String}
+    pending::Vector{String}
     search_ctx_pool::ContextPool
     deleted_ids::Set{UInt32}
     lock::ReadWriteLock
@@ -945,8 +909,8 @@ end
 
 Restores the graph structure of `index`, whose database already holds its objects: the saved
 direct neighbors of objects `1:graph_len` (`load_neighbors(i)`), then the reverse links, once.
-Sets `index.len[]` to `graph_len`. Used by [`build_searchgraph`](@ref) for the global graph and
-by [`restore_partition!`](@ref) for the graph of a partition.
+Sets `index.len[]` to `graph_len`. Used by [`build_searchgraph`](@ref), and for the graph of a
+quantized project.
 """
 function restore_adjacency!(index::SearchGraph, load_neighbors::Function, graph_len::Integer)
     if graph_len > 0
@@ -1011,9 +975,9 @@ text_vocabulary(engine::AbstractSearchEngine) = (p = text_profile(engine); p ===
 
 At most `max_documents` of `corpus`, taken by an even stride rather than from the front.
 
-The front of a staged corpus is whatever batch arrived first -- one book, one import, one day's
+The front of a corpus is whatever batch arrived first -- one book, one import, one day's
 ingest -- so a prefix is a biased sample of exactly the axis a text model should not be biased
-on. A stride spans everything staged and needs no RNG, so two runs over the same corpus fit the
+on. A stride spans the whole corpus and needs no RNG, so two runs over the same corpus fit the
 same model. `max_documents <= 0` means no cap.
 """
 function _sample(corpus, max_documents::Integer)
@@ -1365,8 +1329,7 @@ project holds, its index, its distance, `minrecall` and `dimension` are in the
 full save right after `create_engine`; later mutations save the one or two fields they change.
 
 No engine carries its index. An exact dense engine of `Float32` vectors is rebuilt from the
-project's dense-vector file (issue #3). Until 2026-11-22 it saved its whole index in `:index`
-after each inserted item, which made an append of `n` items write `O(n²)` bytes. The other
+project's dense-vector file (issue #3). The other
 engines carry what their `build_*` function needs to replay their saved insertion blocks:
 
 - a graph-backed dense project: `opt_beamsearch`, `beamsearch` and `hints` (see
@@ -1374,12 +1337,12 @@ engines carry what their `build_*` function needs to replay their saved insertio
 - a quantized dense project: also `encoder`, the fitted encoder, or `nothing`;
 - a text project: `profile` and `fitspec` (see [`invertedfile_objects`](@ref)).
 
-No backend includes `staged`/`.db`'s raw items either, for the same reason: those
-live in their own dedicated, incrementally-persisted store (a `SearchGraph`'s
-`MMapMatrixDatabase` file, a text engine's `Persistence.StagedTextStore`), not a plain
+No backend includes the raw vectors of `.db` either, for the same reason: those
+live in their own store, written as it grows (the `MMapMatrixDatabase` file of a dense
+project), not in a plain
 `EngineStore` field -- rewriting the whole (potentially large, ever-growing) staged
 sequence into `EngineStore` on every mutation is exactly the "single ever-growing blob"
-this design avoids. A caller restoring any of them assembles `staged`/`vector_blocks`
+this design avoids. A text engine keeps no text. A caller restoring a dense engine assembles `vector_blocks`
 into the `state` NamedTuple by hand from that dedicated store (see [`restore_engine`](@ref)'s
 docstring) rather than getting it from `snapshot_state`.
 """
@@ -1427,8 +1390,7 @@ reopened project keeps autotuning toward the same target instead of reverting to
 other default. `on_change`/`log_io` are as in [`create_engine`](@ref).
 
 An exact dense project's `state` carries its `index`, built by [`build_exact_index`](@ref)
-from the dense-vector file, or read from the `:index` field of a project saved before
-2026-11-22 (issue #3). Every other kind carries what its own `build_*` function needs instead:
+from the dense-vector file (issue #3). Every other kind carries what its own `build_*` function needs instead:
 - `DenseEngine{GraphBackend}`: `distance`, `vector_blocks` (`Persistence.load_dense_vector_blocks(dense_vectors_store)`),
   `load_neighbors` (typically `i -> Persistence.load_neighbors(adjacency_store, i)`),
   `graph_len` (`Persistence.load_field(store, :graph_len, 0)` -- may be `< length` of the
@@ -1442,10 +1404,8 @@ from the dense-vector file, or read from the `:index` field of a project saved b
 - `FullTextEngine`: `profile`, `fitspec`, `prebuilt_index` (the index assembled from what was
   persisted, or `nothing` when the project has none yet), `adj_factory` (what a *new* index's
   posting lists are built around, since a project trained by its first
-  [`index!`](@ref index!(::FullTextEngine)) has no index at restore time), `distance`, and
-  `staged` (every raw text ever staged, flattened from `Persistence.load_staged_text_blocks`,
-  which can be longer than what the index holds if a backlog was still pending an `index!` call
-  when the project last closed). Nothing is rebuilt here: a text index is assembled or absent.
+  [`index!`](@ref index!(::FullTextEngine)) has no index at restore time) and `distance`.
+  Nothing is rebuilt here: a text index is assembled or absent, and no text is pending.
   `edit_correction` is the value an index built later by `index!` uses (see
   [`_query_pipeline`](@ref)); it is not persisted, and `prebuilt_index` must already agree with it.
 - `SparseEngine`: `distance`, `dimension`, and `object_blocks` -- the same encoded posting-list
@@ -1463,8 +1423,7 @@ function restore_engine(::Val{:dense}, state; on_change::Union{Nothing,Function}
     if state.backend === :graph
         index = build_searchgraph(state.distance, state.vector_blocks, state.load_neighbors, state.graph_len)
         # The beam that `index!` tuned and the hints it picked (CHANGELOG.md §0, item 13). A project
-        # saved before these fields existed has neither: it keeps the library's default beam
-        # and starts each search from random points, until `index!` or `calibrate!`.
+        # that never ran `index!` has neither: it keeps the library's default beam.
         beamsearch = get(state, :beamsearch, nothing)
         beamsearch === nothing || (index.algo[] = beamsearch)
         hints = get(state, :hints, nothing)
@@ -1491,97 +1450,81 @@ function restore_engine(::Val{:text}, state; on_change::Union{Nothing,Function},
     kind = state.backend === :bm25 ? BM25InvertedFile :
            state.backend === :text_inverted_file ? TextInvertedFile :
            corrupted_storage("unknown text backend $(repr(state.backend)); expected :bm25 or :text_inverted_file")
-    # A text project's index is assembled from what was persisted (posting lists on disk,
-    # document vectors resident -- see `Persistence.InvertedIndexStore`) or it does not exist
-    # yet, in which case `index!` is what builds one from the staged text. Nothing is ever
-    # recomputed here.
-    index = state.prebuilt_index
+    # The index of a text project is assembled from what was persisted (posting lists on disk,
+    # document vectors in memory -- see `Persistence.InvertedIndexStore`). A project with a
+    # profile and no document has an empty index, as when it was created: `engine.backend.index`
+    # is `nothing` only while the project has no profile.
+    index = state.prebuilt_index === nothing && profile !== nothing ?
+        _text_index(profile, kind, state.distance, state.adj_factory, state.edit_correction) :
+        state.prebuilt_index
     backend = TextBackend(index, InvertedFileContext(; _batch_cap(maxbatches)..., _engine_logging(on_change, log_io)...),
                           kind, state.distance, state.adj_factory, state.edit_correction)
-    FullTextEngine(backend, profile, state.fitspec, state.staged,
+    FullTextEngine(backend, profile, state.fitspec, String[],
                    ContextPool(_search_context(InvertedFileContext)), state.deleted_ids, ReadWriteLock())
 end
 
 restore_engine(::Val{K}, state; on_change, log_io, maxbatches) where {K} =
-    corrupted_storage("unknown project kind $(repr(K)); this version restores :dense, :sparse and :text. A " *
-          "project written before the engine kinds were restructured records a Julia type there " *
-          "instead of a symbol, and cannot be read by this version.")
+    corrupted_storage("unknown project kind $(repr(K)); this version restores :dense, :sparse and :text")
 
 
 
 """
+    fit_text_profile!(engine::FullTextEngine) -> Bool
+
+Fits the profile of an engine created from a [`FitFromCorpus`](@ref) or a
+[`DefaultProfile`](@ref), from the texts it holds (`engine.pending`), and returns `true`. Does
+nothing, and returns `false`, when the engine has a profile. `TextSearch.jl` needs a vocabulary
+before an index can be built, and it does not fit one again: the texts added before this call
+are the training corpus, and a token that is not in them is out of vocabulary in every later
+block. Raises `NothingStaged` when the engine has no profile and holds no text.
+
+It is a step of its own so that the caller saves the profile before [`index!`](@ref
+index!(::FullTextEngine)) writes the first block of the index: a project never holds an index
+without the profile that reads it.
+"""
+function fit_text_profile!(engine::FullTextEngine)
+    write_lock(engine.lock) do
+        engine.profile === nothing || return false
+        isempty(engine.pending) &&
+            nothing_staged("this text project has nothing appended yet -- add_item!/append_items! at least one item before calling index!")
+        engine.profile = train_profile(engine.fitspec, engine.pending)
+        return true
+    end
+end
+
+"""
     index!(engine::FullTextEngine)
-    index!(engine::FullTextEngine)
 
-Catches up encoding/indexing over whatever's been staged into `engine.staged` since the
-last call (or since creation) -- the exact same contract as
-[`index!`](@ref index!(::DenseEngine{GraphBackend})): idempotent, safe to call any number of
-times, only ever processes the backlog (`(engine.backend.index === nothing ? 0 :
-length(engine.backend.index))+1:length(engine.staged)`), and a no-op when nothing new is staged.
+Indexes the texts added since the last call (`engine.pending`), as one block, and drops them
+from memory: the engine keeps the index of a text, and not the text (PLAN.md §5.18). It is safe
+to call any number of times, and it does nothing when no text is pending.
 
-If this engine was created from a [`FitFromCorpus`](@ref), the first call additionally runs
-that fit (see [`fit_profile`](@ref)) over *every* text staged so far (`engine.staged`, not
-just what's staged in this particular call) and builds the real index against the resulting
-profile -- `TextSearch.jl` needs a `Vocabulary` before either index type can be constructed at
-all, and retraining isn't supported, so this only ever happens once per engine, whichever
-`index!` call first finds `engine.profile === nothing`. Tokens never seen at that fit are
-out-of-vocabulary on every later batch and silently dropped when encoded (a `TextSearch.jl`
-limitation, not a bug in this package) -- if `engine.staged` at first-`index!` time isn't
-representative of the text you'll keep appending, later recall will suffer.
+An engine created from a [`FitFromCorpus`](@ref) or a [`DefaultProfile`](@ref) fits its profile
+first, when it has none (see [`fit_text_profile!`](@ref)). An engine created from a
+[`BaseProfile`](@ref) was trained before its first item, so its vocabulary does not depend on
+what was appended first. Prefer it for a corpus that grows.
 
-An engine created from a [`BaseProfile`](@ref) skips all of that: it was trained before the
-first item was ever staged, so every call here is a pure catch-up and the vocabulary never
-depends on what happened to be appended first. That is the shape to prefer for anything but a
-self-contained corpus -- see [`create_engine`](@ref), which makes the choice explicit.
+`add_item!` on a `FullTextEngine` holds a text in `engine.pending`, as it stages a vector on a
+`DenseEngine{GraphBackend}`: the item is searchable after this call.
 
-`add_item!`/`append_items!` on a `FullTextEngine` only ever stage raw
-text into `engine.staged` -- exactly like `DenseEngine{GraphBackend}`, they do *not* make new
-items searchable by themselves; [`search_live`](@ref) only ever sees items this has
-processed. `DenseEngine{<:ExactBackend}` (`ExhaustiveSearch`/`ParallelExhaustiveSearch`) is the one
-engine kind with no such split at all -- it always evaluates directly against `db`, so it
-has no `index!` method of its own.
-
-Errors if `engine.staged` is completely empty (nothing has ever been staged) -- mirrors
-`index!(engine::DenseEngine{GraphBackend})`'s empty-`.db` error.
-
-# Rebuilding a project written before the index was persisted
-
-A text project persists its index (`Persistence.InvertedIndexStore`); one written before that
-has only the raw objects it saved, which nothing reads anymore. Such a project opens with its
-profile and its staged text intact and no index at all, and one call rebuilds it:
-
-```julia
-h = open_project(workdir, dataset)
-index!(h)     # re-indexes every staged text, and persists the result
-```
-
-That works because the staged text was always persisted in full, independently of the index,
-so the rebuild has the same input the original indexing had. It is a deliberate one-line
-procedure rather than an automatic migration: this package has no released version and no
-project large enough to make an invisible, once-per-project rebuild worth the code that would
-have to keep the old format readable.
+Raises `NothingStaged` when the engine holds no text and has indexed none.
 """
 function index!(engine::FullTextEngine)
     write_lock(engine.lock) do
-        n = length(engine.staged)
-        n == 0 && nothing_staged("this text project has nothing staged yet -- add_item!/append_items! at least one item before calling index!")
-        already = engine.backend.index === nothing ? 0 : length(engine.backend.index)
-        if engine.profile === nothing
-            engine.profile = train_profile(engine.fitspec, engine.staged)
+        n = length(engine.pending)
+        if n == 0
+            (engine.backend.index === nothing || length(engine.backend.index) == 0) &&
+                nothing_staged("this text project has nothing appended yet -- add_item!/append_items! at least one item before calling index!")
+            return engine
         end
+        engine.profile === nothing && (engine.profile = train_profile(engine.fitspec, engine.pending))
         if engine.backend.index === nothing
-            # Either the profile was just trained (a project's first index! call), or the project
-            # has a profile and no persisted index -- the pre-persistence shape this rebuilds from
-            # staged text. One statement covers both: an engine with a profile and no index gets
-            # one, and the block below then indexes everything staged.
             engine.backend.index = _text_index(engine.profile, engine.backend.kind,
                                                engine.backend.distance, engine.backend.adj_factory,
                                                engine.backend.edit_correction)
-            already = 0
         end
-        already < n || return engine
-        texts = view(engine.staged, already+1:n)
-        _index_text_block!(engine, texts, already)
+        _index_text_block!(engine, engine.pending, length(engine.backend.index))
+        empty!(engine.pending)
     end
     return engine
 end
@@ -1705,16 +1648,10 @@ the interval then describes the tuning queries, and it is optimistic for other q
 - `nboot`: the number of resamples behind each interval; at least 2.
 - `confidence`: the level of each interval, strictly between 0 and 1.
 - `rng`: draws the query samples and the resamples, so that a run can be repeated.
-- `partition`: the number of a partition with a graph (CHANGELOG.md §5.10). Calibrates that graph
-  and stores the levels in its own table instead of the global one. Raises `InvalidOption`
-  for a partition without a graph.
-- `partitions`: the set of partitions that `partition` belongs to, when it is not the one of
-  `engine`: the set of a partition follower (CHANGELOG.md §5.11).
 """
 function calibrate!(engine::DenseEngine{GraphBackend}; levels=DEFAULT_MINRECALL_LEVELS, numqueries::Int=64,
                     ksearch::Int=10, queries=nothing, tradeoff::Real=1.5, transition=(-1, 1),
-                    nboot::Int=1000, confidence::Real=0.95, rng::AbstractRNG=default_rng(),
-                    partition::Union{Nothing,Integer}=nothing, partitions::Union{Nothing,DensePartitions}=nothing)
+                    nboot::Int=1000, confidence::Real=0.95, rng::AbstractRNG=default_rng())
     tradeoff > 1 && isfinite(tradeoff) ||
         invalid_option(:tradeoff, "tradeoff must be a finite number above 1; got $tradeoff")
     length(transition) == 2 && all(isfinite, transition) && transition[1] <= transition[2] ||
@@ -1725,10 +1662,7 @@ function calibrate!(engine::DenseEngine{GraphBackend}; levels=DEFAULT_MINRECALL_
     target_levels = levels isa Real ? Float32[levels] : Float32.(levels)
 
     write_lock(engine.lock) do
-        index, ctx, table = partition === nothing ?
-            (engine.backend.index, engine.backend.ctx, engine.backend.opt_beamsearch) :
-            partitions === nothing ? _partition_graph_parts(engine, UInt32(partition)) :
-                                     _partition_graph_parts(engine, partitions, UInt32(partition))
+        index, ctx, table = engine.backend.index, engine.backend.ctx, engine.backend.opt_beamsearch
         tuning, measuring, heldout = _calibration_queries(index, queries, numqueries, rng)
         gold = _calibration_gold(index, ctx, measuring, ksearch)
         map(target_levels) do r
@@ -1924,32 +1858,6 @@ function index!(engine::DenseEngine{GraphBackend})
     return engine
 end
 
-"""
-    index!(engine::DenseEngine{GraphBackend}, partition_members::Function) -> Vector{UInt32}
-
-[`index!`](@ref index!(::DenseEngine{GraphBackend})) for a partitioned project (CHANGELOG.md §5.10).
-After the global graph indexes its backlog, `partition_members(ids)` returns the partition
-numbers of each newly indexed id, and the ids join their partitions. Then every partition graph
-indexes its new members, and every partition that reached the threshold gets its graph. All of
-it runs under one write lock, so no search sees a partition between the two steps.
-
-Returns the numbers of the partitions whose graph changed.
-"""
-function index!(engine::DenseEngine{GraphBackend}, partition_members::Function)
-    write_lock(engine.lock) do
-        index = engine.backend.index
-        n = length(database(index))
-        n == 0 && nothing_staged("DenseEngine{GraphBackend} has nothing staged yet -- add_item!/append_items! at least one vector before calling index!")
-        before = length(index)
-        SimilaritySearch.index!(index, engine.backend.ctx)
-        after = length(index)
-        parts = engine.partitions
-        parts === nothing && return UInt32[]
-        after > before && _add_members!(parts, before + 1, partition_members(before+1:after))
-        return _index_partition_graphs!(engine)
-    end
-end
-
 index!(engine::DenseEngine{<:ExactBackend}) = engine
 index!(engine::SparseEngine) = engine
 
@@ -1959,10 +1867,10 @@ index!(engine::SparseEngine) = engine
 Adds a single item to the index. Thread-safe wrapper.
 For a `DenseEngine{GraphBackend}`, this only *stages* `item` (see `insert_dense!`) -- it
 does not become searchable until an explicit [`index!`](@ref index!(::DenseEngine{GraphBackend}))
-call. `FullTextEngine` have the exact same split: `item` is raw text,
-staged into `engine.staged` -- always allowed, whether or not the engine has been trained
-yet -- and does not get encoded/indexed until an explicit
-[`index!`](@ref index!(::FullTextEngine)) call. `DenseEngine{<:ExactBackend}`
+call. A `FullTextEngine` has the same split: `item` is a text,
+held in `engine.pending` -- whether or not the engine has been trained
+yet -- and it is indexed by an explicit
+[`index!`](@ref index!(::FullTextEngine)) call, which then drops the text. `DenseEngine{<:ExactBackend}`
 (`ExhaustiveSearch`/`ParallelExhaustiveSearch`) is the one engine kind that still indexes
 synchronously, with no staging step at all.
 """
@@ -1985,7 +1893,7 @@ end
 
 function add_item!(engine::FullTextEngine, item)
     write_lock(engine.lock) do
-        push!(engine.staged, String(item))
+        push!(engine.pending, String(item))
     end
 end
 
@@ -1997,19 +1905,16 @@ The very text or vector indexed under internal `id`, or `nothing` if `id` is out
 This is the read-back side of `add_item!`, and it exists because a search result is not much
 use without it: a hit carries an id and a score, and everything else a caller knows about the
 item comes from its metadata record -- which deliberately does not hold the payload, since the
-payload already lives here. Before this existed the only way to a text project's paragraph was
-`engine.staged[id]`, reaching past the public surface into a field.
+payload already lives here.
 
-Reads from wherever the engine already keeps the item, with no second copy anywhere: a text
-engine's `staged` (every paragraph ever staged, in insertion order, which *is* id order), a
+A text engine returns `nothing`: it keeps the index of a text, and the caller keeps the text
+(PLAN.md §5.18). A dense or a sparse engine reads from where it keeps the item, with no second
+copy: a
 `SearchGraph`'s or a `DenseEngine{<:ExactBackend}`'s own `database`. A dense payload is materialized into a
 fresh `Vector{Float32}` rather than handed out as a view, because the view aliases the index's
 live storage and the caller has no way to know that.
 """
-function stored_payload(engine::FullTextEngine, id::Integer)
-    1 <= id <= length(engine.staged) || return nothing
-    engine.staged[id]
-end
+stored_payload(engine::FullTextEngine, id::Integer) = nothing
 
 function stored_payload(engine::DenseEngine, id::Integer)
     # A quantized engine holds codes, not the vectors that were appended. The caller reads the
@@ -2052,7 +1957,7 @@ where the profile-taking constructor put it.
 Errors if `engine` has no profile yet -- nothing indexed, so no vocabulary to resolve against.
 """
 function resolve_query(engine::FullTextEngine, text::AbstractString, policy::QueryPolicy)
-    engine.profile === nothing && not_trained("this text engine has not been trained yet -- index! at least one staged item, or create it with a profile, before resolving a query")
+    engine.profile === nothing && not_trained("this text engine has not been trained yet -- index! at least one appended item, or create it with a profile, before resolving a query")
     voc = engine.profile.model.voc
     TextSearch.query_tokens(voc, text, engine.backend.index.query; policy)
 end
@@ -2216,14 +2121,8 @@ function _search_text_live(engine::FullTextEngine, query, k::Int, policy::QueryP
                            partition_adj::Union{Nothing,Function})
     read_lock(engine.lock) do
         profile = engine.profile
+        # No profile yet, so no index: the project has indexed nothing, and nothing matches.
         profile === nothing && return (id=Int32[], dist=Float32[], deleted=Bool[], distance_evaluations=0)
-        # Trained but with no index: the project was written by a version that stored the objects
-        # instead of the index, and nothing here rebuilds one. Saying so beats answering an empty
-        # result set that looks like a corpus with no matches.
-        engine.backend.index === nothing &&
-            no_index("this text project has a profile but no index on disk: it was written before " *
-                  "the index was persisted. Call index!(handle) once to build it from the staged " *
-                  "text, which is still there.")
         ctx = checkout!(engine.search_ctx_pool)
         try
             snap = copy(ctx.costdists)

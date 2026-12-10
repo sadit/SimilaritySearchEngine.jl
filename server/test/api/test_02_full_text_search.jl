@@ -28,7 +28,7 @@ using JSON
         lines = readlines(data_path)[1:200]
         docs = [JSON.parse(line) for line in lines]
 
-        append_body = JSON.json(Dict("items" => docs))
+        append_body = JSON.json(Dict("items" => _items(docs, "text")))
         resp = HTTP.post("$base_url/datasets/lexical_ds/append", [], append_body)
         @test resp.status == 200
 
@@ -68,18 +68,55 @@ using JSON
         @test vocab.queries > 0
         @test vocab.query_tokens > 0
         @test 0.0 <= vocab.query_oov_rate <= 1.0
-        # The reading over the queries costs nothing and is always there; the one over the
-        # documents reads all of them and is asked for explicitly.
-        @test !haskey(vocab, :live_oov_rate)
+        # The report measures the queries. A text dataset keeps no text (PLAN.md §5.18), so it
+        # measures no documents.
+        @test !any(k -> startswith(String(k), "live_") || startswith(String(k), "texts_"), keys(vocab))
 
         # A query of words this corpus does not have moves the rate up
         before = vocab.query_oov_tokens
         HTTP.post("$base_url/datasets/lexical_ds/ftsearch", [], JSON.json(Dict("text" => "criptomoneda blockchain", "k" => 3)))
-        vocab = JSON.parse(String(HTTP.get("$base_url/datasets/lexical_ds/vocab?scan=true").body))
+        vocab = JSON.parse(String(HTTP.get("$base_url/datasets/lexical_ds/vocab").body))
         @test vocab.query_oov_tokens > before
-        # The documents themselves are covered: this vocabulary was fitted from them
-        @test vocab.live_oov_rate == 0.0
-        @test vocab.live_tokens > 0
+        # `scan` and `sample` read the stored documents until 0.3.0: they are refused by name.
+        for param in ("scan=true", "sample=100")
+            resp = HTTP.get("$base_url/datasets/lexical_ds/vocab?$param"; status_exception=false)
+            body = JSON.parse(String(resp.body))
+            @test resp.status == 400 && body.kind == "InvalidOption" && occursin("was removed in version 0.3.0", body.error)
+        end
+
+        # A fetch of a text dataset returns the row of an item and no text.
+        fetched = JSON.parse(String(HTTP.post("$base_url/datasets/lexical_ds/fetch", [],
+            JSON.json(Dict("ids" => [docs[2].doc_id]))).body); dicttype=Dict{String,Any})["results"]
+        @test sort!(collect(keys(only(fetched)))) == ["_id", "doc_id", "keywords"]
+        @test only(fetched)["_id"] == 2 && only(fetched)["keywords"] == collect(docs[2].keywords)
+
+        # An append that fails after the engine took its items leaves none of them in memory:
+        # the items of a text dataset are stored when they are indexed, and the server answers
+        # an append after it indexed them. Here an item is appended to the handle without
+        # `index!`, as a request that failed between the two calls would leave it, and
+        # `discard_pending!`, which the route calls when it fails, drops it.
+        srv = ensure_test_server()
+        handle = srv.app.handles["lexical_ds"]
+        SimilaritySearchEngine.append_items!(handle, [SimilaritySearchEngine.TextItem("uno dos tres"; doc_id="pending_1")])
+        pending(id) = only(JSON.parse(String(HTTP.get("$base_url/datasets/lexical_ds/exists?ids=$id").body)).results).exists
+        # A pending item is in memory only, so `exists` does not report it.
+        @test !pending("pending_1")
+        @test SimilaritySearchEngine.discard_pending!(handle) == 1
+        @test !pending("pending_1") && pending(docs[2].doc_id)
+        # The route does the same: an append with an item that the engine refuses stores nothing.
+        resp = HTTP.post("$base_url/datasets/lexical_ds/append", [], JSON.json(Dict("items" => [
+            Dict("doc_id" => "pending_2", "text" => "cuatro cinco"), Dict("doc_id" => "pending_3", "text" => 7)]));
+            status_exception=false)
+        @test resp.status == 400 && !pending("pending_2")
+        @test SimilaritySearchEngine.discard_pending!(handle) == 0
+        # The next append stores its own items and none of the discarded ones.
+        resp = HTTP.post("$base_url/datasets/lexical_ds/append", [], JSON.json(Dict("items" => [
+            Dict("doc_id" => "pending_4", "text" => "seis siete")])))
+        @test JSON.parse(String(resp.body)).inserted == 1
+        @test pending("pending_4") && !pending("pending_1") && !pending("pending_2")
+        detail = JSON.parse(String(HTTP.get("$base_url/datasets/lexical_ds").body))
+        @test detail.loaded && detail.doc_count == 201
+        @test !isempty(JSON.parse(HTTP.post("$base_url/datasets/lexical_ds/ftsearch", [], ftsearch_req).body).results)
 
         # A dataset that holds no text has no vocabulary to report on. This file creates its
         # own dense dataset, so that it runs without `api/01`.

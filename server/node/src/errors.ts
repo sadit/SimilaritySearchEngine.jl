@@ -62,7 +62,7 @@ export class RequestRejected extends InvalidRequest {}
 
 /** A linguistic profile that the server does not have. */
 export class ProfileNotInstalled extends NotFound {}
-/** A partition name that the dataset does not have. The message lists the closest names. */
+/** A partition name that a partition follower does not have. The message lists the closest names. */
 export class UnknownPartition extends NotFound {}
 /** A follower name that the leader does not have. The message lists the closest names. */
 export class UnknownFollower extends NotFound {}
@@ -75,9 +75,7 @@ export class ResourceNotFound extends NotFound {}
 export class PendingBacklog extends ConflictingState {}
 /** Nothing was ever appended, so there is nothing to index. */
 export class NothingStaged extends ConflictingState {}
-/** A text dataset with a profile and no index. */
-export class NoIndex extends ConflictingState {}
-/** A text dataset without a vocabulary, a partition that was not calibrated, or an encoder that was not fitted. */
+/** A text dataset without a vocabulary, or a sketched dataset whose encoder is not fitted. */
 export class NotTrained extends ConflictingState {}
 /** An operation over the whole dataset, on a dataset without items. */
 export class EmptyProject extends ConflictingState {}
@@ -93,12 +91,6 @@ export class StateConflict extends ConflictingState {}
 /** Stored data that the server cannot interpret. */
 export class CorruptedStorage extends StorageFailure {}
 
-/** The server refused the token of the request: HTTP 401 or 403. */
-export class AccessDenied extends RemoteError {}
-/** The request has no token, or its token is not valid. HTTP 401. */
-export class Unauthenticated extends AccessDenied {}
-/** The token does not have the permission that the route requires. HTTP 403. */
-export class Forbidden extends AccessDenied {}
 
 /** A 500 response without an engine `kind`: an error of the server that is not one of the engine's. */
 export class ServerFailure extends RemoteError {}
@@ -184,15 +176,12 @@ export const ERROR_KINDS: Readonly<Record<string, ErrorClass>> = Object.freeze({
   PluginNotLoaded,
   PendingBacklog,
   NothingStaged,
-  NoIndex,
   NotTrained,
   EmptyProject,
   ProjectClosed,
   StaleFollower,
   HasFollowers,
   CorruptedStorage,
-  Unauthenticated,
-  Forbidden,
 });
 
 /**
@@ -218,10 +207,6 @@ export function responseError(status: number, body: string): RemoteError {
   switch (status) {
     case 400:
       return new RequestRejected(status, message, kind);
-    case 401:
-      return new Unauthenticated(status, message, kind);
-    case 403:
-      return new Forbidden(status, message, kind);
     case 404:
       return new ResourceNotFound(status, message, kind);
     case 409:

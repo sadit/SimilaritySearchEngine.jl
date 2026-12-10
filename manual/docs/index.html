@@ -277,11 +277,11 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <tr class="odd">
 <td style="text-align: left;">defined concepts</td>
 <td style="text-align: left;">RocksDB column families, inverted files, proximity graphs</td>
-<td style="text-align: left;">HTTP status codes, exit codes, job spools, access tokens</td>
+<td style="text-align: left;">HTTP status codes, exit codes, job spools</td>
 </tr>
 <tr class="even">
 <td style="text-align: left;">undefined concepts</td>
-<td style="text-align: left;">HTTP, processes, tokens</td>
+<td style="text-align: left;">HTTP, processes</td>
 <td style="text-align: left;">index construction and storage</td>
 </tr>
 </tbody>
@@ -307,8 +307,9 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb2"><pre class="sourceCode bash code-with-copy"><code class="sourceCode bash"><span id="cb2-1"><a href="#cb2-1" aria-hidden="true" tabindex="-1"></a><span class="fu">git</span> clone https://github.com/sadit/SimilaritySearchEngine.jl</span>
 <span id="cb2-2"><a href="#cb2-2" aria-hidden="true" tabindex="-1"></a><span class="bu">cd</span> SimilaritySearchEngine.jl</span>
 <span id="cb2-3"><a href="#cb2-3" aria-hidden="true" tabindex="-1"></a><span class="ex">julia</span> <span class="at">--project</span><span class="op">=</span>server <span class="at">-e</span> <span class="st">'using Pkg; Pkg.develop(path="."); Pkg.instantiate()'</span></span>
-<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a><span class="ex">julia</span> <span class="at">--project</span><span class="op">=</span>server <span class="at">-t</span> auto <span class="at">-m</span> SimilaritySearchServer serve</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<span id="cb2-4"><a href="#cb2-4" aria-hidden="true" tabindex="-1"></a><span class="ex">julia</span> <span class="at">--project</span><span class="op">=</span>server <span class="at">-t</span> auto server/src/apps/similarity-search-server.jl serve</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Both packages require Julia 1.12 or later. No <code>Manifest.toml</code> is committed for the engine, so <code>Pkg.instantiate()</code> resolves the base libraries from the registry unless they are also developed by path.</p>
+<p>Version 0.3.0 of the engine does not open a project written by an earlier version. The section <a href="https://github.com/sadit/SimilaritySearchEngine.jl#incompatible-changes-in-030">Incompatible Changes in 0.3.0</a> of the README lists what to change in a program written for 0.2.</p>
 <hr>
 </section>
 <section id="engine-functionality" class="level2">
@@ -327,31 +328,34 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <li><strong>Quantized dense vectors</strong>: <code>DenseVectors(distance; storage=Quantized(SQ(8)))</code> stores each vector as 8, 4 or 2 bits per coordinate instead of a <code>Float32</code>, with the <code>Graph</code> index and with the <code>Exhaustive</code> index. At 8 bits a vector takes a quarter of the memory and of the disk space. <code>quantizer_info(h)</code> reports the quantizer, its range and the bytes per vector.</li>
 <li><strong>Sketched dense vectors</strong>: <code>DenseVectors(distance; storage=Sketched(256; bits=8))</code> stores a sketch of each vector: its position against 256 hyperplanes defined by pairs of vectors, at 1, 2, 4 or 8 bits each. It works with any <code>SemiMetric</code> distance. <code>rerank=r</code> evaluates <code>r × k</code> candidates again with the <code>Float32</code> vectors. On SISAP 2025 <code>ccnews</code> it gave a lower recall than <code>Quantized</code> at the same memory, so <code>Quantized</code> is the storage for the vectors of a language model. <code>sketch_info(h)</code> reports the sketches.</li>
 <li><strong>Sparse vector search</strong>: inverted index search (<code>InvertedFile</code>) over sparse representations encoded by the caller, of fixed dimension. The available distance functions are cosine distance over the weights and set distances (<code>Dist.Sets.*</code>) over the support of the non-zero coordinates.</li>
-<li><strong>Full-text retrieval</strong>: lexical search with <code>BM25InvertedFile</code> or with TF-IDF weighting (<code>TextInvertedFile</code>). The first call to <code>index!</code> fits or initializes a <code>TextProfile</code> from the staged texts, which determines the vocabulary and the term weighting model.</li>
+<li><strong>Full-text retrieval</strong>: lexical search with <code>BM25InvertedFile</code> or with TF-IDF weighting (<code>TextInvertedFile</code>). The first call to <code>index!</code> fits or initializes a <code>TextProfile</code> from the texts appended before it, which determines the vocabulary and the term weighting model. A text project keeps the index of a text, and not the text: <code>append_items!</code> holds the items in memory, and <code>index!</code> writes them.</li>
 <li><strong>Explicit text modeling</strong>: <code>TextDocuments</code> requires an <code>AbstractTextModelSpec</code>:
 <ul>
-<li><code>DefaultProfile(:lang)</code> resolves a pre-trained language profile and refits the vocabulary frequencies against the staged corpus.</li>
+<li><code>DefaultProfile(:lang)</code> resolves a pre-trained language profile and refits the vocabulary frequencies against the texts appended before the first <code>index!</code>.</li>
 <li><code>BaseProfile(p)</code> uses an existing <code>TextProfile</code>.</li>
-<li><code>FitFromCorpus(cfg)</code> fits a profile from the staged corpus, up to <code>max_documents</code>.</li>
+<li><code>FitFromCorpus(cfg)</code> fits a profile from the texts appended before the first <code>index!</code>, up to <code>max_documents</code>.</li>
 <li>A query accepts a <code>QueryPolicy</code>, which determines orthographic correction and query expansion.</li>
 <li><code>Runtime(edit_correction=true)</code>, given to <code>create_project</code> or <code>open_project</code>, also corrects a query token that is absent from the vocabulary when exactly one vocabulary token is at edit distance 1 from it.</li>
 </ul></li>
-<li><strong>Partitions</strong>: a text or dense project can declare one <code>meta</code> field as its partition field (<code>partitions=PartitionBy("repo")</code>). <code>ftsearch(h, q, k; partition=name)</code> then searches only the items whose field holds <code>name</code>, and returns the scores the global search gives them. <code>partitions(h)</code> lists the partitions, and <code>declare_partition!</code> partitions an existing project.</li>
+<li><strong>Rows, not documents</strong>: an item is a row of an index. It has a <code>doc_id</code>, which is the identifier of the caller, <code>keywords</code>, and what is indexed. The application keeps the other fields of its documents, and reads the document of a result by its <code>doc_id</code>. A keyword of the form <code>field=value</code> gives a value that a filter or a partition needs.</li>
+<li><strong>Filters</strong>: <code>search</code> and <code>ftsearch</code> take <code>filter</code>, a function of the record of each candidate, for example <code>record -&gt; "lang=es" in record.keywords</code>.</li>
+<li><strong>Followers and partitions</strong>: a follower is a dataset that organizes the items of a project without copying them. <code>create_follower(h, "by_repo", PartitionFollower(KeywordField("repo")))</code> makes one partition per value of the keywords <code>repo=value</code>. <code>ftsearch(open_follower(h, "by_repo=name"), q, k)</code> then searches only the items of the partition <code>name</code>, and returns the scores that the search of the project gives them. <code>partitions(follower)</code> lists the partitions. A <code>KeywordFollower</code> indexes the keywords of the items in an inverted file.</li>
 <li><strong>Typed interface</strong>: input is given in typed containers (<code>DenseItem</code>, <code>SparseItem</code>, <code>TextItem</code>), and queries return structured results (<code>SearchResult</code>, <code>StoredItem</code>, <code>ExistsResult</code>).</li>
 <li><strong>Logical deletion</strong>: <code>delete_item!</code> marks a document as deleted without modifying the index. Queries return such candidates with an explicit <code>deleted</code> field.</li>
 <li><strong>Recall calibration</strong>: <code>calibrate!</code> optimizes the beam search parameters for a set of target recall values, which <code>minrecall</code> then selects. It reports the recall each configuration reaches on queries that took no part in the tuning, with a bootstrap interval. <code>SearchStats</code> reports the number of distance computations a query performed.</li>
 <li><strong>Operations over an entire collection</strong>: in-process execution of all-pairs nearest neighbors (<code>allknn</code>), center selection (<code>fft</code>), closest pairs (<code>closestpairs</code>), and closest pairs between two collections (<code>bichromatic_kclosestpairs</code>).</li>
-<li><strong>Persistence</strong>: RocksDB column families for metadata and index structures, and memory-mapped files for dense vectors (<code>dense_vectors.mmapdb</code>).</li>
+<li><strong>Persistence</strong>: RocksDB column families for the records of the items and for the index structures, and memory-mapped files for dense vectors (<code>dense_vectors.mmapdb</code>).</li>
 <li><strong>Typed errors</strong>: a failure raised by the engine is an <code>EngineError</code> in one of four categories (<code>InvalidRequest</code>, <code>NotFound</code>, <code>ConflictingState</code>, <code>StorageFailure</code>), so that a caller can act on a failure without interpreting its message.</li>
 </ul>
 </section>
 <section id="server-functionality" class="level2">
 <h2 class="anchored" data-anchor-id="server-functionality">Server functionality</h2>
 <ul>
-<li><strong>REST API</strong>: dataset lifecycle, insertion, dense, sparse and text search with metadata filters, logical deletion, recall calibration, and queries over more than one dataset (<code>hybrid</code>).</li>
+<li><strong>REST API</strong>: dataset lifecycle, insertion, dense, sparse and text search with filters, logical deletion, recall calibration, and queries over more than one dataset (<code>hybrid</code>).</li>
 <li><strong>Asynchronous jobs</strong>: <code>allknn</code>, <code>fft</code>, <code>neardup</code>, <code>hsp</code>, <code>searchbatch</code>, <code>closestpair</code>, <code>build</code>, <code>dump</code> and <code>load</code> are enqueued and executed as separate Julia subprocesses. Each one opens its dataset in read-only mode, so the server continues to answer queries while they run.</li>
 <li><strong>Two command lines</strong>: <code>similarity-search</code> operates on a working directory, and <code>similarity-search-ctl</code> operates on a running server over HTTP. Both can be installed as applications with <code>Pkg.Apps</code>.</li>
-<li><strong>Operational interfaces</strong>: access tokens, an operation log per dataset (whose distance-computation counts are obtained from the engine’s <code>SearchStats</code>), responses compressed with gzip, health and metrics endpoints, and unload and reload of a single dataset without restarting the server.</li>
+<li><strong>No authentication</strong>: the server listens on <code>127.0.0.1</code> by default and answers every request that reaches its port. An application or a reverse proxy in front of it decides who can call it.</li>
+<li><strong>Operational interfaces</strong>: an operation log per dataset (whose distance-computation counts are obtained from the engine’s <code>SearchStats</code>), responses compressed with gzip, health and metrics endpoints, and unload and reload of a single dataset without restarting the server.</li>
 <li><strong>One error vocabulary</strong>: the engine’s four categories are mapped to HTTP status codes and to command-line exit codes by category, not by message text.</li>
 </ul>
 <hr>
@@ -361,7 +365,7 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <p><strong>Engine</strong></p>
 <ul>
 <li><strong><a href="./architecture.html">Architecture</a></strong>: module organization, the engine type hierarchy, the separation of staging and indexing, the concurrency model, the on-disk layout, and the reporting of failures.</li>
-<li><strong><a href="./tutorials/getting-started.html">Getting started</a></strong>: dense vectors, sparse indexing, BM25 and TF-IDF text search, metadata filtering, calibration, cost measurement, and operations over an entire collection.</li>
+<li><strong><a href="./tutorials/getting-started.html">Getting started</a></strong>: dense vectors, sparse indexing, BM25 and TF-IDF text search, filters, followers and partitions, calibration, cost measurement, and operations over an entire collection.</li>
 <li><strong><a href="./tutorials/paragraph-search.html">Multilingual paragraph search</a></strong>: an evaluation over Project Gutenberg and Wikipedia corpora.</li>
 </ul>
 <p><strong>Server</strong></p>

@@ -1,14 +1,11 @@
 module Schema
 
-using JSON
-using Dates: DateTime
 using SparseArrays: SparseVector, sparsevec, nonzeros, nonzeroinds
 using ..Errors
 
 export AbstractItem, DenseItem, SparseItem, TextItem, MetadataRecord, StoredItem
-export payload, metadata_record, encode_meta, decode_meta, raw_meta
-export get_field, matches_filter
-export MetaSchema, MetaField, META_FIELD_TYPES, coerce_meta, declared_type, typed_value
+export payload, metadata_record
+export get_field, matches_filter, check_filter
 export be_key, decode_be_key
 
 """
@@ -44,111 +41,77 @@ decode_be_key(key::AbstractVector{UInt8}) = ntoh(only(reinterpret(UInt32, Vector
     AbstractItem
 
 Something to append to a project: [`DenseItem`](@ref) (a dense vector), [`SparseItem`](@ref)
-(a sparse one) or [`TextItem`](@ref) (a string), each carrying its own external id, tags,
-references and free-form metadata.
+(a sparse one) or [`TextItem`](@ref) (a string), each with its `doc_id` and its `keywords`.
 
-This package takes typed values in and hands typed values back. It does not accept a
-JSON-shaped `Dict` as an item and pick it apart, which is what it used to do -- the caller
-splits its own data, because the caller is the one who knows what its fields mean. The single
-exception is `meta`, which is free-form by definition and stays a `Dict{String,Any}`. On the
-way out the same rule holds: [`StoredItem`](@ref), not a merged dictionary. The one raw-JSON
-path that remains is [`raw_meta`](@ref), reserved for an HTTP layer forwarding stored bytes it
-never inspects.
+An item is a row of an index (PLAN.md §5.18). It holds what the engine indexes and what the
+engine needs to give the row back to its caller: the `doc_id`, which is the identifier of the
+caller, and the `keywords`, which a follower or a filter reads. The document that a row belongs
+to, with its title, its fields and its text, is kept by the caller.
 
-Which concrete type an item is *is* the check. A project indexing dense vectors takes
-`DenseItem`s, one indexing sparse vectors takes `SparseItem`s and one indexing text takes
-`TextItem`s; handing over the wrong one raises, where the dictionary form silently skipped any
-item whose expected key was missing and returned a count that quietly disagreed with what the
-caller passed.
+The concrete type of an item is the check. A project of dense vectors takes `DenseItem`s, a
+project of sparse vectors takes `SparseItem`s and a text project takes `TextItem`s. An item of
+another type raises `PayloadMismatch`.
 """
 abstract type AbstractItem end
 
 """
-    DenseItem(vector; doc_id=nothing, keywords=String[], refs=String[], meta=Dict{String,Any}())
+    DenseItem(vector; doc_id=nothing, keywords=String[])
 
-One dense vector to index, with its metadata.
-
-`vector` is converted to `Vector{Float32}` on construction -- the element type the engine
-indexes in -- so a caller holding `Float64`s or a `SubArray` does not have to convert first,
-and the conversion happens once, here, rather than per insertion.
+One dense vector to index. `vector` is converted to `Vector{Float32}`, the element type of the
+index, once, when the item is built.
 """
 struct DenseItem <: AbstractItem
     vector::Vector{Float32}
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Dict{String,Any}
 end
 
-function DenseItem(vector::AbstractVector;
-                   doc_id=nothing, keywords=String[], refs=String[],
-                   meta::AbstractDict=Dict{String,Any}())
-    DenseItem(convert(Vector{Float32}, vector), _as_doc_id(doc_id),
-              _as_strings(keywords), _as_strings(refs), _as_meta(meta))
-end
+DenseItem(vector::AbstractVector; doc_id=nothing, keywords=String[]) =
+    DenseItem(convert(Vector{Float32}, vector), _as_doc_id(doc_id), _as_strings(keywords))
 
 """
-    TextItem(text; doc_id=nothing, keywords=String[], refs=String[], meta=Dict{String,Any}())
+    TextItem(text; doc_id=nothing, keywords=String[])
 
-One text document to index, with its metadata. In a paragraph-level project this is one
-paragraph, not one book: the item is whatever unit a search should hand back.
+One text to index. In a project of paragraphs it is one paragraph, not one book: an item is the
+unit that a search returns.
 """
 struct TextItem <: AbstractItem
     text::String
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Dict{String,Any}
 end
 
-function TextItem(text::AbstractString;
-                  doc_id=nothing, keywords=String[], refs=String[],
-                  meta::AbstractDict=Dict{String,Any}())
-    TextItem(String(text), _as_doc_id(doc_id),
-             _as_strings(keywords), _as_strings(refs), _as_meta(meta))
-end
+TextItem(text::AbstractString; doc_id=nothing, keywords=String[]) =
+    TextItem(String(text), _as_doc_id(doc_id), _as_strings(keywords))
 
 _as_doc_id(::Nothing) = nothing
 _as_doc_id(id) = string(id)
 _as_strings(xs) = String[string(x) for x in xs]
-_as_meta(m::Dict{String,Any}) = m
-_as_meta(m::AbstractDict) = Dict{String,Any}(string(k) => v for (k, v) in m)
 
 """
-    SparseItem(vector; doc_id=nothing, keywords=String[], refs=String[], meta=Dict{String,Any}())
+    SparseItem(vector; doc_id=nothing, keywords=String[])
 
-One sparse vector to index, with its metadata.
+One sparse vector to index: a `SparseVector{Float32,Int32}`, converted once, when the item is
+built. A dictionary of counts is not accepted in its place: a `Dict{UInt32,Int32}` and a sparse
+vector mean different things to a scorer.
 
-A `SparseVector{Float32,Int32}`, and only that: the element and index types an inverted file
-indexes in, converted once here rather than per insertion. A bag of counts is *not* accepted in
-its place, deliberately -- a `Dict{UInt32,Int32}` and a sparse vector mean different things to a
-scorer (presence-and-count against weight), and taking both would make the item's type stop
-answering which one this is.
-
-The vector's length is its dimension, and every item in a project must agree with the dimension
-that project was created with: an inverted file is a fixed array of posting lists, so the
-dimension is structural rather than descriptive.
+The length of the vector is its dimension, and it must be the dimension of the project: an
+inverted file is a fixed array of posting lists.
 """
 struct SparseItem <: AbstractItem
     vector::SparseVector{Float32,Int32}
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Dict{String,Any}
 end
 
-function SparseItem(vector::SparseVector;
-                    doc_id=nothing, keywords=String[], refs=String[],
-                    meta::AbstractDict=Dict{String,Any}())
-    SparseItem(convert(SparseVector{Float32,Int32}, vector), _as_doc_id(doc_id),
-               _as_strings(keywords), _as_strings(refs), _as_meta(meta))
-end
+SparseItem(vector::SparseVector; doc_id=nothing, keywords=String[]) =
+    SparseItem(convert(SparseVector{Float32,Int32}, vector), _as_doc_id(doc_id), _as_strings(keywords))
 
 """
     payload(item::AbstractItem)
 
 The part of `item` that gets indexed -- the vector of a [`DenseItem`](@ref), the text of a
-[`TextItem`](@ref) -- as opposed to the metadata that travels beside it.
+[`TextItem`](@ref) -- as opposed to the `doc_id` and the `keywords` that go with it.
 
 Exists so code that treats both kinds uniformly (staging, persistence) does not branch on the
 concrete type just to reach the one field whose name differs.
@@ -160,348 +123,177 @@ payload(item::TextItem) = item.text
 """
     MetadataRecord
 
-Fixed-shape record every indexed object carries, independent of whatever `meta` a
-caller attaches to it (see [`metadata_record`](@ref)/`Project`'s own dedicated `meta`
-column family) -- there is no per-project typed-field schema to declare or validate
-against anymore: every record has exactly these fields, always. `meta` is a separate JSON
-blob in its own column family, never a field on this struct, so the struct has the same
-concrete type in every project.
+The record of a row, the same in every project (PLAN.md §5.18).
 
 # Fields
-- `_id::Int32`: internal sequential id, 1..n -- the same key the engine's own raw
-  vector/text column family is indexed by (see `Persistence`), so a record and its
-  vector/text share one id space, never duplicated across the two. Leading
-  underscore flags it as the internal handle (vs. `doc_id` below), but it's kept as
-  a real, always-present field -- callers need it back to line up with result
-  matrices/ids from search, not just to recover data by key.
-- `schema_version::Int`: version tag for whatever shape the accompanying `meta`
-  happens to follow -- carried here purely for the caller's own interpretation of
-  `meta`, not validated or enforced by this module.
-- `doc_id::Union{String,Nothing}`: the caller-supplied external id, if the appended
-  item had one (its raw `"doc_id"` key) -- `nothing` if it didn't.
-- `keywords::Vector{String}`: free tags. They are metadata: the engine stores and returns them,
-  and does not index them (issue #5).
-- `refs::Vector{String}`: `doc_id`s of related records -- *not* validated against
-  anything at write time (a ref may point at a `doc_id` that doesn't exist yet, or
-  ever, e.g. a forward reference inserted before its target), so this is a plain
-  unchecked list, not a foreign key.
+- `_id::Int32`: the identifier that the engine assigns, from 1 in the order of insertion. It is
+  the position of the item in the index, so the results of a search name it.
+- `doc_id::Union{String,Nothing}`: the identifier of the caller, or `nothing`. It has an index,
+  and it does not have to be unique.
+- `keywords::Vector{String}`: free keys of the caller. The engine stores and returns them, and
+  does not index them. A follower indexes them (issue #5), and a filter reads them. A key of
+  the form `field=value` gives a value of a field: see `KeywordField`.
 """
 struct MetadataRecord
     _id::Int32
-    schema_version::Int
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
 end
 
-MetadataRecord(_id::Int32, schema_version::Int) = MetadataRecord(_id, schema_version, nothing, String[], String[])
-
 """
-    metadata_record(item::AbstractItem, _id::Int32, schema_version::Int) -> MetadataRecord
+    metadata_record(item::AbstractItem, _id::Int32) -> MetadataRecord
 
-`item`'s fixed-shape half, stamped with the id the project assigned it.
-
-The payload is deliberately not in here and not duplicated anywhere near it: a vector or a
-text already lives in the engine's own dedicated, 1..n-indexed storage (see `Persistence`),
-and this record shares that id space with it.
-
-This replaces the `split_item(_id, version, ::AbstractDict)` that used to pull `doc_id`,
-`keywords` and `ref` out of a raw dictionary by key and sweep the rest into `meta`. There is
-nothing left to split: an [`AbstractItem`](@ref) arrives already separated, by a caller who
-knows which of its fields are tags and which are payload. What was a parsing step with a
-reserved-key list is now a projection.
+The record of `item`, with the `_id` that the project assigned to it. The payload is not in the
+record: the index holds it.
 """
-metadata_record(item::AbstractItem, _id::Int32, schema_version::Int) =
-    MetadataRecord(_id, schema_version, item.doc_id, item.keywords, item.refs)
+metadata_record(item::AbstractItem, _id::Int32) = MetadataRecord(_id, item.doc_id, item.keywords)
 
 """
     StoredItem
 
-One indexed item read back out: its [`MetadataRecord`](@ref) fields, its free-form `meta`, and
-its `payload` -- the very text, dense vector or sparse vector that was indexed.
-
-`payload` is what a search result needs and what the dictionary-returning `fetch_items` could
-not give: `text` was a reserved key, stripped before anything reached the metadata store, so a
-hit came back with everything *about* the paragraph and not the paragraph. It is `nothing` only
-when the payload cannot be read back -- a `DenseEngine{<:ExactBackend}` whose id is out of range, or an
-engine kind with no per-item storage to consult.
+One item read from a project: the fields of its [`MetadataRecord`](@ref) and its `payload`,
+the dense or sparse vector that was indexed. `payload` is `nothing` when the project does not
+keep it: a quantized project without `keep_vectors`, and every text project, which keeps the
+index of a text and not the text.
 """
 struct StoredItem
     _id::Int32
-    schema_version::Int
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    payload::Union{String,Vector{Float32},SparseVector{Float32,Int32},Nothing}
-    meta::Dict{String,Any}
+    payload::Union{Vector{Float32},SparseVector{Float32,Int32},Nothing}
 end
 
-StoredItem(record::MetadataRecord, payload, meta::Dict{String,Any}) =
-    StoredItem(record._id, record.schema_version, record.doc_id, record.keywords, record.refs,
-               payload, meta)
+StoredItem(record::MetadataRecord, payload) = StoredItem(record._id, record.doc_id, record.keywords, payload)
 
 """
-    encode_meta(meta) -> String
+    get_field(record::MetadataRecord, name::String) -> Any
 
-Encodes `meta` as JSON text (a `Dict`, a `Vector`, or any other value `JSON.json` writes),
-for storage in the meta column family of `Project`. Returns the `String` that `JSON.json`
-produces. It is not converted to a `Vector{UInt8}`: that conversion copies the bytes, and
-`put!` of `RocksDB.jl` accepts a `String` and reads its bytes with `codeunits`, without a copy.
+The field `_id`, `doc_id` or `keywords` of `record`, or `nothing` for another name.
 """
-encode_meta(meta) = JSON.json(meta)
-
-"""
-    decode_meta(bytes::Union{Vector{UInt8},Nothing}; lazy::Bool) -> Any
-
-Inverse of [`encode_meta`](@ref). `nothing`/empty input decodes to `nothing`.
-
-With `lazy=true` (the default), returns what `JSON.parse` returns: a `JSON.Object{String,Any}`
-for a JSON object, a `Vector{Any}` for an array. A `JSON.Object` is an `AbstractDict` with
-`String` keys. It also accepts a `Symbol` key and property access, so `meta["year"]`,
-`meta[:year]` and `meta.year` are the same value. It keeps the order of the keys, and a lookup
-by key reads the keys in order, so it is intended for a `meta` with tens of keys, not thousands.
-The name `lazy` is from the JSON3 implementation, whose value read the nested values on access;
-this value is complete when it is returned, and it holds no reference to `bytes`.
-
-A caller that passes `meta` on without reading it (for example into the body of an HTTP
-response) should not decode it: [`raw_meta`](@ref) returns the stored text.
-
-Pass `lazy=false` for a `Dict{String,Any}`, when the caller changes or merges `meta`.
-"""
-function decode_meta(bytes::Vector{UInt8}; lazy::Bool)
-    isempty(bytes) && return nothing
-    lazy ? JSON.parse(bytes) : JSON.parse(bytes; dicttype=Dict{String,Any})
-end
-decode_meta(::Nothing; lazy::Bool) = nothing
-
-"""
-    raw_meta(bytes::Union{Vector{UInt8},Nothing}) -> Union{String,Nothing}
-
-The actually-zero-cost path for a caller that only forwards `meta` unmodified (a
-fetch/HTTP handler splicing it into a hand-built response, or writing it straight
-out as a response body) and never inspects its fields -- unlike either
-[`decode_meta`](@ref) mode, this never parses the JSON: no `Object`, no
-`Dict`, nothing parsed or walked, just the stored bytes handed back as a `String`.
-
-`String(::Vector{UInt8})` takes ownership of `bytes` and empties it as a side
-effect (a real move, not a copy -- that's the whole point here), so pass a `bytes`
-this call is free to consume; if the caller still needs `bytes` afterwards (e.g. to
-also call `decode_meta` on the same underlying data), copy it first.
-"""
-raw_meta(bytes::Vector{UInt8}) = isempty(bytes) ? nothing : String(bytes)
-raw_meta(::Nothing) = nothing
-
-
-# ==========================================
-# The declared shape of `meta` (CHANGELOG.md §4.5)
-# ==========================================
-
-"""
-    META_FIELD_TYPES
-
-The types a field of `meta` can be declared as. `:timestamp` is an ISO 8601 instant, stored
-as the string `Dates.DateTime` prints and compared as an instant rather than as text.
-
-`:geopoint` of CHANGELOG.md §4.5 is not here. That type existed to be indexed, and a value-to-ids
-index is the wrong shape for "within a radius" or "inside a box"; a project that stores
-coordinates declares two `:float64` fields or leaves them undeclared.
-"""
-const META_FIELD_TYPES = (:string, :int64, :float64, :bool, :timestamp)
-
-"""
-    MetaField(name, type)
-
-One declared field of a project's `meta`: the key it occupies, and which of
-[`META_FIELD_TYPES`](@ref) its value must have.
-"""
-struct MetaField
-    name::String
-    type::Symbol
-
-    function MetaField(name::AbstractString, type::Symbol)
-        type in META_FIELD_TYPES ||
-            invalid_option(:meta_schema, "unknown field type $(repr(type)) for $(repr(String(name))); " *
-                           "expected one of $(join(map(repr, META_FIELD_TYPES), ", "))")
-        isempty(name) && invalid_option(:meta_schema, "a declared field needs a name")
-        new(String(name), type)
-    end
-end
-
-MetaField(name::AbstractString, type::AbstractString) = MetaField(name, Symbol(type))
-
-"""
-    MetaSchema(fields; version=1)
-
-What a project declares about its `meta`: a list of [`MetaField`](@ref)s, and a version that
-changes when that list changes.
-
-**The declaration is additive.** A field that is not declared is stored as it arrives, which
-is what every project did before any of this existed; declaring a field only says what its
-value must be when it is present. A record is not required to carry every declared field,
-and a project whose schema is declared after it already holds records does not have those
-records checked -- the declaration governs what is written from then on.
-
-What declaring buys is that the value is the type it claims: an `:int64` field cannot hold
-`"2024"` for some records and `2024` for others, so a filter over it compares numbers rather
-than whatever JSON happened to store. The values still live in the `meta` column family as
-JSON; nothing is stored in the record itself, whose shape does not vary by project
-(see [`MetadataRecord`](@ref)).
-"""
-struct MetaSchema
-    version::Int
-    fields::Vector{MetaField}
-end
-
-MetaSchema(fields::AbstractVector{MetaField}; version::Int=1) = MetaSchema(version, collect(fields))
-MetaSchema() = MetaSchema(0, MetaField[])
-
-Base.isempty(schema::MetaSchema) = isempty(schema.fields)
-
-"""
-    declared_type(schema, name) -> Union{Nothing, Symbol}
-
-The declared type of the field `name`, or `nothing` when the project did not declare it.
-"""
-function declared_type(schema::MetaSchema, name::AbstractString)
-    for f in schema.fields
-        f.name == name && return f.type
-    end
-    return nothing
-end
-
-declared_type(::Nothing, ::AbstractString) = nothing
-
-"""
-    coerce_meta(schema::MetaSchema, meta) -> meta
-
-`meta` with every declared field checked, and converted to the declared type where the
-conversion preserves the value. Returns `meta` itself when the schema declares nothing, so a
-project without a schema pays nothing.
-
-Accepted, per declared type:
-
-| declared | accepted | stored as |
-| :--- | :--- | :--- |
-| `:string` | a string | the string |
-| `:int64` | an integer, or a float with no fractional part | `Int64` |
-| `:float64` | any real number | `Float64` |
-| `:bool` | `true` or `false` | `Bool` |
-| `:timestamp` | a `DateTime`, or a string it parses from | the ISO 8601 string |
-
-A declared field that is absent, or `nothing`, is left absent: a record need not carry every
-declared field. Anything else raises [`PayloadMismatch`](@ref), which is an `InvalidRequest`,
-so the frontier reporting it answers 400 rather than storing a value of the wrong type.
-"""
-function coerce_meta(schema::MetaSchema, meta)
-    (isempty(schema) || meta === nothing) && return meta
-    meta isa AbstractDict ||
-        payload_mismatch("a project with a declared meta schema takes `meta` as a dictionary of " *
-                         "field names to values; got $(typeof(meta))")
-    out = Dict{String,Any}(String(k) => v for (k, v) in pairs(meta))
-    for field in schema.fields
-        haskey(out, field.name) || continue
-        value = out[field.name]
-        value === nothing && (delete!(out, field.name); continue)
-        out[field.name] = _coerce_field(field, value)
-    end
-    return out
-end
-
-coerce_meta(::Nothing, meta) = meta
-
-function _coerce_field(field::MetaField, value)
-    t = field.type
-    if t === :string
-        value isa AbstractString && return String(value)
-    elseif t === :int64
-        value isa Integer && !(value isa Bool) && return Int64(value)
-        value isa Real && isinteger(value) && return Int64(value)
-    elseif t === :float64
-        value isa Real && !(value isa Bool) && return Float64(value)
-    elseif t === :bool
-        value isa Bool && return value
-    elseif t === :timestamp
-        value isa DateTime && return string(value)
-        if value isa AbstractString
-            parsed = tryparse(DateTime, String(value))
-            parsed === nothing || return string(parsed)
-        end
-    end
-    payload_mismatch("meta field $(repr(field.name)) is declared $(repr(t)) and got " *
-                     "$(repr(value))::$(typeof(value))")
-end
-
-"""
-    typed_value(schema, name, value) -> Any
-
-`value` read as the type `name` was declared with, for comparing it. A `:timestamp` becomes a
-`DateTime`, so two instants are compared as instants and not as the strings that store them;
-every other declared type is already stored as itself. An undeclared field is returned
-unchanged, which is how a project without a schema compares.
-"""
-function typed_value(schema, name::AbstractString, value)
-    t = declared_type(schema, name)
-    t === :timestamp || return value
-    value isa DateTime && return value
-    value isa AbstractString && return something(tryparse(DateTime, String(value)), value)
-    return value
-end
-
-"""
-    get_field(record::MetadataRecord, meta, name::String) -> Any
-
-Retrieves a field by name either from `record`'s fixed fields (`_id`, `doc_id`, `keywords`, `refs`, `schema_version`)
-or from free-form `meta` dictionary / object.
-"""
-function get_field(record::MetadataRecord, meta, name::String)
+function get_field(record::MetadataRecord, name::String)
     name == "_id" && return record._id
     name == "doc_id" && return record.doc_id
     name == "keywords" && return record.keywords
-    name == "refs" && return record.refs
-    name == "schema_version" && return record.schema_version
-    meta isa AbstractDict && return get(meta, name, nothing)
-    meta !== nothing && hasproperty(meta, Symbol(name)) && return getproperty(meta, Symbol(name))
     return nothing
 end
-get_field(record::MetadataRecord, name::String) = get_field(record, nothing, name)
 
 """
-    matches_filter(record::MetadataRecord, meta, filter::AbstractDict, schema) -> Bool
+    matches_filter(record::MetadataRecord, filter::AbstractDict) -> Bool
 
-Post-filter predicate for `/search`-family endpoints (CHANGELOG.md §5.4). `filter` maps field
-names to either a bare value (equality) or a spec dict supporting `gte`/`lte`/`gt`/`lt`
-(range), `in`/`nin` (set membership), and `eq`/`neq`. A field missing from the record/meta fails the filter.
+Whether `record` satisfies `filter`, the filter of a JSON request (CHANGELOG.md §5.4). `filter` maps
+a field of the record to a condition, and every condition must hold:
 
-`schema` is the project's [`MetaSchema`](@ref), which is what makes a comparison happen in
-the declared type rather than in whatever JSON stored: with a field declared `:timestamp`,
-both the stored value and the operand of the filter are read as instants, so two spellings of
-one instant compare equal. It is a required argument, not an option with a default: a project
-always has a schema, empty when it declares nothing, and `nothing` is accepted as that empty
-declaration. An undeclared field compares exactly as it did before.
+- `_id` and `doc_id` take a value, which the field must equal, or an object with `eq`, `neq`,
+  `gt`, `gte`, `lt`, `lte`, `in` and `nin`. A record without `doc_id` fails a condition on it.
+- `keywords` takes a string, which the record must have as a keyword; a list, all of which it
+  must have; or an object with `all` (it has every one) and `any` (it has at least one).
+
+The filter is checked first (see [`check_filter`](@ref)): a field that a record does not have, a
+comparison that is not in this list, and a value of another type raise `InvalidOption`.
 """
-function matches_filter(record::MetadataRecord, meta, filter::AbstractDict, schema)
+function matches_filter(record::MetadataRecord, filter::AbstractDict)
+    check_filter(filter)
     for (field, spec) in filter
         name = string(field)
-        value = get_field(record, meta, name)
+        if name == "keywords"
+            _matches_keywords(record.keywords, spec) || return false
+            continue
+        end
+        value = get_field(record, name)
         value === nothing && return false
-        value = typed_value(schema, name, value)
-        operand(v) = typed_value(schema, name, v)
-
         if spec isa AbstractDict
-            haskey(spec, "gte") && !(value >= operand(spec["gte"])) && return false
-            haskey(spec, "lte") && !(value <= operand(spec["lte"])) && return false
-            haskey(spec, "gt") && !(value > operand(spec["gt"])) && return false
-            haskey(spec, "lt") && !(value < operand(spec["lt"])) && return false
-            haskey(spec, "in") && !(value in map(operand, collect(spec["in"]))) && return false
-            haskey(spec, "nin") && (value in map(operand, collect(spec["nin"]))) && return false
-            haskey(spec, "eq") && !(value == operand(spec["eq"])) && return false
-            haskey(spec, "neq") && !(value != operand(spec["neq"])) && return false
-        elseif value != operand(spec)
+            for (op, operand) in spec
+                _compare(string(op), value, operand) || return false
+            end
+        elseif value != spec
             return false
         end
     end
     return true
 end
-matches_filter(record::MetadataRecord, filter::AbstractDict) = matches_filter(record, nothing, filter)
+
+function _compare(op::String, value, operand)
+    op == "eq" && return value == operand
+    op == "neq" && return value != operand
+    op == "gt" && return value > operand
+    op == "gte" && return value >= operand
+    op == "lt" && return value < operand
+    op == "lte" && return value <= operand
+    op == "in" && return value in operand
+    return !(value in operand)          # "nin": `check_filter` accepted the comparison
+end
+
+_matches_keywords(keywords, spec::AbstractString) = spec in keywords
+_matches_keywords(keywords, spec::AbstractVector) = all(k -> k in keywords, spec)
+function _matches_keywords(keywords, spec::AbstractDict)
+    for (op, operand) in spec
+        holds = string(op) == "all" ? all(k -> k in keywords, operand) : any(k -> k in keywords, operand)
+        holds || return false
+    end
+    return true
+end
+
+"The comparisons of `_id` and `doc_id` in a filter (see [`matches_filter`](@ref))."
+const FILTER_COMPARISONS = ("eq", "neq", "gt", "gte", "lt", "lte", "in", "nin")
+
+"""
+    check_filter(filter::AbstractDict) -> filter
+
+Raises `InvalidOption` when `filter` is not a filter of [`matches_filter`](@ref): a field other
+than `_id`, `doc_id` and `keywords`; a comparison that is not in `FILTER_COMPARISONS`, or other
+than `all` and `any` for `keywords`; a value that is not an integer for `_id`, a string for
+`doc_id`, or a string or a list of strings for `keywords`. Without the check, an unknown
+comparison was skipped, so the filter accepted every record, and a value of another type raised
+a `MethodError`.
+"""
+function check_filter(filter::AbstractDict)
+    for (field, spec) in filter
+        name = string(field)
+        if name == "keywords"
+            _check_keywords(spec)
+        elseif name == "_id"
+            _check_comparisons(name, spec, x -> x isa Integer && !(x isa Bool), "an integer")
+        elseif name == "doc_id"
+            _check_comparisons(name, spec, x -> x isa AbstractString, "a string")
+        else
+            invalid_option(:filter, "a filter compares `_id`, `doc_id` and `keywords`; an item has no field ", repr(name),
+                           ". Put the value in the keywords of the items, as \"", name, "=value\", and filter on `keywords`")
+        end
+    end
+    return filter
+end
+
+function _check_comparisons(name::String, spec, ok::Function, what::String)
+    if !(spec isa AbstractDict)
+        ok(spec) || invalid_option(:filter, "`", name, "` is compared with ", what, "; got ", repr(spec))
+        return nothing
+    end
+    for (op, operand) in spec
+        o = string(op)
+        o in FILTER_COMPARISONS || invalid_option(:filter, "unknown comparison ", repr(o), " on `", name,
+                                                  "`; the comparisons are ", join(FILTER_COMPARISONS, ", "))
+        if o == "in" || o == "nin"
+            operand isa AbstractVector && all(ok, operand) ||
+                invalid_option(:filter, "`", o, "` on `", name, "` takes a list, each element ", what, "; got ", repr(operand))
+        else
+            ok(operand) || invalid_option(:filter, "`", o, "` on `", name, "` takes ", what, "; got ", repr(operand))
+        end
+    end
+    return nothing
+end
+
+_is_keyword_list(x) = x isa AbstractVector && all(k -> k isa AbstractString, x)
+
+function _check_keywords(spec)
+    (spec isa AbstractString || _is_keyword_list(spec)) && return nothing
+    spec isa AbstractDict || invalid_option(:filter, "`keywords` takes a keyword, a list of keywords, or an object with ",
+                                            "`all` and `any`; got ", repr(spec))
+    for (op, operand) in spec
+        o = string(op)
+        o in ("all", "any") || invalid_option(:filter, "unknown comparison ", repr(o), " on `keywords`; they are all and any")
+        _is_keyword_list(operand) || invalid_option(:filter, "`", o, "` on `keywords` takes a list of keywords; got ", repr(operand))
+    end
+    return nothing
+end
 
 end # module

@@ -14,15 +14,14 @@ export AdjacencyStore, ADJACENCY_CF, open_adjacency_store, save_neighbors!, load
 export DENSE_VECTORS_FILENAME, dense_vectors_path, open_dense_vectors, load_dense_vector_blocks
 export DENSE_CODES_FILENAME, DENSE_CODE_RANGES_FILENAME, dense_codes_path, dense_code_ranges_path, open_dense_codes
 export InvertedFileObjectStore, INVFILE_DB_CF, open_invertedfile_object_store, append_objects!, load_object_blocks
-export StagedTextStore, STAGED_TEXT_CF, open_staged_text_store, append_staged_texts!, load_staged_text_blocks
 export InvertedIndexStore, INVFILE_POSTINGS_CF, INVFILE_DOCVECS_CF, open_inverted_index_store, has_inverted_index,
        write_invfile_block!, load_invfile_docvecs, docvec_nnz, DocVec, WeightedDocVec, BagDocVec
 export LazyPostings, trim_postings_cache!, invalidate_postings!
 export assign_new_partitions!, append_partition_postings!
 export PartitionStore, PartitionPostings, PARTITION_TABLE_CF, PARTITION_MEMBERS_CF, PARTITION_POSTINGS_CF,
-       PARTITION_GRAPH_CF, save_partition_neighbors!, load_partition_neighbors, load_partition_membership,
+       load_partition_membership,
        open_partition_store, assign_partitions!, partition_number, partition_names, partition_counts,
-       clear_partitions!, split_partition_postings!, trim_partition_cache!
+       trim_partition_cache!
 export DumpRecord, write_dump_records, read_dump_records
 
 # ---------------------------------------------------------
@@ -307,7 +306,7 @@ const INVFILE_DB_CF = "sparse_db"
     InvertedFileObjectStore
 
 An append-only sequence of raw indexed objects (see `IndexEngine.invertedfile_objects`)
-for one inverted-file-backed project -- a `FullTextEngine` or a `SparseEngine` -- backed by its
+for a sparse project (a `SparseEngine`) -- backed by its
 own RocksDB column family
 ([`INVFILE_DB_CF`](@ref)) -- kept separate from [`EngineStore`](@ref) for the same reason
 [`AdjacencyStore`](@ref) is: this can grow to one entry per indexed object, and shouldn't
@@ -387,126 +386,32 @@ function load_object_blocks(store::InvertedFileObjectStore)
 end
 
 # ---------------------------------------------------------
-# Staged (raw, not-yet-encoded) text persistence for a text project -- its
-# own RocksDB column family, holding what append_items! stages before any Vocabulary
-# exists to encode it against. Structurally identical to InvertedFileObjectStore (same
-# block-keyed-by-sp scheme, see _be_key) but a different concern: InvertedFileObjectStore
-# holds already-encoded objects (bags-of-words/SparseVectors), written from inside
-# CallbackLog once push_item! has fully indexed them; StagedTextStore holds plain raw
-# strings, written directly by embedded.jl's append_items! at stage time -- durable the
-# instant they're staged, before any Vocabulary/encoding work happens, the same treatment
-# append_items! already gives a DenseEngine{GraphBackend}'s raw vectors (see DENSE_VECTORS_FILENAME
-# above), just via RocksDB instead of an mmap file since text isn't fixed-size Float32 data.
-# ---------------------------------------------------------
-
-"""
-    STAGED_TEXT_CF
-
-Name of the RocksDB column family a [`StagedTextStore`](@ref) is backed by. Pass this in
-`Project.open_project`'s `extra_cf_names` alongside `ENGINE_CF`/`ADJACENCY_CF`/
-`INVFILE_DB_CF`, for the same reason (every column family that exists on disk must be
-listed on every open, not just the first).
-"""
-const STAGED_TEXT_CF = "staged_text"
-
-"""
-    StagedTextStore
-
-An append-only sequence of raw, not-yet-encoded text blocks for one `FullTextEngine`,
-backed by its own RocksDB column family ([`STAGED_TEXT_CF`](@ref)) --
-the text-engine counterpart of a `DenseEngine{GraphBackend}`'s `dense_vectors.mmapdb`: every item
-`add_item!`/`append_items!` has ever staged (see `IndexEngine.FullTextEngine`'s
-`staged` field), whether or not
-`IndexEngine.index!(engine::IndexEngine.FullTextEngine)` has caught it up into the real
-`BM25InvertedFile`/`InvertedFile` yet.
-
-Keyed by each block's own starting position (`sp`, see [`Schema.be_key`](@ref)) exactly like
-[`InvertedFileObjectStore`](@ref) -- same reasoning: no prefix/counter needed, and
-iteration already comes back in ascending order.
-
-Shares its underlying `RocksDB.DB` connection, same as [`EngineStore`](@ref); no separate
-`close` of its own to call.
-"""
-struct StagedTextStore
-    dict::RocksDB.RocksDBDict{Vector{UInt8}, Any}
-end
-
-"""
-    open_staged_text_store(db::RocksDB.DB) -> StagedTextStore
-
-Wraps `db`'s [`STAGED_TEXT_CF`](@ref) column family (which must already be open on `db` --
-see `Project.open_project`'s `extra_cf_names`) as a [`StagedTextStore`](@ref).
-"""
-open_staged_text_store(db::RocksDB.DB) = StagedTextStore(RocksDB.RocksDBDict{Vector{UInt8}, Any}(db, STAGED_TEXT_CF))
-
-"""
-    append_staged_texts!(store::StagedTextStore, sp::Integer, texts::Vector{String})
-
-Saves `texts` (one `append_items!` batch's worth of freshly staged raw text) under `sp`
-as key (see [`Schema.be_key`](@ref)) -- never rewriting any earlier block. See
-[`load_staged_text_blocks`](@ref) to read the whole sequence back in order.
-"""
-function append_staged_texts!(store::StagedTextStore, sp::Integer, texts::Vector{String})
-    store.dict[_be_key(sp)] = texts
-    return nothing
-end
-
-"""
-    load_staged_text_blocks(store::StagedTextStore) -> Vector{Vector{String}}
-
-Every block [`append_staged_texts!`](@ref) has written, in the order they were appended --
-a plain iteration over `store.dict` already comes back in ascending `sp` order (see
-[`Schema.be_key`](@ref)'s docstring), so this needs no separate counter key or re-sorting. A
-caller wants `vcat(load_staged_text_blocks(store)...)` for the flat, restore-ready
-`Vector{String}` `IndexEngine.restore_engine` expects as `state.staged`.
-"""
-load_staged_text_blocks(store::StagedTextStore) = [texts for (_, texts) in store.dict]
-
-# ---------------------------------------------------------
-# The metadata of a dump bundle, as JSON lines (CHANGELOG.md §5.16, phase 9c)
+# The records of a dump bundle, as JSON lines (CHANGELOG.md §5.16, phase 9c)
 # ---------------------------------------------------------
 #
-# Until 2026-11-23 this file was `dataset.avro`, written with Avro.jl. It held the same fields,
-# with `meta` as a JSON string inside the Avro file, and Avro.jl inferred its schema from the
-# rows. A JSON line holds `meta` as an object, a reader needs no library beyond a JSON parser,
-# and an empty project writes an empty file.
+# A reader needs no library beyond a JSON parser, and an empty project writes an empty file.
 
 """
     DumpRecord
 
-The metadata of one item in the `dataset.jsonl` of a `dump` bundle (CHANGELOG.md §5.16): one JSON
-line per item, in the order of `_id`. It holds the fields of [`Schema.MetadataRecord`](@ref),
-the `meta` of the item and whether the item is deleted. It does not hold the vector or the text
-of the item: the bundle carries the project itself for that, in `project/`.
-
-# Fields
-- `_id::Int32`: the identifier of the item in the project.
-- `schema_version::Int`: copied from the record, see [`Schema.MetadataRecord`](@ref).
-- `doc_id::Union{String,Nothing}`: copied from the record.
-- `keywords::Vector{String}`: copied from the record.
-- `refs::Vector{String}`: copied from the record.
-- `meta::Union{String,Nothing}`: the `meta` of the item as JSON text, as the project stores it
-  (`Project.get_raw_meta`), or `nothing` when the item has no `meta`. In the file it is a JSON
-  object, not a string.
-- `deleted::Bool`: whether the item was deleted when the bundle was written.
+One item in the `dataset.jsonl` of a `dump` bundle (CHANGELOG.md §5.16): one JSON line per item, in
+the order of `_id`. It holds the fields of [`Schema.MetadataRecord`](@ref) and whether the item
+is deleted. It does not hold the vector of the item: the bundle carries the project itself for
+that, in `project/`.
 """
 struct DumpRecord
     _id::Int32
-    schema_version::Int
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Union{String,Nothing}
     deleted::Bool
 end
 
 """
-    DumpRecord(record::Schema.MetadataRecord, meta::Union{String,Nothing}, deleted::Bool) -> DumpRecord
+    DumpRecord(record::Schema.MetadataRecord, deleted::Bool) -> DumpRecord
 
-The line of an item from its record, its `meta` as JSON text, and whether it is deleted.
+The line of an item from its record and whether it is deleted.
 """
-DumpRecord(record::Schema.MetadataRecord, meta::Union{String,Nothing}, deleted::Bool) =
-    DumpRecord(record._id, record.schema_version, record.doc_id, record.keywords, record.refs, meta, deleted)
+DumpRecord(record::Schema.MetadataRecord, deleted::Bool) = DumpRecord(record._id, record.doc_id, record.keywords, deleted)
 
 """
     write_dump_records(filepath::String, records) -> String
@@ -514,22 +419,19 @@ DumpRecord(record::Schema.MetadataRecord, meta::Union{String,Nothing}, deleted::
 Writes `records` to `filepath` as JSON lines, one [`DumpRecord`](@ref) per line:
 
 ```json
-{"_id":1,"schema_version":1,"doc_id":"d1","keywords":["gato"],"refs":[],"meta":{"year":2001},"deleted":false}
+{"_id":1,"doc_id":"d1","keywords":["lang=es"],"deleted":false}
 ```
 
-`meta` is copied as it is stored, without parsing it again. An empty `records` writes an empty
-file.
+An empty `records` writes an empty file.
 """
 function write_dump_records(filepath::String, records)
     open(filepath, "w") do io
         for r in records
-            print(io, "{\"_id\":", r._id, ",\"schema_version\":", r.schema_version, ",\"doc_id\":")
+            print(io, "{\"_id\":", r._id, ",\"doc_id\":")
             JSON.json(io, r.doc_id)
             print(io, ",\"keywords\":")
             JSON.json(io, r.keywords)
-            print(io, ",\"refs\":")
-            JSON.json(io, r.refs)
-            print(io, ",\"meta\":", r.meta === nothing ? "null" : r.meta, ",\"deleted\":", r.deleted, "}\n")
+            print(io, ",\"deleted\":", r.deleted, "}\n")
         end
     end
     return filepath
@@ -541,8 +443,8 @@ _dump_string(x) = x === nothing ? nothing : String(x)
     read_dump_records(filepath::String) -> Vector{DumpRecord}
 
 Reads the JSON lines that [`write_dump_records`](@ref) wrote, or that a person edited. A blank
-line is skipped. `meta` is returned as JSON text, written again from the object of the line.
-A line that is not a JSON object with `_id` raises [`InvalidOption`](@ref), with the number of
+line is skipped. A line with a field other than `_id`, `doc_id`, `keywords` and `deleted` raises
+[`InvalidOption`](@ref): no field is ignored. A line that is not a JSON object with `_id` raises [`InvalidOption`](@ref), with the number of
 the line.
 """
 function read_dump_records(filepath::String)
@@ -556,16 +458,15 @@ function read_dump_records(filepath::String)
             invalid_option(:records, "line $n of $filepath is not JSON: ", sprint(showerror, e))
         end
         o isa JSON.Object && haskey(o, :_id) || invalid_option(:records, "line $n of $filepath is not a JSON object with `_id`")
-        meta = get(o, :meta, nothing)
-        meta === nothing || meta isa JSON.Object ||
-            invalid_option(:records, "line $n of $filepath: `meta` must be a JSON object or null")
+        for key in keys(o)
+            String(key) in ("_id", "doc_id", "keywords", "deleted") ||
+                invalid_option(:records, "line $n of $filepath has the field ", repr(String(key)),
+                               "; a line has `_id`, `doc_id`, `keywords` and `deleted`")
+        end
         push!(records, DumpRecord(
             Int32(o._id),
-            Int(get(o, :schema_version, 1)),
             _dump_string(get(o, :doc_id, nothing)),
             String[String(k) for k in get(o, :keywords, String[])],
-            String[String(k) for k in get(o, :refs, String[])],
-            meta === nothing ? nothing : JSON.json(meta),
             get(o, :deleted, false) === true,
         ))
     end
@@ -725,8 +626,7 @@ end
     has_inverted_index(store::InvertedIndexStore) -> Bool
 
 Whether anything has ever been written to this store -- the question `open_project` asks to
-tell a project whose index is persisted from one written before that existed (which has to be
-migrated, once) or one that is simply empty.
+tell a project whose index is assembled from storage from one that has indexed nothing.
 """
 function has_inverted_index(store::InvertedIndexStore)
     for _ in RocksDB.DBIterator(store.db; cf=store.docvecs)
@@ -762,10 +662,7 @@ end
 """
     _add_invfile_block!(b::RocksDB.WriteBatch, store::InvertedIndexStore, base, docvecs, postings)
 
-The writes of [`write_invfile_block!`](@ref), added to `b` instead of written. A block of a
-partitioned project adds its partition lists to the same batch
-([`add_partition_postings!`](@ref)), so the global lists and the partition lists change
-together or not at all.
+The writes of [`write_invfile_block!`](@ref), added to `b` instead of written.
 """
 function _add_invfile_block!(b::RocksDB.WriteBatch, store::InvertedIndexStore, base::Integer, docvecs,
                              postings::Dict{UInt32,Vector{UInt32}})
@@ -827,7 +724,7 @@ function load_invfile_docvecs(store::InvertedIndexStore)
 end
 
 # ---------------------------------------------------------
-# Partitions of a text project (CHANGELOG.md §5.9)
+# The partitions of a partition follower (CHANGELOG.md §5.9, §5.11)
 # ---------------------------------------------------------
 
 """
@@ -835,19 +732,18 @@ end
     PARTITION_MEMBERS_CF
     PARTITION_POSTINGS_CF
 
-The three column families of a partitioned text project (CHANGELOG.md §5.9). A *partition* is the
-set of items whose partition field (one `meta` field, declared per project) holds a given
-value. They are opened with every project, partitioned or not, for the same reason as the
-others: every column family that exists on disk must be listed on every open.
+The three column families of a partition follower (CHANGELOG.md §5.9, §5.11). A *partition* is the
+set of items of the leader that have a given key.
 
 - `PARTITION_TABLE_CF`: key the partition name (UTF-8), value its number (`UInt32`) and the
   number of items appended to it (`Int64`). Numbers start at 1, are assigned in the order the
   names first appear, and are never reused.
 - `PARTITION_MEMBERS_CF`: key an item's `_id` (big-endian), value the numbers of its
-  partitions. An item without the field has no entry.
+  partitions. An item without a key has no entry.
 - `PARTITION_POSTINGS_CF`: key `[partition number][token id]`, both big-endian, value the
-  ascending ids of the documents of that partition that hold the token. The encoding is the
-  one of [`INVFILE_POSTINGS_CF`](@ref). The lists of one partition are contiguous.
+  ascending ids of the documents of that partition that hold the token, for a text leader. The
+  encoding is the one of [`INVFILE_POSTINGS_CF`](@ref). The lists of one partition are
+  contiguous. A dense leader leaves it empty: its partitions are scanned.
 """
 const PARTITION_TABLE_CF = "partition_table"
 
@@ -858,23 +754,13 @@ const PARTITION_MEMBERS_CF = "partition_members"
 const PARTITION_POSTINGS_CF = "partition_postings"
 
 """
-    PARTITION_GRAPH_CF
-
-The direct neighbors of the graphs of the partitions of a dense project (CHANGELOG.md §5.10). The
-key is `[partition number][local id]`, both big-endian, and the value is the ids of the direct
-neighbors, local to the partition, encoded as in [`PARTITION_POSTINGS_CF`](@ref). The reverse
-links are not stored, as for the global graph ([`ADJACENCY_CF`](@ref)).
-"""
-const PARTITION_GRAPH_CF = "partition_graph"
-
-"""
     PartitionStore
 
-The partitions of one text project: its three column families, the partition table held in
-memory, and one cache of decoded partition lists for every [`PartitionPostings`](@ref) built
+The partitions of one partition follower: its three column families, the partition table held
+in memory, and one cache of decoded partition lists for every [`PartitionPostings`](@ref) built
 from it.
 
-`field` is the `meta` field the project is partitioned by. `names[i]` is the name of partition
+`field` is a label of the key source of the follower. `names[i]` is the name of partition
 `i`, `numbers` maps a name back to it, and `counts[i]` is the number of items appended to
 partition `i`, deleted ones included. `lk` guards the table and the cache: an append updates
 the table while searches read it.
@@ -887,8 +773,6 @@ mutable struct PartitionStore
     table::RocksDB.ColumnFamily
     members::RocksDB.ColumnFamily
     postings::RocksDB.ColumnFamily
-    # `nothing` on a project opened read-only that was written before this column family existed.
-    graph::Union{Nothing,RocksDB.ColumnFamily}
     field::String
     numbers::Dict{String,UInt32}
     names::Vector{String}
@@ -912,7 +796,7 @@ _partition_postings_key(number::Integer, token::Integer) = vcat(_be_key(number),
 """
     open_partition_store(db::RocksDB.DB, field::String, maxlists::Integer, baselists::Integer) -> PartitionStore
 
-The partitions of the project whose RocksDB connection is `db`, partitioned by `field`. Reads
+The partitions of the follower whose RocksDB connection is `db`, with the label `field`. Reads
 the partition table into memory. `maxlists` and `baselists` bound the cache of partition
 lists, as for [`LazyPostings`](@ref).
 """
@@ -933,7 +817,7 @@ function open_partition_store(db::RocksDB.DB, field::String, maxlists::Integer, 
         corrupted_storage("the partition numbers in $(PARTITION_TABLE_CF) are not 1 to $(length(rows))")
     names = String[r[2] for r in rows]
     PartitionStore(db, table, db.column_families[PARTITION_MEMBERS_CF], db.column_families[PARTITION_POSTINGS_CF],
-                   get(db.column_families, PARTITION_GRAPH_CF, nothing), field, Dict{String,UInt32}(n => UInt32(i) for (i, n) in enumerate(names)), names,
+                   field, Dict{String,UInt32}(n => UInt32(i) for (i, n) in enumerate(names)), names,
                    Int[r[3] for r in rows], Dict{UInt64,Vector{UInt32}}(), Dict{UInt64,Int}(),
                    Threads.ReentrantLock(), Int(maxlists), Int(baselists))
 end
@@ -1005,7 +889,7 @@ end
 """
     _load_members(store::PartitionStore, ids::AbstractUnitRange) -> Vector{Vector{UInt32}}
 
-The partition numbers of each item in `ids`, empty for an item without the partition field.
+The partition numbers of each item in `ids`, empty for an item without a key.
 """
 function _load_members(store::PartitionStore, ids::AbstractUnitRange)
     map(ids) do id
@@ -1019,7 +903,7 @@ end
 
 The members of each partition among the items `1:maxid`, by partition number, each list
 ascending. Reads [`PARTITION_MEMBERS_CF`](@ref) once, in key order, which is `_id` order because
-the keys are big-endian. Used to rebuild the partitions of a dense project when it is opened.
+the keys are big-endian. Used to rebuild the partitions of a dense leader when the follower is opened.
 """
 function load_partition_membership(store::PartitionStore, maxid::Integer)
     out = Dict{UInt32,Vector{UInt32}}()
@@ -1031,74 +915,6 @@ function load_partition_membership(store::PartitionStore, maxid::Integer)
         end
     end
     return out
-end
-
-_partition_graph_key(number::Integer, i::Integer) = vcat(_be_key(number), _be_key(i))
-
-function _graph_cf(store::PartitionStore)
-    store.graph === nothing &&
-        unsupported_operation(:partition_graph, "this project was written before partition graphs existed and is open " *
-              "read-only, so it has no $(PARTITION_GRAPH_CF) column family")
-    store.graph
-end
-
-"""
-    save_partition_neighbors!(store::PartitionStore, number::Integer, sp::Integer, neighbors::AbstractVector) -> Nothing
-
-Writes the direct neighbors of the local ids `sp`, `sp + 1`, ... of the graph of partition
-`number` (`neighbors[i]` for local id `sp + i - 1`) in one `WriteBatch`.
-"""
-function save_partition_neighbors!(store::PartitionStore, number::Integer, sp::Integer, neighbors::AbstractVector)
-    cf = _graph_cf(store)
-    b = RocksDB.WriteBatch()
-    for (i, nn) in enumerate(neighbors)
-        RocksDB.put!(b, _partition_graph_key(number, sp + i - 1), _encode_ids(nn); cf)
-    end
-    RocksDB.write!(store.db, b)
-    return nothing
-end
-
-"""
-    load_partition_neighbors(store::PartitionStore, number::Integer, i::Integer) -> Vector{UInt32}
-
-The direct neighbors of local id `i` of the graph of partition `number`, or an empty vector.
-"""
-function load_partition_neighbors(store::PartitionStore, number::Integer, i::Integer)
-    raw = RocksDB.get(store.db, _partition_graph_key(number, i); cf=_graph_cf(store))
-    raw === nothing ? UInt32[] : _decode_ids(raw)
-end
-
-"""
-    add_partition_postings!(b::RocksDB.WriteBatch, store::PartitionStore, base::Integer, ndocs::Integer,
-                            postings::Dict{UInt32,Vector{UInt32}}) -> Vector{UInt64}
-
-Adds to `b` the partition lists of the block of documents `base+1 … base+ndocs`, whose global
-lists are `postings` (token to ascending global ids). Each list is split by the partitions of
-its documents and appended to that partition's list for the token. Returns the cache keys of
-the lists it changed, for the caller to drop from the cache once `b` is written.
-
-Appending keeps each list ascending for the reason given in [`write_invfile_block!`](@ref):
-every id of a block is larger than every id indexed before it.
-"""
-function add_partition_postings!(b::RocksDB.WriteBatch, store::PartitionStore, base::Integer, ndocs::Integer,
-                                 postings::Dict{UInt32,Vector{UInt32}})
-    members = _load_members(store, base+1:base+ndocs)
-    all(isempty, members) && return UInt64[]
-    grouped = Dict{UInt64,Vector{UInt32}}()
-    for (token, ids) in postings
-        for id in ids
-            for num in members[id - base]
-                push!(get!(Vector{UInt32}, grouped, _partition_cache_key(num, token)), UInt32(id))
-            end
-        end
-    end
-    for (ck, newids) in grouped
-        key = _partition_postings_key(ck >> 32, ck & 0xffffffff)
-        raw = RocksDB.get(store.db, key; cf=store.postings)
-        merged = raw === nothing ? newids : vcat(_decode_ids(raw), newids)
-        RocksDB.put!(b, key, _encode_ids(merged); cf=store.postings)
-    end
-    collect(keys(grouped))
 end
 
 """
@@ -1148,77 +964,6 @@ function append_partition_postings!(store::PartitionStore, lists::Dict{UInt64,Ve
 end
 
 """
-    split_partition_postings!(store::PartitionStore, invfile::InvertedIndexStore,
-                              members::AbstractVector, flush_ids::Integer) -> Int
-
-Builds every partition list from the global lists already in `invfile`, for a project whose
-partition field is declared after it was indexed. `members[_id]` holds the partition numbers
-of each item. Reads each global list once, splits it by partition, and writes the batch each
-time it holds `flush_ids` ids. Returns the number of ids written.
-
-Reads no text and tokenizes nothing: the global lists already say which documents hold each
-token.
-"""
-function split_partition_postings!(store::PartitionStore, invfile::InvertedIndexStore,
-                                   members::AbstractVector, flush_ids::Integer)
-    b = RocksDB.WriteBatch()
-    pending = 0
-    total = 0
-    for (k, v) in RocksDB.DBIterator(invfile.db; cf=invfile.postings)
-        token = _decode_be_key(k)
-        byparts = Dict{UInt32,Vector{UInt32}}()
-        for id in _decode_ids(v)
-            for num in members[id]
-                push!(get!(Vector{UInt32}, byparts, num), id)
-            end
-        end
-        for (num, ids) in byparts
-            RocksDB.put!(b, _partition_postings_key(num, token), _encode_ids(ids); cf=store.postings)
-            pending += length(ids)
-        end
-        if pending >= flush_ids
-            RocksDB.write!(store.db, b)
-            total += pending
-            pending = 0
-            b = RocksDB.WriteBatch()
-        end
-    end
-    RocksDB.write!(store.db, b)
-    total += pending
-    lock(() -> (empty!(store.cache); empty!(store.uses)), store.lk)
-    return total
-end
-
-"""
-    clear_partitions!(store::PartitionStore) -> PartitionStore
-
-Deletes every partition: the table, the members and the lists, on disk and in memory. Used
-before declaring a partition field, so that what an interrupted declaration left behind is not
-mixed with the new one.
-"""
-function clear_partitions!(store::PartitionStore)
-    for cf in (store.table, store.members, store.postings, store.graph)
-        cf === nothing && continue
-        b = RocksDB.WriteBatch()
-        n = 0
-        for (k, _) in RocksDB.DBIterator(store.db; cf)
-            RocksDB.delete!(b, copy(k); cf)
-            n += 1
-            if n % 100_000 == 0
-                RocksDB.write!(store.db, b)
-                b = RocksDB.WriteBatch()
-            end
-        end
-        RocksDB.write!(store.db, b)
-    end
-    lock(store.lk) do
-        empty!(store.numbers); empty!(store.names); empty!(store.counts)
-        empty!(store.cache); empty!(store.uses)
-    end
-    store
-end
-
-"""
     PartitionPostings(store::PartitionStore, number::UInt32, vocsize::Int)
 
 The posting lists of partition `number`, as an `AbstractAdjList{UInt32}` that a text index
@@ -1258,8 +1003,8 @@ Base.eachindex(a::PartitionPostings) = Base.OneTo(a.n)
 Base.length(a::PartitionPostings) = a.n
 
 SimilaritySearch.add!(::PartitionPostings, args...) =
-    unsupported_operation(:add!, "PartitionPostings is read-only: a block's partition lists are written " *
-          "by add_partition_postings!, in the batch of its global lists")
+    unsupported_operation(:add!, "PartitionPostings is read-only: the lists of a partition are written " *
+          "by append_partition_postings!")
 
 """
     trim_partition_cache!(store::PartitionStore) -> Int
@@ -1288,7 +1033,7 @@ function _trim_lfu!(cache::AbstractDict, uses::AbstractDict, maxlists::Int, base
 end
 
 """
-    LazyPostings(store::InvertedIndexStore, vocsize::Int, maxlists::Int, baselists::Int, partitions)
+    LazyPostings(store::InvertedIndexStore, vocsize::Int, maxlists::Int, baselists::Int, with_block)
 
 A `BM25InvertedFile`'s posting lists, read from RocksDB on demand instead of held in memory,
 with a bounded cache in front.
@@ -1317,6 +1062,13 @@ re-read and re-decoded by whichever of them was still walking it.
 
 Counting *lists* rather than bytes is deliberate too: what the cache is protecting against is
 re-reading and re-decoding, and that cost tracks the number of lookups, not their size.
+
+# Writing a block with the records of its documents
+
+`with_block` is `nothing` or a function `(batch, base, n) -> nothing`. `persist_block!` calls it
+with the `WriteBatch` that holds a block of `n` documents after document `base`, before it
+writes the batch. The handle of a text project uses it to add the records of those documents,
+so that the block and its records are written together or not at all (PLAN.md §5.18).
 """
 mutable struct LazyPostings <: SimilaritySearch.AbstractAdjList{UInt32}
     store::InvertedIndexStore
@@ -1326,18 +1078,15 @@ mutable struct LazyPostings <: SimilaritySearch.AbstractAdjList{UInt32}
     lk::Threads.ReentrantLock
     maxlists::Int
     baselists::Int
-    # The project's partitions, shared with its handle, or `nothing` when it declares no
-    # partition field. A reference rather than a value: `declare_partition!` sets it on a
-    # project whose index already exists.
-    partitions::Base.RefValue{Union{Nothing,PartitionStore}}
+    with_block::Union{Nothing,Function}
 end
 
 function LazyPostings(store::InvertedIndexStore, vocsize::Integer, maxlists::Integer, baselists::Integer,
-                      partitions::Base.RefValue{Union{Nothing,PartitionStore}})
+                      with_block::Union{Nothing,Function})
     baselists <= maxlists ||
         invalid_option(:postings_cache_base, "the posting cache's base size ($baselists) cannot exceed its maximum ($maxlists)")
     LazyPostings(store, Int(vocsize), Dict{UInt32,Vector{UInt32}}(), Dict{UInt32,Int}(),
-                 Threads.ReentrantLock(), Int(maxlists), Int(baselists), partitions)
+                 Threads.ReentrantLock(), Int(maxlists), Int(baselists), with_block)
 end
 
 function SimilaritySearch.neighbors(a::LazyPostings, i)
@@ -1364,7 +1113,7 @@ Base.length(a::LazyPostings) = a.n
 
 SimilaritySearch.add!(::LazyPostings, args...) =
     unsupported_operation(:add!, "LazyPostings is read-only from the index's side: a block's new postings are written " *
-          "by Persistence.write_invfile_block! and reach this list through invalidate_postings!")
+          "by IndexEngine.persist_block! and reach this list through invalidate_postings!")
 
 """
     trim_postings_cache!(a::LazyPostings) -> Int
@@ -1400,17 +1149,9 @@ end
 function IndexEngine.persist_block!(a::LazyPostings, base::Int, docvecs, postings::Dict{UInt32,Vector{UInt32}})
     b = RocksDB.WriteBatch()
     _add_invfile_block!(b, a.store, base, docvecs, postings)
-    parts = a.partitions[]
-    touched = parts === nothing ? UInt64[] : add_partition_postings!(b, parts, base, length(docvecs), postings)
+    a.with_block === nothing || a.with_block(b, base, length(docvecs))
     RocksDB.write!(a.store.db, b)
     invalidate_postings!(a, keys(postings))
-    if !isempty(touched)
-        lock(parts.lk) do
-            for ck in touched
-                delete!(parts.cache, ck)
-            end
-        end
-    end
     return nothing
 end
 

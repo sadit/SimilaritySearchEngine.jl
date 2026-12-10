@@ -3,7 +3,7 @@ using JSON
 
 # The follower commands of `similarity-search` (CHANGELOG.md §5.12, issue #5, phase 5b), run in this
 # process: `follower-create`, `follower-list`, `follower-sync`, `follower-rebuild`,
-# `follower-delete`, `migrate-partitions`, `postings` and `searchbatch --follower`, and
+# `follower-delete`, `postings` and `searchbatch --follower`, and
 # `describe`, `rebuild`, `dump` and `load` of a dataset with followers.
 @testset "CLI followers" begin
     E = SimilaritySearchEngine
@@ -11,10 +11,11 @@ using JSON
     w = ("--workdir", workdir)
     data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
     rows = [JSON.parse(l; dicttype=Dict{String,Any}) for l in readlines(data_path)[1:150]]
-    repo_of(i) = i % 5 == 0 ? ["norte", "sur"] : i % 2 == 0 ? "norte" : "sur"
-    in_part(i, p) = (v = repo_of(i); v isa AbstractString ? v == p : p in v)
+    # The values of the field `repo` of an item go in its keywords, as `repo=<value>` (PLAN.md §5.18).
+    repo_of(i) = i % 5 == 0 ? ["norte", "sur"] : i % 2 == 0 ? ["norte"] : ["sur"]
+    in_part(i, p) = p in repo_of(i)
     item(i) = Dict{String,Any}("doc_id" => rows[i]["doc_id"], "text" => rows[i]["text"],
-                               "keywords" => rows[i]["keywords"], "repo" => repo_of(i))
+                               "keywords" => vcat(rows[i]["keywords"], ["repo=$r" for r in repo_of(i)]))
     input = tempname() * ".jsonl"
     write(input, join([JSON.json(item(i)) for i in 1:120], "\n"))
     queries = tempname() * ".jsonl"
@@ -36,13 +37,14 @@ using JSON
 
     # --- follower-create -----------------------------------------------------------------
     code, out = cli("follower-create", "--dataset", "fl", "--name", "repo", "--kind", "partition",
-                    "--source", "meta:repo", "--non-disjoint", w...)
+                    "--source", "keyword_field:repo", "--non-disjoint", w...)
     @test code == 0
     st = json_line(out)
     @test st.name == "fl/repo" && st.position == 120 && st.synchronized && st.stats.partitions == 2
+    @test st.source == "KeywordField(\"repo\")"
     code, out = cli("follower-create", "--dataset", "fl", "--name", "kw", "--kind", "keyword", "--source", "keywords", w...)
     @test code == 0 && json_line(out).kind == "KeywordFollower"
-    @test first(cli("follower-create", "--dataset", "fl", "--name", "m", "--kind", "keyword", "--source", "meta:repo",
+    @test first(cli("follower-create", "--dataset", "fl", "--name", "m", "--kind", "keyword", "--source", "keyword_field:repo",
                     "--policy", "manual", w...)) == 0
     # A combination of arguments that does not apply is refused before the dataset is opened.
     code, out = cli("follower-create", "--dataset", "fl", "--name", "x", "--kind", "partition", "--source", "keywords",
@@ -53,7 +55,12 @@ using JSON
     @test code == 2 && occursin("--periodic-seconds", out)
     code, out = cli("follower-create", "--dataset", "fl", "--name", "x", "--kind", "keyword", "--source", "colour", w...)
     @test code == 2 && occursin("unknown 'source'", out)
-    code, out = cli("follower-create", "--dataset", "fl", "--name", "repo", "--kind", "partition", "--source", "meta:repo", w...)
+    # The sources that 0.3.0 removed are unknown sources.
+    for source in ("refs", "meta:repo", "keyword_field:")
+        code, out = cli("follower-create", "--dataset", "fl", "--name", "x", "--kind", "keyword", "--source", source, w...)
+        @test code == 2 && occursin("keyword_field:<field>", out)
+    end
+    code, out = cli("follower-create", "--dataset", "fl", "--name", "repo", "--kind", "partition", "--source", "keyword_field:repo", w...)
     @test code == 2 && occursin("already has a follower named 'repo'", out)
 
     # --- searchbatch --follower ----------------------------------------------------------
@@ -72,7 +79,6 @@ using JSON
     code, out = search_ids("fl", 5, "--follower", "repo")
     @test code == 2 && occursin("--follower repo=<value>", out)
     @test first(search_ids("fl", 5, "--follower", "repo=oeste")) == 4
-    @test first(search_ids("fl", 5, "--follower", "repo=sur", "--partition", "sur")) == 2
 
     # --- postings, describe, follower-list -----------------------------------------------
     code, out = cli("postings", "--dataset", "fl", "--follower", "kw", "--key", key, w...)
@@ -99,24 +105,20 @@ using JSON
     @test code == 0 && occursin("30 item(s) processed", out) && json_line(out).position == 150
     @test first(cli("follower-sync", "--dataset", "fl", "--name", "repo=norte", w...)) == 2
 
-    # --- rebuild -------------------------------------------------------------------------
-    # Item 7 is deleted, so the rebuild numbers the items after it again: `old` maps a new id
-    # to the number of its item.
-    h = E.open_project(workdir, "fl")
-    E.delete_item!(h, 7)
-    E.close_project!(h)
-    old(j) = j < 7 ? j : j + 1
-    want150 = [i - (i > 7) for i in 1:150 if i != 7 && key in rows[i]["keywords"]]
-    code, out = cli("rebuild", "--dataset", "fl", w...)
-    @test code == 0
-    @test occursin("follower fl/kw: stale; build it again with similarity-search follower-rebuild --dataset fl --name kw", out)
-    @test first(search_ids("fl", 5, "--follower", "repo=sur")) == 5
-    code, out = cli("follower-rebuild", "--dataset", "fl", "--name", "repo", w...)
-    @test code == 0 && json_line(out).synchronized && json_line(out).position == 149
-    glob = search_ids("fl", 149)
-    @test search_ids("fl", 5, "--follower", "repo=norte") == restricted(glob, "norte", 5; old)
+    # --- rebuild of a text dataset -------------------------------------------------------
+    # A text dataset keeps no text (PLAN.md §5.18), so `rebuild` is refused: exit code 2. The
+    # dataset and its followers stay as they were.
     code, out = cli("rebuild", "--dataset", "fl", "--rebuild-followers", w...)
-    @test code == 0 && count("synchronized", out) == 3
+    @test code == 2 && occursin("rebuild does not apply to the text dataset 'fl'", out) && occursin("`build`", out)
+    for name in ("kw", "repo")
+        code, out = cli("follower-sync", "--dataset", "fl", "--name", name, w...)
+        @test code == 0 && json_line(out).position == 150
+    end
+    code, out = cli("follower-list", "--dataset", "fl", w...)
+    @test all(f -> !f.stale && f.synchronized, json_line(out).followers)
+    glob = search_ids("fl", 150)
+    @test search_ids("fl", 5, "--follower", "repo=norte") == restricted(glob, "norte", 5)
+    want150 = [i for i in 1:150 if key in rows[i]["keywords"]]
     code, out = cli("postings", "--dataset", "fl", "--follower", "kw", "--key", key, w...)
     @test collect(json_line(out).ids) == want150
 
@@ -141,23 +143,53 @@ using JSON
     @test !isdir(joinpath(workdir, "datasets", "fl2.followers", "kw"))
     @test first(cli("follower-delete", "--dataset", "fl2", "--name", "kw", w...)) == 4
 
-    # --- migrate-partitions --------------------------------------------------------------
+    # --- a partition follower of a dense dataset -----------------------------------------
+    grp(i) = isodd(i) ? "odd" : "even"
     dense_input = tempname() * ".jsonl"
     write(dense_input, join([JSON.json(Dict("doc_id" => rows[i]["doc_id"], "vector" => rows[i]["vector"],
-                                              "grp" => isodd(i) ? "odd" : "even")) for i in 1:100], "\n"))
-    @test first(cli("build", "--dataset", "dn", "--input", dense_input, "--index-kind", "exhaustive_search",
-                    "--partition-by", "grp", w...)) == 0
-    code, out = cli("migrate-partitions", "--dataset", "dn", "--name", "grp", "--disjoint", "true", w...)
+                                              "keywords" => ["grp=$(grp(i))"])) for i in 1:100], "\n"))
+    @test first(cli("build", "--dataset", "dn", "--input", dense_input, "--index-kind", "searchgraph", w...)) == 0
+    code, out = cli("follower-create", "--dataset", "dn", "--name", "grp", "--kind", "partition", "--source", "keyword_field:grp", w...)
     @test code == 0 && json_line(out).stats.partitions == 2
     vq = tempname() * ".jsonl"
     write(vq, join([JSON.json(Dict("vector" => rows[i]["vector"])) for i in (3, 8)], "\n"))
-    out = tempname()
-    @test first(cli("searchbatch", "--dataset", "dn", "--queries", vq, "--output", out, "--k", 5,
-                    "--follower", "grp=odd", w...)) == 0
-    res = [collect(JSON.parse(l).ids) for l in readlines(out)]
-    @test all(r -> length(r) == 5 && all(isodd, r), res) && res[1][1] == 3
-    # The partitions are no longer in the dataset.
-    @test first(cli("searchbatch", "--dataset", "dn", "--queries", vq, "--output", tempname(), "--partition", "odd", w...)) != 0
+    function dense_ids(follower)
+        out = tempname()
+        code = first(cli("searchbatch", "--dataset", "dn", "--queries", vq, "--output", out, "--k", 5, "--follower", follower, w...))
+        code == 0 || return code
+        [collect(JSON.parse(l).ids) for l in readlines(out)]
+    end
+    # A partition is searched with an exact scan of its members: the nearest members, in order.
+    nearest(q, members) = members[sortperm([sum(abs2, Float32.(rows[i]["vector"]) .- Float32.(rows[q]["vector"])) for i in members])][1:5]
+    @test dense_ids("grp=odd") == [nearest(q, 1:2:99) for q in (3, 8)]
+    @test dense_ids("grp=even") == [nearest(q, 2:2:100) for q in (3, 8)]
+    # An unknown partition is a `NotFound` error of the engine: exit code 4.
+    @test dense_ids("grp=none") == 4
+
+    # --- rebuild of a dataset with followers ---------------------------------------------
+    # Item 7 is deleted, so the rebuild numbers the items after it again: `old` maps a new id
+    # to the number of its item.
+    @test first(cli("follower-create", "--dataset", "dn", "--name", "ids", "--kind", "keyword", "--source", "doc_id", w...)) == 0
+    h = E.open_project(workdir, "dn")
+    E.delete_item!(h, 7)
+    E.close_project!(h)
+    old(j) = j < 7 ? j : j + 1
+    code, out = cli("rebuild", "--dataset", "dn", w...)
+    @test code == 0 && occursin("99 item(s) reindexed", out)
+    @test occursin("follower dn/grp: stale; build it again with similarity-search follower-rebuild --dataset dn --name grp", out)
+    # A stale follower is not searched: a conflicting state, exit code 5.
+    @test dense_ids("grp=odd") == 5
+    code, out = cli("follower-rebuild", "--dataset", "dn", "--name", "grp", w...)
+    @test code == 0 && json_line(out).synchronized && json_line(out).position == 99
+    odd_left = [i for i in 1:2:99 if i != 7]
+    @test [old.(ids) for ids in dense_ids("grp=odd")] == [nearest(q, odd_left) for q in (3, 8)]
+    # `--rebuild-followers` builds every follower again in the same command. Nothing was deleted
+    # since the last rebuild, so the ids stay.
+    code, out = cli("rebuild", "--dataset", "dn", "--rebuild-followers", w...)
+    @test code == 0 && count("synchronized", out) == 2
+    @test [old.(ids) for ids in dense_ids("grp=even")] == [nearest(q, 2:2:100) for q in (3, 8)]
+    code, out = cli("postings", "--dataset", "dn", "--follower", "ids", "--key", rows[9]["doc_id"], w...)
+    @test collect(json_line(out).ids) == [8]
 
     # --- plugins (CHANGELOG.md §5.13) ---------------------------------------------------------
     # `--config` names the file whose `[plugins]` the commands that open a follower load.
@@ -169,7 +201,7 @@ using JSON
     year(i) = 1960 + i
     plugin_input = tempname() * ".jsonl"
     write(plugin_input, join([JSON.json(Dict("doc_id" => rows[i]["doc_id"], "text" => rows[i]["text"],
-                                                "keywords" => rows[i]["keywords"], "year" => year(i))) for i in 1:60], "\n"))
+                                                "keywords" => vcat(rows[i]["keywords"], "year=$(year(i))"))) for i in 1:60], "\n"))
     @test first(cli("build", "--dataset", "pl", "--input", plugin_input, "--index-kind", "bm25_invfile", w...)) == 0
     code, out = pc("follower-create", "--dataset", "pl", "--name", "decade", "--kind", "partition",
                    "--source", "SSETestPlugin.decade", "--source-options", "{\"field\": \"year\"}", w...)
@@ -208,7 +240,14 @@ using JSON
         SimilaritySearchEngine.register_plugin!(plugin_module)
     end
 
-    # `rebuild --rebuild-followers` builds the followers of the plugin again.
-    code, out = pc("rebuild", "--dataset", "pl", "--rebuild-followers", w...)
-    @test code == 0 && count("synchronized", out) == 2
+    # `rebuild --rebuild-followers` of a dense dataset builds a follower of the plugin again.
+    plugin_dense = tempname() * ".jsonl"
+    write(plugin_dense, join([JSON.json(Dict("doc_id" => rows[i]["doc_id"], "vector" => rows[i]["vector"],
+                                               "keywords" => ["year=$(year(i))"])) for i in 1:60], "\n"))
+    @test first(cli("build", "--dataset", "pld", "--input", plugin_dense, "--index-kind", "exhaustive_search", w...)) == 0
+    code, out = pc("follower-create", "--dataset", "pld", "--name", "decade", "--kind", "partition",
+                   "--source", "SSETestPlugin.decade", "--source-options", "{\"field\": \"year\"}", w...)
+    @test code == 0 && json_line(out).stats.partitions == 7
+    code, out = pc("rebuild", "--dataset", "pld", "--rebuild-followers", w...)
+    @test code == 0 && count("synchronized", out) == 1
 end

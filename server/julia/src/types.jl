@@ -7,64 +7,53 @@ types have the fields and the constructors of the engine's types of the same nam
 abstract type AbstractItem end
 
 """
-    DenseItem(vector; doc_id=nothing, keywords=String[], refs=String[], meta=Dict{String,Any}())
+    DenseItem(vector; doc_id=nothing, keywords=String[])
 
-A dense vector to append to a dense dataset, with its metadata. `vector` is converted to
-`Vector{Float32}`.
+A dense vector to append to a dense dataset, with its `doc_id` and its `keywords`. `vector` is
+converted to `Vector{Float32}`.
 """
 struct DenseItem <: AbstractItem
     vector::Vector{Float32}
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Dict{String,Any}
 end
 
-DenseItem(vector::AbstractVector{<:Real}; doc_id=nothing, keywords=String[], refs=String[],
-          meta::AbstractDict=Dict{String,Any}()) =
-    DenseItem(convert(Vector{Float32}, vector), _as_doc_id(doc_id), _as_strings(keywords),
-              _as_strings(refs), _as_meta(meta))
+DenseItem(vector::AbstractVector{<:Real}; doc_id=nothing, keywords=String[]) =
+    DenseItem(convert(Vector{Float32}, vector), _as_doc_id(doc_id), _as_strings(keywords))
 
 """
-    TextItem(text; doc_id=nothing, keywords=String[], refs=String[], meta=Dict{String,Any}())
+    TextItem(text; doc_id=nothing, keywords=String[])
 
-A text to append to a text dataset, with its metadata.
+A text to append to a text dataset, with its `doc_id` and its `keywords`.
 """
 struct TextItem <: AbstractItem
     text::String
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Dict{String,Any}
 end
 
-TextItem(text::AbstractString; doc_id=nothing, keywords=String[], refs=String[],
-         meta::AbstractDict=Dict{String,Any}()) =
-    TextItem(String(text), _as_doc_id(doc_id), _as_strings(keywords), _as_strings(refs), _as_meta(meta))
+TextItem(text::AbstractString; doc_id=nothing, keywords=String[]) =
+    TextItem(String(text), _as_doc_id(doc_id), _as_strings(keywords))
 
 """
-    SparseItem(vector; doc_id=nothing, keywords=String[], refs=String[], meta=Dict{String,Any}())
+    SparseItem(vector; doc_id=nothing, keywords=String[])
 
-A sparse vector to append to a sparse dataset (`index_type="sparse_invfile"`), with its
-metadata. The length of `vector` is its dimension, and it must be the dimension of the dataset.
+A sparse vector to append to a sparse dataset (`index_type="sparse_invfile"`), with its `doc_id`
+and its `keywords`. The length of `vector` is its dimension, and it must be the dimension of the
+dataset.
 """
 struct SparseItem <: AbstractItem
     vector::SparseVector{Float32,Int32}
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    meta::Dict{String,Any}
 end
 
-SparseItem(vector::SparseVector; doc_id=nothing, keywords=String[], refs=String[],
-           meta::AbstractDict=Dict{String,Any}()) =
-    SparseItem(convert(SparseVector{Float32,Int32}, vector), _as_doc_id(doc_id), _as_strings(keywords),
-               _as_strings(refs), _as_meta(meta))
+SparseItem(vector::SparseVector; doc_id=nothing, keywords=String[]) =
+    SparseItem(convert(SparseVector{Float32,Int32}, vector), _as_doc_id(doc_id), _as_strings(keywords))
 
 _as_doc_id(::Nothing) = nothing
 _as_doc_id(id) = string(id)
 _as_strings(xs) = String[string(x) for x in xs]
-_as_meta(m::AbstractDict) = Dict{String,Any}(string(k) => v for (k, v) in m)
 
 """
     wire_item(item::AbstractItem) -> Dict{String,Any}
@@ -72,7 +61,7 @@ _as_meta(m::AbstractDict) = Dict{String,Any}(string(k) => v for (k, v) in m)
 `item` in the shape of one element of the `items` array of `POST .../append`.
 """
 function wire_item(item::AbstractItem)
-    d = Dict{String,Any}("keywords" => item.keywords, "refs" => item.refs, "meta" => item.meta)
+    d = Dict{String,Any}("keywords" => item.keywords)
     item.doc_id === nothing || (d["doc_id"] = item.doc_id)
     _wire_payload!(d, item)
     return d
@@ -106,22 +95,20 @@ end
 """
     StoredItem
 
-One item of [`fetch_items`](@ref). The fields are those of the engine's `StoredItem`.
+One item of [`fetch_items`](@ref): its `_id`, its `doc_id`, its `keywords` and its `payload`.
+The fields are those of the engine's `StoredItem`.
 
-`payload` is always `nothing`: the server's `fetch` route does not return the vector or the
-text of an item. `meta` holds every field of the response that is not one of the record's
-fields (`_id`, `doc_id`, `keywords`, `refs`, `schema_version`). The server sends the `meta` of
-an item and the fields of its record in one object, so a `meta` key with the name of a record
-field is lost.
+`payload` is the vector that was indexed: the `Vector{Float32}` of a dense item, or the
+`SparseVector{Float32,Int32}` of a sparse item. It is `nothing` when the dataset does not keep
+it: an item of a text dataset, which keeps the index of a text and not the text, and an item of
+a quantized or sketched dataset without `keep_vectors`. The application keeps the texts, and
+reads them with the `doc_id` of the item.
 """
 struct StoredItem
     _id::Int32
-    schema_version::Int
     doc_id::Union{String,Nothing}
     keywords::Vector{String}
-    refs::Vector{String}
-    payload::Nothing
-    meta::Dict{String,Any}
+    payload::Union{Vector{Float32},SparseVector{Float32,Int32},Nothing}
 end
 
 """

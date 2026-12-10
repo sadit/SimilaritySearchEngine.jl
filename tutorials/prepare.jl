@@ -105,6 +105,13 @@ function record!(section::AbstractString, name::AbstractString, entry)
     nothing
 end
 
+# When a time was measured, with how many threads and with which versions. Each entry with times
+# carries it, because the steps run separately: the profiles of a build can be months older than
+# its projects. The tutorial page prints it next to the times.
+measured() = (measured_on=string(today()), threads=Threads.nthreads(),
+              versions="SimilaritySearchEngine $(pkgversion(SSE)), " *
+                       "SimilaritySearch $(pkgversion(SSE.SimilaritySearch)) and TextSearch $(pkgversion(TextSearch))")
+
 function save_manifest()
     mkpath(DATA)
     # Merged rather than overwritten: the three steps are separately runnable, so a run of
@@ -516,8 +523,9 @@ function fit_one(c::Corpus)
     mv(only(produced), out; force=true)
     rm(staging; recursive=true, force=true)
     rm(cfg; force=true)
+    # The fit runs in the environment of the `textsearch` CLI, so only its date is recorded here.
     record!("profiles", c.name, (megabytes=round(filesize(out)/2^20; digits=1),
-                                 fit_seconds=round(t; digits=1)))
+                                 fit_seconds=round(t; digits=1), measured_on=string(today())))
     say("profile $(c.name): ", round(filesize(out)/2^20; digits=1), " MB in ", round(t; digits=1), "s")
 end
 
@@ -548,18 +556,23 @@ function build_project(c::Corpus)
     t_create = @elapsed h = SSE.create_project(dir, c.name, SSE.TextDocuments(SSE.BaseProfile(prof)))
 
     # The engine takes typed items, so the JSONL line is split here rather than handed over for
-    # the library to pick apart by key name. This script wrote the file, so it is the one that
-    # knows `text` is the payload and everything else is metadata.
+    # the library to pick apart by key name. An item is a row of an index: the engine indexes
+    # `text` and keeps `doc_id`. The other fields of a paragraph (title, author, ...) stay in the
+    # JSONL file, and the tutorial page reads them from there by the `doc_id` of a result.
+    #
+    # A text project holds the appended items in memory, and `index!` writes them: the index and
+    # the records, in one batch. One `index!` after the last append makes one block, which is the
+    # cheapest form (see "The Persisted Text Index" in the architecture page). A run that stops
+    # before `index!` leaves a project without items: build it again with `--force`.
     n, t_append, t_index = 0, 0.0, 0.0
     batch = SSE.TextItem[]
     for line in eachline(corpus_path(c))
         o = JSON.parse(codeunits(line))
-        meta = Dict{String,Any}(String(k) => v for (k, v) in pairs(o) if k != "text" && k != "doc_id")
-        push!(batch, SSE.TextItem(String(o.text); doc_id=String(o.doc_id), meta))
+        push!(batch, SSE.TextItem(String(o.text); doc_id=String(o.doc_id)))
         if length(batch) == 5000
             t_append += @elapsed SSE.append_items!(h, batch)
             n += length(batch); empty!(batch)
-            say("  $(c.name): staged $n paragraphs")
+            say("  $(c.name): appended $n paragraphs")
         end
     end
     isempty(batch) || (t_append += @elapsed SSE.append_items!(h, batch); n += length(batch))
@@ -569,14 +582,14 @@ function build_project(c::Corpus)
     SSE.close_project!(h)
 
     bytes = sum(filesize(joinpath(r, f)) for (r, _, fs) in walkdir(joinpath(dir, c.name)) for f in fs; init=0)
-    record!("projects", c.name, (paragraphs=n,
+    record!("projects", c.name, (; paragraphs=n,
                                  vocsize=Int(TextSearch.vocsize(prof.model.voc)),
                                  load_profile_seconds=round(t_load; digits=1),
                                  create_seconds=round(t_create; digits=1),
                                  append_seconds=round(t_append; digits=1),
                                  index_seconds=round(t_index; digits=1),
                                  index_ms_per_paragraph=round(1000 * t_index / max(n, 1); digits=2),
-                                 megabytes=round(bytes/2^20; digits=1)))
+                                 megabytes=round(bytes/2^20; digits=1), measured()...))
     say("project $(c.name): $n paragraphs | load $(round(t_load; digits=1))s ",
         "create $(round(t_create; digits=1))s append $(round(t_append; digits=1))s ",
         "index $(round(t_index; digits=1))s | ", round(bytes/2^20; digits=1), " MB on disk")

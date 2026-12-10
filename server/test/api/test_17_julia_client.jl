@@ -15,20 +15,18 @@ import SimilaritySearchClient as C
     vec(i) = Float32.(rows[i]["vector"])
 
     @testset "a dense dataset" begin
-        h = C.create_project(conn, "jc_dense"; index_type="exhaustive_search", meta_schema=["n" => :int64],
-                             partition_by="repo")
+        h = C.create_project(conn, "jc_dense"; index_type="exhaustive_search")
         @test h isa C.RemoteProject && h.id == "jc_dense"
-        items = [C.DenseItem(vec(i); doc_id=rows[i]["doc_id"], keywords=["k$(i % 3)"],
-                             meta=Dict("n" => i, "repo" => repo_of(i))) for i in eachindex(rows)]
+        # The value of the field `repo` of an item goes in its keywords, as `repo=<value>`.
+        items = [C.DenseItem(vec(i); doc_id=rows[i]["doc_id"], keywords=["k$(i % 3)", "repo=$(repo_of(i))"])
+                 for i in eachindex(rows)]
         @test C.append_items!(h, items) == length(rows)
         @test C.index!(h) === nothing
 
         @test "jc_dense" in C.list_projects(conn)
         info = C.project_info(h)
         @test info["doc_count"] == length(rows) && info["loaded"] == true
-        @test C.meta_schema(h) == ["n" => :int64]
-        @test C.partition_field(h) == "repo"
-        @test C.partition_graph_min(h) == info["partition_graph_min"]
+        @test !any(k -> haskey(info, k), ("meta_schema", "partition_by", "partition_graph_min"))
 
         # An exact index returns the true nearest neighbors, with the engine's result type.
         dist(i, q) = sum(abs2, vec(i) .- q)
@@ -44,18 +42,30 @@ import SimilaritySearchClient as C
         @test [b[1]._id for b in batch] == [3, 17, 40]
         @test batch[2] == C.search(h, vec(17), 3)
 
-        # A filter object, a partition, and both.
-        got = C.search(h, q, 5; filter=Dict("n" => Dict("gte" => 200)))
+        # A filter object compares the fields of a record: `_id`, `doc_id` and `keywords`.
+        got = C.search(h, q, 5; filter=Dict("_id" => Dict("gte" => 200)))
         @test !isempty(got) && all(r -> r._id >= 200, got)
-        got = C.search(h, q, 5; partition="cuatro")
-        @test length(got) == 5 && all(r -> r._id % 4 == 0, got)
-        @test Dict(p.name => p.items for p in C.partitions(h)) == Dict("cuatro" => 60, "otro" => 180)
-        @test all(p -> !p.graph, C.partitions(h))
+        got = C.search(h, q, 5; filter=Dict("keywords" => "repo=cuatro"))
+        @test !isempty(got) && all(r -> r._id % 4 == 0, got)
+        got = C.search(h, q, 5; filter=Dict("keywords" => Dict("all" => ["repo=otro", "k0"]), "_id" => Dict("lt" => 100)))
+        @test !isempty(got) && all(r -> r._id % 4 != 0 && r._id % 3 == 0 && r._id < 100, got)
+        e = try C.search(h, q, 5; filter=Dict("n" => Dict("gte" => 200))); nothing catch err; err end
+        @test e isa C.InvalidOption && occursin("\"n\"", e.msg)
+
+        # A partition is a follower: its view searches the items of one value, with an exact scan.
+        f = C.create_follower(h, "repo"; kind="partition", source="keyword_field:repo")
+        @test C.partitions(f) == [(name="cuatro", items=60), (name="otro", items=180)]
+        cuatro = [i for i in eachindex(rows) if i % 4 == 0]
+        got = C.search(C.open_follower(h, "repo=cuatro"), q, 5)
+        @test [r._id for r in got] == cuatro[sortperm(dist.(cuatro, Ref(q)))][1:5]
+        got = C.search(C.open_follower(h, "repo=cuatro"), q, 5; filter=Dict("keywords" => "k0"))
+        @test !isempty(got) && all(r -> r._id % 12 == 0, got)
 
         # Errors arrive with the engine's type names and categories.
-        e = try C.search(h, q, 5; partition="cuatr"); nothing catch err; err end
+        e = try C.search(C.open_follower(h, "repo=cuatr"), q, 5); nothing catch err; err end
         @test e isa C.UnknownPartition && e isa C.NotFound && e.status == 404
         @test occursin("cuatro", e.msg)
+        @test C.delete_follower!(h, "repo") === nothing
         @test_throws C.ResourceNotFound C.open_project(conn, "jc_missing")
         @test_throws C.ResourceNotFound C.search(C.RemoteProject(conn, "jc_missing"), q)
         @test_throws C.InvalidRequest C.search(h, q, 5; beamsearch_overrides=(bsize=8,))
@@ -63,9 +73,9 @@ import SimilaritySearchClient as C
         # fetch_items and exists accept an `_id` or a `doc_id`, as in the engine.
         fetched = C.fetch_items(h, [5, rows[6]["doc_id"], "no-such-id"])
         @test [f._id for f in fetched] == [5, 6]
-        @test fetched[1].doc_id == rows[5]["doc_id"] && fetched[1].keywords == ["k2"]
-        @test fetched[1].meta["n"] == 5 && fetched[1].meta["repo"] == "otro"
-        @test fetched[1].payload === nothing
+        @test fetched isa Vector{C.StoredItem}
+        @test fetched[1].doc_id == rows[5]["doc_id"] && fetched[1].keywords == ["k2", "repo=otro"]
+        @test fetched[1].payload isa Vector{Float32} && fetched[1].payload == vec(5)
         ex = C.exists(h, [5, "no-such-id"])
         @test ex == [C.ExistsResult("5", true, false), C.ExistsResult("no-such-id", false, false)]
 
@@ -83,8 +93,6 @@ import SimilaritySearchClient as C
         @test cal[1].minrecall ≈ 0.9 && 0 <= cal[1].recall <= 1 && cal[1].numqueries > 0
         @test C.project_info(h)["beamsearch_baseline"]["bsize"] == cal[1].beamsearch.bsize
         @test C.search(h, vec(12), 3; beamsearch_overrides=(bsize=cal[1].beamsearch.bsize,))[1]._id == 12
-        # A dataset without partitions refuses to calibrate one.
-        @test_throws C.InvalidOption C.calibrate!(h; partition="otro")
     end
 
     @testset "a text dataset and a hybrid search" begin
@@ -93,9 +101,11 @@ import SimilaritySearchClient as C
               length(rows)
         res = C.ftsearch(t, rows[30]["text"], 5)
         @test length(res) == 5 && res[1].doc_id == rows[30]["doc_id"]
-        @test_throws C.InvalidOption C.ftsearch(t, "monster"; partition="otro")
+        # A text dataset keeps no text: the payload of its items is `nothing`, as in the engine.
+        stored = only(C.fetch_items(t, [rows[30]["doc_id"]]))
+        @test stored._id == 30 && stored.doc_id == rows[30]["doc_id"] && stored.payload === nothing
         report = C.vocabulary_report(t)
-        @test report["id"] == "jc_text" && haskey(report, "queries")
+        @test report["id"] == "jc_text" && report["queries"] >= 1 && !any(startswith("live_"), keys(report))
 
         d = C.open_project(conn, "jc_graph")
         fused = C.hybrid_search(d, t; vector=vec(30), text=rows[30]["text"], k=4)
@@ -104,16 +114,16 @@ import SimilaritySearchClient as C
     end
 
     @testset "followers, with the engine's names" begin
-        text_item(i) = C.TextItem(rows[i]["text"]; doc_id=rows[i]["doc_id"], keywords=rows[i]["keywords"],
-                                  meta=Dict("repo" => repo_of(i)))
+        text_item(i) = C.TextItem(rows[i]["text"]; doc_id=rows[i]["doc_id"],
+                                  keywords=vcat(rows[i]["keywords"], "repo=$(repo_of(i))"))
         t = C.create_project(conn, "jc_fl"; index_type="bm25_invfile", max_k=120)
         C.append_items!(t, [text_item(i) for i in 1:120])
-        f = C.create_follower(t, "repo"; kind="partition", source="meta:repo")
+        f = C.create_follower(t, "repo"; kind="partition", source="keyword_field:repo")
         kw = C.create_follower(t, "kw"; kind=:keyword, source="keywords", policy=:manual)
         @test f isa C.RemoteFollower && kw isa C.RemoteFollower
         st = C.follower_status(f)
         @test st isa C.FollowerStatus && st.name == "jc_fl/repo" && st.synchronized && st.error === nothing
-        @test st.kind == "PartitionFollower" && st.stats.partitions == 2
+        @test st.kind == "PartitionFollower" && st.source == "KeywordField(\"repo\")" && st.stats.partitions == 2
         @test sort([s.name for s in C.followers(t)]) == ["jc_fl/kw", "jc_fl/repo"]
         @test Dict(p.name => p.items for p in C.partitions(f)) == Dict("cuatro" => 30, "otro" => 90)
 
@@ -152,19 +162,16 @@ import SimilaritySearchClient as C
         @test isempty(C.followers(t))
         @test C.delete_project!(t) === nothing
 
-        # The partitions of a dense dataset, moved to a follower; a partition with a graph is
-        # searched and calibrated through its view.
-        d = C.create_project(conn, "jc_fl_dense"; index_type="searchgraph", partition_by="repo", partition_graph_min=100)
-        C.append_items!(d, [C.DenseItem(vec(i); doc_id=rows[i]["doc_id"], meta=Dict("repo" => repo_of(i)))
+        # A partition of a dense dataset with a graph is searched through its view, with an
+        # exact scan of its members.
+        d = C.create_project(conn, "jc_fl_dense"; index_type="searchgraph")
+        C.append_items!(d, [C.DenseItem(vec(i); doc_id=rows[i]["doc_id"], keywords=["repo=$(repo_of(i))"])
                             for i in eachindex(rows)])
-        g = C.migrate_partitions!(d, "repo"; disjoint=true)
-        @test Dict(p.name => p.graph for p in C.partitions(g)) == Dict("cuatro" => false, "otro" => true)
-        @test C.partition_field(d) === nothing
-        otro = C.open_follower(d, "repo=otro")
-        res = C.search(otro, vec(13), 5)
-        @test length(res) == 5 && res[1]._id == 13 && all(r -> r._id % 4 != 0, res)
-        cal = C.calibrate!(otro; levels=0.9, numqueries=16)
-        @test length(cal) == 1 && cal[1] isa C.CalibrationLevel && cal[1].minrecall ≈ 0.9
+        g = C.create_follower(d, "repo"; kind="partition", source="keyword_field:repo", disjoint=true)
+        @test C.partitions(g) == [(name="cuatro", items=60), (name="otro", items=180)]
+        res = C.search(C.open_follower(d, "repo=otro"), vec(13), 5)
+        others = [i for i in eachindex(rows) if i % 4 != 0]
+        @test [r._id for r in res] == others[sortperm([sum(abs2, vec(i) .- vec(13)) for i in others])][1:5]
         @test C.delete_follower!(d, "repo") === nothing
         @test C.delete_project!(d) === nothing
     end
@@ -173,8 +180,8 @@ import SimilaritySearchClient as C
         listed = only(filter(p -> p["name"] == "SSETestPlugin", C.plugins(conn)))
         @test listed["key_sources"] == ["SSETestPlugin.decade"]
         t = C.create_project(conn, "jc_plugin"; index_type="bm25_invfile")
-        C.append_items!(t, [C.TextItem(rows[i]["text"]; doc_id=rows[i]["doc_id"], keywords=rows[i]["keywords"],
-                                       meta=Dict("year" => 1960 + i)) for i in 1:40])
+        C.append_items!(t, [C.TextItem(rows[i]["text"]; doc_id=rows[i]["doc_id"],
+                                       keywords=vcat(rows[i]["keywords"], "year=$(1960 + i)")) for i in 1:40])
         f = C.create_follower(t, "decade"; kind="partition", source=Dict("name" => "SSETestPlugin.decade", "field" => "year"))
         st = C.follower_status(f)
         @test st.plugin == "SSETestPlugin" && st.stats.partitions == 5 && st.error === nothing
@@ -230,6 +237,11 @@ import SimilaritySearchClient as C
         e = fetch(t_missing)
         @test e isa C.JobFailed && e.exit_code == 1 && e.category === nothing
 
+        # The server ignores no field of a request: a parameter that the kind of job does not
+        # take is an invalid option, and no job is submitted.
+        e = try C.submit_job(conn, "allknn"; dataset="jc_dense", k=2, epsilon=0.5); nothing catch err; err end
+        @test e isa C.InvalidOption && occursin("'epsilon'", e.msg)
+
         # The generic functions, on a job of its own.
         id = C.submit_job(conn, "allknn"; dataset="jc_dense", k=2)
         @test C.wait_job(conn, id; poll_interval=0.5)["kind"] == "allknn"
@@ -250,20 +262,9 @@ import SimilaritySearchClient as C
         C.delete_project!(restored)
     end
 
-    @testset "a token is sent with every request" begin
-        new_token(user, perm, headers) = JSON.parse(String(HTTP.post("$(srv.base_url)/admin/tokens", headers,
-            JSON.json(Dict("user" => user, "permissions" => [perm]))).body)).token
-        admin = new_token("jc", "admin:*", [])
-        # The shared server runs with authentication disabled; test_14 explains the switch.
-        srv.app.auth_enabled[] = true
-        try
-            @test_throws C.Unauthenticated C.list_projects(conn)
-            @test "jc_text" in C.list_projects(C.Connection(srv.root_url; token=admin))
-            reader = new_token("jcr", "read:*", ["Authorization" => "Bearer $admin"])
-            @test_throws C.Forbidden C.delete_project!(C.RemoteProject(C.Connection(srv.root_url; token=reader), "jc_text"))
-        finally
-            srv.app.auth_enabled[] = false
-        end
+    @testset "the server answers without credentials" begin
+        # The server has no tokens (PLAN.md §5.18), and the client sends none.
+        @test !any(p -> lowercase(first(p)) == "authorization", conn.headers)
         @test "jc_text" in C.list_projects(conn)
 
         C.delete_project!(C.RemoteProject(conn, "jc_text"))

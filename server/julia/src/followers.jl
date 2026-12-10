@@ -18,8 +18,8 @@ end
     RemoteFollowerView
 
 One value of a remote partition follower, as returned by `open_follower(h, "name=value")`. It is
-the remote counterpart of the engine's `FollowerView`: [`search`](@ref), [`ftsearch`](@ref) and
-[`calibrate!`](@ref) on it are restricted to the items of that partition.
+the remote counterpart of the engine's `FollowerView`: [`search`](@ref) and [`ftsearch`](@ref)
+on it are restricted to the items of that partition.
 """
 struct RemoteFollowerView
     follower::RemoteFollower
@@ -48,7 +48,7 @@ those of the engine's `FollowerStatus`:
 - `name`: the canonical name, `leader/follower`.
 - `leader`: the name of the leader.
 - `kind`, `source`, `policy`: the type of the spec, the key source and the policy, as the
-  engine prints them: `PartitionFollower`, `MetaValue("repo")`, `OnIndex()`.
+  engine prints them: `PartitionFollower`, `KeywordField("repo")`, `OnIndex()`.
 - `plugin`: the plugin that defines the spec or the key source, or `nothing`.
 - `position`: the last `_id` of the leader that the follower processed.
 - `leader_indexed`: the number of indexed items of the leader.
@@ -92,31 +92,30 @@ function _follower_status(r)
 end
 
 """
-    create_follower(h::RemoteProject, name; kind, source, disjoint=nothing, graph_min=nothing,
-                    distance=nothing, policy=nothing) -> RemoteFollower
+    create_follower(h::RemoteProject, name; kind, source, disjoint=nothing, distance=nothing,
+                    policy=nothing) -> RemoteFollower
 
 Creates the follower `name` of the dataset (`POST /api/v1/datasets/{id}/followers`). The server
-processes every indexed item of the dataset before it answers. The token needs the `admin`
-permission.
+processes every indexed item of the dataset before it answers.
 
 The keywords are the wire names of the server, not the spec types of the engine:
 
 - `kind`: `"partition"`, `"keyword"`, or `"Plugin.name"`, a kind of a plugin of the server. A
   kind of a plugin with options is a `Dict`: `Dict("name" => "Plugin.name", "min_weight" => 2)`.
-- `source`: `"keywords"`, `"refs"`, `"doc_id"`, `"meta:<field>"`, or `"Plugin.name"`, a key source
+- `source`: `"keywords"`, `"doc_id"`, `"keyword_field:<field>"`, or `"Plugin.name"`, a key source
   of a plugin; with options, a `Dict` such as `Dict("name" => "Decades.decade", "field" => "year")`.
-  [`plugins`](@ref) lists the names that the server has.
+  `"keyword_field:lang"` is the engine's `KeywordField("lang")`: the keys of an item are the
+  values `v` of its keywords `lang=v`. [`plugins`](@ref) lists the names that the server has.
 - `disjoint`: a partition follower only; `false` when an item can have several keys. The server
   takes `true` when it is `nothing`.
-- `graph_min`: a partition follower of a dense dataset only.
 - `distance`: a keyword follower only: `"jaccard"`, `"dice"`, `"intersection"` or `"cosine_set"`.
-- `policy`: `"on_index"`, `"on_write"`, `"manual"`, or `Dict("periodic" => Dict("seconds" => 60,
+- `policy`: `"on_index"`, `"manual"`, or `Dict("periodic" => Dict("seconds" => 60,
   "items" => 1000))`. The server takes `"on_index"` when it is `nothing`.
 """
 function create_follower(h::RemoteProject, name::AbstractString; kind, source, disjoint=nothing,
-                         graph_min=nothing, distance=nothing, policy=nothing)
+                         distance=nothing, policy=nothing)
     body = Dict{String,Any}("name" => String(name), "kind" => _wire_name(kind), "source" => _wire_name(source))
-    for (key, value) in (("disjoint", disjoint), ("graph_min", graph_min), ("distance", distance))
+    for (key, value) in (("disjoint", disjoint), ("distance", distance))
         value === nothing || (body[key] = value isa Symbol ? string(value) : value)
     end
     policy === nothing || (body["policy"] = policy isa Symbol ? string(policy) : policy)
@@ -204,8 +203,7 @@ sync!(f::RemoteFollower) = Int(request(f.leader.conn, "POST", follower_path(f, "
 
 Builds the follower again from every indexed item of the dataset, with the spec and the policy it
 was created with (`POST /api/v1/datasets/{id}/followers/{name}/rebuild`). This is what a
-[`StaleFollower`](@ref) needs after its leader was rebuilt. The token needs the `admin`
-permission.
+[`StaleFollower`](@ref) needs after its leader was rebuilt.
 """
 function rebuild_follower!(h::RemoteProject, name::AbstractString)
     f = RemoteFollower(h, String(name))
@@ -217,7 +215,7 @@ end
     delete_follower!(h::RemoteProject, name) -> nothing
 
 Deletes the follower `name` and removes it from the list of the dataset
-(`DELETE /api/v1/datasets/{id}/followers/{name}`). The token needs the `admin` permission.
+(`DELETE /api/v1/datasets/{id}/followers/{name}`).
 """
 function delete_follower!(h::RemoteProject, name::AbstractString)
     request(h.conn, "DELETE", follower_path(RemoteFollower(h, String(name))))
@@ -225,42 +223,27 @@ function delete_follower!(h::RemoteProject, name::AbstractString)
 end
 
 """
-    migrate_partitions!(h::RemoteProject, name; disjoint::Bool) -> RemoteFollower
+    partitions(f::RemoteFollower) -> Vector{@NamedTuple{name::String, items::Int}}
 
-Moves the partitions of a dataset created with `partition_by` to a partition follower named
-`name` (`POST /api/v1/datasets/{id}/migrate-partitions`). `disjoint` has no default: the
-migration does not choose between disjoint and non-disjoint partitions. The token needs the
-`admin` permission.
-"""
-function migrate_partitions!(h::RemoteProject, name::AbstractString; disjoint::Bool)
-    request(h.conn, "POST", dataset_path(h.id, "/migrate-partitions"); body=Dict("name" => String(name), "disjoint" => disjoint))
-    return RemoteFollower(h, String(name))
-end
-
-"""
-    partitions(f::RemoteFollower) -> Vector{@NamedTuple{name::String, items::Int, graph::Bool}}
-
-The partitions of a partition follower, sorted by name: the number of items of each one, and
-whether it has its own graph.
+The partitions of a partition follower, sorted by name, each with the number of items it holds,
+as in the engine.
 """
 function partitions(f::RemoteFollower)
     resp = request(f.leader.conn, "GET", follower_path(f, "/partitions"))
-    return [(name=string(p[:name]), items=Int(p[:items]), graph=Bool(get(p, :graph, false))) for p in resp[:partitions]]
+    return [(name=string(p[:name]), items=Int(p[:items])) for p in resp[:partitions]]
 end
 
 """
-    search(v::RemoteFollowerView, vector, k=10; filter=nothing, minrecall=nothing) -> Vector{SearchResult}
+    search(v::RemoteFollowerView, vector, k=10; filter=nothing) -> Vector{SearchResult}
 
 The `k` nearest neighbors of `vector` among the items of one partition of a dense dataset
-(`POST /api/v1/datasets/{id}/followers/{name=value}/search`). `filter` works as in the
-[`search`](@ref) of a dataset. `minrecall` selects a calibrated level of the graph of the
-partition, as in the engine.
+(`POST /api/v1/datasets/{id}/followers/{name=value}/search`). The server scans the members of
+the partition, so the result is exact. `filter` works as in the [`search`](@ref) of a dataset.
 """
-function search(v::RemoteFollowerView, vector::AbstractVector{<:Real}, k::Integer=10; filter=nothing, minrecall=nothing)
+function search(v::RemoteFollowerView, vector::AbstractVector{<:Real}, k::Integer=10; filter=nothing)
     _check_filter(filter)
     body = Dict{String,Any}("vector" => convert(Vector{Float32}, vector), "k" => Int(k))
     filter === nothing || (body["filter"] = filter)
-    minrecall === nothing || (body["minrecall"] = minrecall)
     return _results(request(v.follower.leader.conn, "POST", follower_path(v, "/search"); body))
 end
 
@@ -290,22 +273,6 @@ function ftsearch(v::RemoteFollowerView, text::AbstractString, k::Integer=10; fi
     body = Dict{String,Any}("text" => String(text), "k" => Int(k))
     filter === nothing || (body["filter"] = filter)
     return _results(request(v.follower.leader.conn, "POST", follower_path(v, "/ftsearch"); body))
-end
-
-"""
-    calibrate!(v::RemoteFollowerView; levels=nothing, numqueries=nothing, ksearch=nothing)
-        -> Vector{CalibrationLevel}
-
-Tunes the beam search of the graph of one partition of a dense dataset for one recall level
-(`POST /api/v1/datasets/{id}/followers/{name=value}/calibrate`). As in the [`calibrate!`](@ref)
-of a dataset, `levels` is one number, and the server takes `0.9` when it is `nothing`.
-"""
-function calibrate!(v::RemoteFollowerView; levels::Union{Nothing,Real}=nothing, numqueries=nothing, ksearch=nothing)
-    body = Dict{String,Any}()
-    for (key, value) in (("minrecall", levels), ("numqueries", numqueries), ("ksearch", ksearch))
-        value === nothing || (body[key] = value)
-    end
-    return [_calibration_level(request(v.follower.leader.conn, "POST", follower_path(v, "/calibrate"); body))]
 end
 
 """

@@ -26,7 +26,6 @@ const BOOKS = [
     ("yellow_wallpaper", "https://www.gutenberg.org/cache/epub/1952/pg1952.txt")
 ]
 
-const VERBS = Set(["is", "are", "was", "were", "has", "have", "had", "do", "does", "did", "say", "said", "go", "went"])
 const STOPWORDS = Set([
     "The", "A", "An", "I", "He", "She", "It", "We", "They", "You", 
     "In", "On", "At", "To", "And", "Or", "But", "If", "For", "With", 
@@ -115,17 +114,9 @@ function process_book(name::String, url::String, outdir::String)
         p_clean = replace(p_clean, "\r\n" => " ", "\n" => " ")
 
         words = split(p_clean)
-        word_count = length(words)
-
-        verb_count = 0
         chars_mentioned = String[]
 
         for w in words
-            w_lower = lowercase(strip(w, ['\"', '\'', '(', ')', ',', '.', '!', '?', ':', ';']))
-            if in(w_lower, VERBS)
-                verb_count += 1
-            end
-
             w_clean = strip(w, ['\"', '\'', '(', ')', ',', '.', '!', '?', ':', ';'])
             if in(w_clean, main_chars) && !(w_clean in chars_mentioned)
                 push!(chars_mentioned, w_clean)
@@ -133,18 +124,15 @@ function process_book(name::String, url::String, outdir::String)
         end
 
         push!(cleaned, p_clean)
-        push!(metas, Dict("word_count" => word_count, "verb_count" => verb_count, "keywords" => chars_mentioned))
+        push!(metas, Dict("keywords" => chars_mentioned))
     end
 
     println("  Fitting LSI ($LSI_DIM dims) on $(length(cleaned)) paragraphs...")
     lsi = fit_lsi(cleaned)
 
-    # Record/data/metadata contract (SimilaritySearchEngine.jl's Schema.MetadataRecord +
-    # Schema.split_item): "vector"/"text" are the raw data (never duplicated into meta);
-    # "doc_id"/"keywords"/"ref" are the record's fixed fields (doc_id is *our* external id,
-    # keywords the character names detected in this paragraph); everything else
-    # (word_count, verb_count) falls through to the free-form meta blob as-is, flat, no
-    # extra "meta" wrapper key of its own.
+    # A row of the file has what an item of the engine has: "vector" and "text" are what is
+    # indexed, "doc_id" is the identifier of the paragraph, and "keywords" are the character
+    # names detected in it. A row has no other field: the server refuses an item with one.
     out_jsonl = joinpath(outdir, "$name.jsonl")
     open(out_jsonl, "w") do io
         for (doc_id, (p_clean, meta)) in enumerate(zip(cleaned, metas))
@@ -155,9 +143,6 @@ function process_book(name::String, url::String, outdir::String)
                 "text" => p_clean,
                 "vector" => vec,
                 "keywords" => meta["keywords"],
-                "ref" => doc_id > 1 ? ["$(name)_$(doc_id - 1)"] : String[],  # previous paragraph, unvalidated
-                "word_count" => meta["word_count"],
-                "verb_count" => meta["verb_count"],
             )
 
             println(io, JSON.json(record))

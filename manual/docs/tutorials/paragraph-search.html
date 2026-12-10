@@ -321,7 +321,9 @@ pre > code.sourceCode > span > a:first-child::before { text-decoration: underlin
 <span id="cb1-4"><a href="#cb1-4" aria-hidden="true" tabindex="-1"></a><span class="co"># Reduced build, for verification (approximately five minutes)</span></span>
 <span id="cb1-5"><a href="#cb1-5" aria-hidden="true" tabindex="-1"></a><span class="ex">julia</span> <span class="at">-t</span> 8 <span class="at">--project</span><span class="op">=</span>tutorials tutorials/prepare.jl <span class="at">--smoke</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
 <p>Each stage (<code>corpora</code>, <code>profiles</code>, <code>projects</code>) writes its result to disk, so a later execution repeats only the stages that are missing. A single stage can also be requested by name, and <code>--force</code> rebuilds it: <code>julia -t 8 --project=tutorials tutorials/prepare.jl projects --force</code>.</p>
-<p>The times reported in this page were measured on 2026-11-07 with 8 threads, SimilaritySearch 1.6.11 and TextSearch 1.3.0. Indexing uses the threads, so a different number of threads changes the values in the last table.</p>
+<p>A project holds the index of its corpus and the <code>doc_id</code> of each paragraph. It does not hold the paragraphs. The text and the other fields of each paragraph stay in the JSONL file of the corpus, and this page reads them from there.</p>
+<p>A project built by an earlier version of the engine is not opened by this version: <code>open_project</code> raises <code>CorruptedStorage</code>. Build the projects again with the command above, <code>prepare.jl projects --force</code>. That stage reads the corpora and the profiles from disk, and it downloads nothing.</p>
+<p>The page reads every count and every time from the manifest that the script writes, <code>tutorials/data/manifest.json</code>. The table of the projects, at the end of the page, states the date, the number of threads and the versions of its measurements. Indexing uses the threads, so a different number of threads changes the values in that table.</p>
 <div class="callout callout-style-default callout-note callout-titled">
 <div class="callout-header d-flex align-content-center">
 <div class="callout-icon-container">
@@ -513,7 +515,17 @@ Text Preview:  Se ha respetado la ortograf√≠a y la acentuaci√≥n del original.‚Ä¶
 </section>
 <section id="query-execution-and-ranking" class="level2">
 <h2 class="anchored" data-anchor-id="query-execution-and-ranking">Query Execution and Ranking</h2>
-<p>Search queries evaluate against the indexed BM25 inverted files:</p>
+<p>The queries are evaluated against the BM25 inverted file of each project. A result has the <code>_id</code> and the <code>doc_id</code> of a paragraph, and its distance. The project does not keep the text or the title of the paragraph, so the program keeps them. This page reads the paragraphs of each corpus into a dictionary by <code>doc_id</code>, and it reads the paragraph of each result from that dictionary:</p>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb7"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb7-1"><a href="#cb7-1" aria-hidden="true" tabindex="-1"></a>h <span class="op">=</span> SSE.<span class="fu">open_project</span>(<span class="fu">project_root</span>(), <span class="st">"gutenberg-en"</span>; read_only<span class="op">=</span><span class="cn">true</span>)</span>
+<span id="cb7-2"><a href="#cb7-2" aria-hidden="true" tabindex="-1"></a>paragraphs <span class="op">=</span> <span class="fu">Dict</span>(<span class="fu">String</span>(o.doc_id) <span class="op">=&gt;</span> o</span>
+<span id="cb7-3"><a href="#cb7-3" aria-hidden="true" tabindex="-1"></a>                  <span class="cf">for</span> o <span class="kw">in</span> (JSON.<span class="fu">parse</span>(line) <span class="cf">for</span> line <span class="kw">in</span> <span class="fu">eachline</span>(<span class="fu">corpus_file</span>(<span class="st">"gutenberg-en"</span>))))</span>
+<span id="cb7-4"><a href="#cb7-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb7-5"><a href="#cb7-5" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> r <span class="kw">in</span> SSE.<span class="fu">ftsearch</span>(h, <span class="st">"the whale rose out of the sea"</span>, <span class="fl">3</span>)</span>
+<span id="cb7-6"><a href="#cb7-6" aria-hidden="true" tabindex="-1"></a>    o <span class="op">=</span> paragraphs[r.doc_id]          <span class="co"># the paragraph of this result</span></span>
+<span id="cb7-7"><a href="#cb7-7" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(o.title, <span class="st">" | Distance: "</span>, r.distance)</span>
+<span id="cb7-8"><a href="#cb7-8" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(<span class="st">"  "</span>, <span class="fu">first</span>(o.text, <span class="fl">150</span>))</span>
+<span id="cb7-9"><a href="#cb7-9" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>The examples below use this pattern for the three corpora:</p>
 <div id="16" class="cell" data-execution_count="1">
 <div class="cell-output cell-output-stdout">
 <pre><code>[gutenberg-en] Query: the whale rose out of the sea
@@ -616,28 +628,33 @@ revolution     -&gt; revolutions, Enlightenment, revolutionary, monde, mentalit√
 <section id="programmatic-project-lifecycle" class="level2">
 <h2 class="anchored" data-anchor-id="programmatic-project-lifecycle">Programmatic Project Lifecycle</h2>
 <p>The following example performs the complete sequence over a subset of one corpus:</p>
-<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb13"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb13-1"><a href="#cb13-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Ingest slice of paragraph records</span></span>
-<span id="cb13-2"><a href="#cb13-2" aria-hidden="true" tabindex="-1"></a>slice <span class="op">=</span> <span class="fu">map</span>(<span class="bu">Iterators</span>.<span class="fu">take</span>(<span class="fu">eachline</span>(<span class="fu">corpus_file</span>(<span class="st">"gutenberg-en"</span>)), <span class="fl">2000</span>)) <span class="cf">do</span> line</span>
-<span id="cb13-3"><a href="#cb13-3" aria-hidden="true" tabindex="-1"></a>    o <span class="op">=</span> JSON3.<span class="fu">read</span>(line)</span>
-<span id="cb13-4"><a href="#cb13-4" aria-hidden="true" tabindex="-1"></a>    meta <span class="op">=</span> <span class="fu">Dict</span><span class="dt">{String,Any}</span>(<span class="fu">String</span>(k) <span class="op">=&gt;</span> v <span class="cf">for</span> (k, v) <span class="kw">in</span> <span class="fu">pairs</span>(o) <span class="cf">if</span> k <span class="op">!==</span> <span class="op">:</span>text <span class="op">&amp;&amp;</span> k <span class="op">!==</span> <span class="op">:</span>doc_id)</span>
-<span id="cb13-5"><a href="#cb13-5" aria-hidden="true" tabindex="-1"></a>    SSE.<span class="fu">TextItem</span>(<span class="fu">String</span>(o.text); doc_id<span class="op">=</span><span class="fu">String</span>(o.doc_id), meta)</span>
-<span id="cb13-6"><a href="#cb13-6" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb13-7"><a href="#cb13-7" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-8"><a href="#cb13-8" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. Create project using a pre-computed BaseProfile</span></span>
-<span id="cb13-9"><a href="#cb13-9" aria-hidden="true" tabindex="-1"></a>workdir <span class="op">=</span> <span class="fu">mktempdir</span>()</span>
-<span id="cb13-10"><a href="#cb13-10" aria-hidden="true" tabindex="-1"></a>h <span class="op">=</span> SSE.<span class="fu">create_project</span>(workdir, <span class="st">"sample_project"</span>,</span>
-<span id="cb13-11"><a href="#cb13-11" aria-hidden="true" tabindex="-1"></a>        SSE.<span class="fu">TextDocuments</span>(SSE.<span class="fu">BaseProfile</span>(profiles[<span class="st">"gutenberg-en"</span>]); index<span class="op">=</span>SSE.<span class="fu">BM25</span>()))</span>
-<span id="cb13-12"><a href="#cb13-12" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-13"><a href="#cb13-13" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. Stage items (durable on disk, pending indexing)</span></span>
-<span id="cb13-14"><a href="#cb13-14" aria-hidden="true" tabindex="-1"></a>SSE.<span class="fu">append_items!</span>(h, slice)</span>
-<span id="cb13-15"><a href="#cb13-15" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-16"><a href="#cb13-16" aria-hidden="true" tabindex="-1"></a><span class="co"># 4. Construct inverted file postings over staged backlog</span></span>
-<span id="cb13-17"><a href="#cb13-17" aria-hidden="true" tabindex="-1"></a><span class="fu">quiet</span>() <span class="cf">do</span></span>
-<span id="cb13-18"><a href="#cb13-18" aria-hidden="true" tabindex="-1"></a>    SSE.<span class="fu">index!</span>(h)</span>
-<span id="cb13-19"><a href="#cb13-19" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
-<span id="cb13-20"><a href="#cb13-20" aria-hidden="true" tabindex="-1"></a></span>
-<span id="cb13-21"><a href="#cb13-21" aria-hidden="true" tabindex="-1"></a><span class="co"># 5. Execute full-text query</span></span>
-<span id="cb13-22"><a href="#cb13-22" aria-hidden="true" tabindex="-1"></a>results <span class="op">=</span> SSE.<span class="fu">ftsearch</span>(h, <span class="st">"the whale"</span>, <span class="fl">3</span>)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<div class="code-copy-outer-scaffold"><div class="sourceCode" id="cb14"><pre class="sourceCode julia code-with-copy"><code class="sourceCode julia"><span id="cb14-1"><a href="#cb14-1" aria-hidden="true" tabindex="-1"></a><span class="co"># 1. Read a slice of the corpus. The program keeps the paragraphs, by `doc_id`</span></span>
+<span id="cb14-2"><a href="#cb14-2" aria-hidden="true" tabindex="-1"></a>slice <span class="op">=</span> [JSON.<span class="fu">parse</span>(line) for line <span class="kw">in</span> <span class="bu">Iterators</span>.<span class="fu">take</span>(<span class="fu">eachline</span>(<span class="fu">corpus_file</span>(<span class="st">"gutenberg-en"</span>)), <span class="fl">2000</span>)]</span>
+<span id="cb14-3"><a href="#cb14-3" aria-hidden="true" tabindex="-1"></a>docs <span class="op">=</span> <span class="fu">Dict</span>(<span class="fu">String</span>(o.doc_id) <span class="op">=&gt;</span> o <span class="cf">for</span> o <span class="kw">in</span> slice)</span>
+<span id="cb14-4"><a href="#cb14-4" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-5"><a href="#cb14-5" aria-hidden="true" tabindex="-1"></a><span class="co"># 2. Create a project with a profile that was fitted before</span></span>
+<span id="cb14-6"><a href="#cb14-6" aria-hidden="true" tabindex="-1"></a>workdir <span class="op">=</span> <span class="fu">mktempdir</span>()</span>
+<span id="cb14-7"><a href="#cb14-7" aria-hidden="true" tabindex="-1"></a>h <span class="op">=</span> SSE.<span class="fu">create_project</span>(workdir, <span class="st">"sample_project"</span>,</span>
+<span id="cb14-8"><a href="#cb14-8" aria-hidden="true" tabindex="-1"></a>        SSE.<span class="fu">TextDocuments</span>(SSE.<span class="fu">BaseProfile</span>(profiles[<span class="st">"gutenberg-en"</span>]); index<span class="op">=</span>SSE.<span class="fu">BM25</span>()))</span>
+<span id="cb14-9"><a href="#cb14-9" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-10"><a href="#cb14-10" aria-hidden="true" tabindex="-1"></a><span class="co"># 3. Append the items: the text to index and the `doc_id` of each paragraph.</span></span>
+<span id="cb14-11"><a href="#cb14-11" aria-hidden="true" tabindex="-1"></a><span class="co">#    A text project holds them in memory until `index!`</span></span>
+<span id="cb14-12"><a href="#cb14-12" aria-hidden="true" tabindex="-1"></a>SSE.<span class="fu">append_items!</span>(h, [SSE.<span class="fu">TextItem</span>(<span class="fu">String</span>(o.text); doc_id<span class="op">=</span><span class="fu">String</span>(o.doc_id)) for o <span class="kw">in</span> slice])</span>
+<span id="cb14-13"><a href="#cb14-13" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-14"><a href="#cb14-14" aria-hidden="true" tabindex="-1"></a><span class="co"># 4. Index the appended paragraphs. This call writes the index and the records to disk</span></span>
+<span id="cb14-15"><a href="#cb14-15" aria-hidden="true" tabindex="-1"></a><span class="fu">quiet</span>() <span class="cf">do</span></span>
+<span id="cb14-16"><a href="#cb14-16" aria-hidden="true" tabindex="-1"></a>    SSE.<span class="fu">index!</span>(h)</span>
+<span id="cb14-17"><a href="#cb14-17" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb14-18"><a href="#cb14-18" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-19"><a href="#cb14-19" aria-hidden="true" tabindex="-1"></a><span class="co"># 5. Search, and read the paragraph of each result from `docs`</span></span>
+<span id="cb14-20"><a href="#cb14-20" aria-hidden="true" tabindex="-1"></a><span class="cf">for</span> r <span class="kw">in</span> SSE.<span class="fu">ftsearch</span>(h, <span class="st">"the whale"</span>, <span class="fl">3</span>)</span>
+<span id="cb14-21"><a href="#cb14-21" aria-hidden="true" tabindex="-1"></a>    o <span class="op">=</span> docs[r.doc_id]</span>
+<span id="cb14-22"><a href="#cb14-22" aria-hidden="true" tabindex="-1"></a>    <span class="fu">println</span>(o.title, <span class="st">": "</span>, <span class="fu">first</span>(o.text, <span class="fl">80</span>))</span>
+<span id="cb14-23"><a href="#cb14-23" aria-hidden="true" tabindex="-1"></a><span class="cf">end</span></span>
+<span id="cb14-24"><a href="#cb14-24" aria-hidden="true" tabindex="-1"></a></span>
+<span id="cb14-25"><a href="#cb14-25" aria-hidden="true" tabindex="-1"></a><span class="co"># 6. Close the project. Call `index!` before, because closing drops the items that are not indexed</span></span>
+<span id="cb14-26"><a href="#cb14-26" aria-hidden="true" tabindex="-1"></a>SSE.<span class="fu">close_project!</span>(h)</span></code></pre></div><button title="Copy to Clipboard" class="code-copy-button"><i class="bi"></i></button></div>
+<p>A text project keeps the index of a text, and not the text. <code>fetch_items</code> returns the <code>_id</code>, the <code>doc_id</code> and the keywords of an item, and its <code>payload</code> is <code>nothing</code>.</p>
 <hr>
 </section>
 <section id="empirical-benchmark-analysis" class="level2">
@@ -663,30 +680,30 @@ revolution     -&gt; revolutions, Enlightenment, revolutionary, monde, mentalit√
 <td style="text-align: right;">265,424</td>
 <td style="text-align: right;">136,716</td>
 <td style="text-align: right;">1s</td>
-<td style="text-align: right;">4s</td>
+<td style="text-align: right;">0s</td>
 <td style="text-align: right;">10s</td>
 <td style="text-align: right;">0.04</td>
-<td style="text-align: right;">100 MB</td>
+<td style="text-align: right;">68 MB</td>
 </tr>
 <tr class="odd">
 <td style="text-align: left;"><code>gutenberg-es</code></td>
 <td style="text-align: right;">216,247</td>
 <td style="text-align: right;">337,336</td>
 <td style="text-align: right;">2s</td>
-<td style="text-align: right;">4s</td>
+<td style="text-align: right;">0s</td>
 <td style="text-align: right;">8s</td>
 <td style="text-align: right;">0.04</td>
-<td style="text-align: right;">87 MB</td>
+<td style="text-align: right;">64 MB</td>
 </tr>
 <tr class="even">
 <td style="text-align: left;"><code>wikipedia-en</code></td>
 <td style="text-align: right;">41,279</td>
 <td style="text-align: right;">139,776</td>
 <td style="text-align: right;">1s</td>
-<td style="text-align: right;">1s</td>
-<td style="text-align: right;">2s</td>
+<td style="text-align: right;">0s</td>
+<td style="text-align: right;">3s</td>
 <td style="text-align: right;">0.06</td>
-<td style="text-align: right;">30 MB</td>
+<td style="text-align: right;">21 MB</td>
 </tr>
 </tbody>
 </table>
@@ -694,13 +711,20 @@ revolution     -&gt; revolutions, Enlightenment, revolutionary, monde, mentalit√
 </div>
 </div>
 </div>
+<div id="30" class="cell" data-execution_count="1">
+<div class="cell-output cell-output-display" data-execution_count="1">
+<div class="markdown"><p>The times of this table were measured on 2026-12-09 with 8 threads, SimilaritySearchEngine 0.3.0, SimilaritySearch 1.6.14 and TextSearch 1.3.1.</p>
+</div>
+</div>
+</div>
 <section id="performance-observations" class="level3">
 <h3 class="anchored" data-anchor-id="performance-observations">Performance Observations</h3>
 <ul>
-<li><strong>Cost of persistence</strong>: writing each document to RocksDB adds little time compared with an indexing loop in memory, and the data survive an interruption of the process.</li>
+<li><strong>Append and index</strong>: <code>append_items!</code> of a text project holds the items in memory and writes nothing, so its time is the time to receive the items. <code>index!</code> encodes the paragraphs, and writes the index and the record of each paragraph to RocksDB in one batch. A process that stops before <code>index!</code> loses the appended items.</li>
 <li><strong>Compilation time</strong>: the first execution in Julia includes the compilation of the code. Later batches show the rate of the compiled code.</li>
 <li><strong>Storage of the profile</strong>: creating a project with a fitted profile writes that profile into the RocksDB store of the project, so the project can be copied to another machine without additional files.</li>
 <li><strong>Storage of the index</strong>: a text project stores the inverted index, so opening it does not index the corpus again. The <a href="../architecture.html">architecture guide</a> reports the difference: 1.4 s against 20.4 s for the largest of these corpora.</li>
+<li><strong>No stored text</strong>: a project does not store the paragraphs, so its size on disk is the size of the index, the records and the profile.</li>
 </ul>
 
 

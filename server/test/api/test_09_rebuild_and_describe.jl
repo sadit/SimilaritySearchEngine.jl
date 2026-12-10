@@ -9,7 +9,7 @@ using JSON
 
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:20]]
-        resp = HTTP.post("$base_url/datasets/rebuild_http_ds/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/rebuild_http_ds/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
         @test JSON.parse(String(resp.body)).inserted == 20
 
@@ -61,7 +61,8 @@ using JSON
         # The rebuilt index is independently searchable (fresh CLI process, rebuilt on-disk
         # snapshot only) with a plausible result count against the now-smaller live set.
         out_file = tempname()
-        cmd_search = `julia --project=$proj $cli_script searchbatch --dataset rebuild_http_ds --queries $data_path --output $out_file --k 5 --workdir $workdir`
+        queries = _queries_file(data_path, "vector")
+        cmd_search = `julia --project=$proj $cli_script searchbatch --dataset rebuild_http_ds --queries $queries --output $out_file --k 5 --workdir $workdir`
         @test success(cmd_search)
         lines = readlines(out_file)
         @test length(lines) > 0

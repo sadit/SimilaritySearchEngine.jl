@@ -23,36 +23,37 @@ answers. It exists so that a script written for the engine runs unchanged.
 index!(::RemoteProject) = nothing
 
 """
-    search(h::RemoteProject, vector, k=10; filter=nothing, partition=nothing,
-           beamsearch_overrides=nothing) -> Vector{SearchResult}
+    search(h::RemoteProject, vector, k=10; filter=nothing, beamsearch_overrides=nothing) -> Vector{SearchResult}
 
 The `k` nearest neighbors of `vector` in a dense or sparse dataset, by ascending distance
 (`POST /api/v1/datasets/{id}/search`).
 
-`filter` is a filter object of the server, for example `Dict("year" => Dict("gte" => 2020))`,
-and not the `(record, meta) -> Bool` function the engine takes: the server cannot run a
-function of the client. The server manual describes the filter objects. With a filter, the
-server reads a limited number of candidates, so the result can have fewer than `k` items.
+`filter` is a filter object of the server, for example `Dict("keywords" => "lang=es")`, and
+not the `record -> Bool` function the engine takes: the server cannot run a function of the
+client. A filter object compares `_id`, `doc_id` and `keywords`, and the server manual describes
+its forms. With a filter, the server reads a limited number of candidates, so the result can
+have fewer than `k` items.
 
-`partition` searches one partition of a dense dataset. `beamsearch_overrides` replaces fields
-of the beam search of the global graph for this request, for example `(bsize=64,)`. It cannot
-be combined with `partition`.
+`beamsearch_overrides` replaces fields of the beam search of the graph for this request, for
+example `(bsize=64,)`.
+
+To search the items that have one value of a key, create a partition follower with
+[`create_follower`](@ref) and search `open_follower(h, "name=value")`.
 
 The engine's `minrecall`, `candidates` and `stats` keywords do not exist here, because the
 server does not accept them.
 """
 function search(h::RemoteProject, vector::AbstractVector{<:Real}, k::Integer=10; filter=nothing,
-                partition::Union{Nothing,AbstractString}=nothing, beamsearch_overrides=nothing)
-    body = _search_body(vector, k, filter, partition, beamsearch_overrides)
+                beamsearch_overrides=nothing)
+    body = _search_body(vector, k, filter, beamsearch_overrides)
     return _results(request(h.conn, "POST", dataset_path(h.id, "/search"); body))
 end
 
 "The body of `POST .../search`."
-function _search_body(vector, k, filter, partition, beamsearch_overrides)
+function _search_body(vector, k, filter, beamsearch_overrides)
     _check_filter(filter)
     body = Dict{String,Any}("vector" => convert(Vector{Float32}, vector), "k" => Int(k))
     filter === nothing || (body["filter"] = filter)
-    partition === nothing || (body["partition"] = partition)
     beamsearch_overrides === nothing || (body["beamsearch_overrides"] = Dict(pairs(beamsearch_overrides)))
     return body
 end
@@ -72,28 +73,26 @@ function search(h::RemoteProject, queries::AbstractVector{<:AbstractVector{<:Rea
 end
 
 """
-    ftsearch(h::RemoteProject, text, k=10; filter=nothing, partition=nothing) -> Vector{SearchResult}
+    ftsearch(h::RemoteProject, text, k=10; filter=nothing) -> Vector{SearchResult}
 
 The `k` items of a text dataset with the best score for `text`
 (`POST /api/v1/datasets/{id}/ftsearch`). `distance` is the value the engine reports, and the
-results are in the engine's order. `filter` and `partition` work as in [`search`](@ref).
+results are in the engine's order. `filter` works as in [`search`](@ref).
 
 The engine also accepts a list of tokens. The server accepts only a string, so this function
 does too.
 """
-function ftsearch(h::RemoteProject, text::AbstractString, k::Integer=10; filter=nothing,
-                  partition::Union{Nothing,AbstractString}=nothing)
+function ftsearch(h::RemoteProject, text::AbstractString, k::Integer=10; filter=nothing)
     _check_filter(filter)
     body = Dict{String,Any}("text" => String(text), "k" => Int(k))
     filter === nothing || (body["filter"] = filter)
-    partition === nothing || (body["partition"] = partition)
     return _results(request(h.conn, "POST", dataset_path(h.id, "/ftsearch"); body))
 end
 
 _check_filter(::Nothing) = nothing
 _check_filter(::AbstractDict) = nothing
 _check_filter(f) = throw(ArgumentError(
-    "a remote filter is a filter object of the server, such as Dict(\"year\" => Dict(\"gte\" => 2020)); " *
+    "a remote filter is a filter object of the server, such as Dict(\"keywords\" => \"lang=es\"); " *
     "got $(typeof(f)). A function cannot be sent to the server."))
 
 _results(resp) = SearchResult[SearchResult(Int32(r[:_id]), _doc_id(r), Float32(r[:distance]), false)
@@ -104,24 +103,26 @@ _doc_id(r) = (d = get(r, :doc_id, nothing); d === nothing ? nothing : string(d))
 """
     fetch_items(h::RemoteProject, ids) -> Vector{StoredItem}
 
-The items with the given ids. Each id is an internal `_id` or a `doc_id`, as in the engine. An
-id that matches no item is left out, so the result can be shorter than `ids`.
-
-The server does not return the vector or the text of an item, so `payload` is `nothing` (see
-[`StoredItem`](@ref)).
+The items with the given ids, each with its `_id`, its `doc_id`, its `keywords` and its
+`payload` (see [`StoredItem`](@ref)). Each id is an internal `_id` or a `doc_id`, as in the
+engine. An id that matches no item is left out, and a `doc_id` that several items have returns
+all of them, so the result can be shorter or longer than `ids`. The `payload` of an item of a
+text dataset is `nothing`, as in the engine: the dataset keeps no text.
 """
 function fetch_items(h::RemoteProject, ids)
     resp = request(h.conn, "POST", dataset_path(h.id, "/fetch"); body=Dict("ids" => collect(ids)))
     return StoredItem[_stored_item(r) for r in resp[:results]]
 end
 
-const RECORD_FIELDS = ("_id", "doc_id", "keywords", "refs", "schema_version")
+_stored_item(r) = StoredItem(Int32(r[:_id]), _doc_id(r), String[string(x) for x in get(r, :keywords, String[])],
+                             _stored_payload(r))
 
-function _stored_item(r)
-    meta = Dict{String,Any}(string(k) => _plain(v) for (k, v) in r if k ∉ RECORD_FIELDS)
-    StoredItem(Int32(r[:_id]), Int(get(r, :schema_version, 1)), _doc_id(r),
-               String[string(x) for x in get(r, :keywords, String[])],
-               String[string(x) for x in get(r, :refs, String[])], nothing, meta)
+# The payload of a fetched item, from the fields that `append` reads for a vector.
+function _stored_payload(r)
+    haskey(r, :vector) && return convert(Vector{Float32}, r[:vector])
+    haskey(r, :indices) || return nothing
+    return SparseArrays.sparsevec(Int32[Int32(i) for i in r[:indices]], Float32[Float32(v) for v in r[:values]],
+                                  Int(r[:dimension]))
 end
 
 """
@@ -151,21 +152,19 @@ end
 
 """
     calibrate!(h::RemoteProject; levels=nothing, numqueries=nothing, ksearch=nothing, queries=nothing,
-               tradeoff=nothing, transition=nothing, partition=nothing) -> Vector{CalibrationLevel}
+               tradeoff=nothing, transition=nothing) -> Vector{CalibrationLevel}
 
 Tunes the beam search of a `searchgraph` dataset for one recall level, and installs the result
 as the default of the dataset (`POST /api/v1/datasets/{id}/calibrate`).
 
 The server calibrates one level per request, so `levels` is one number, and the result has one
 element. The server decides every keyword that is `nothing`: `levels` is then `0.9`.
-`partition` calibrates the graph of one partition of a dense dataset, as in the engine.
 """
 function calibrate!(h::RemoteProject; levels::Union{Nothing,Real}=nothing, numqueries=nothing, ksearch=nothing,
-                    queries=nothing, tradeoff=nothing, transition=nothing,
-                    partition::Union{Nothing,AbstractString}=nothing)
+                    queries=nothing, tradeoff=nothing, transition=nothing)
     body = Dict{String,Any}()
     for (key, value) in (("minrecall", levels), ("numqueries", numqueries), ("ksearch", ksearch),
-                         ("tradeoff", tradeoff), ("partition", partition))
+                         ("tradeoff", tradeoff))
         value === nothing || (body[key] = value)
     end
     queries === nothing || (body["queries"] = [convert(Vector{Float32}, q) for q in queries])
@@ -173,7 +172,7 @@ function calibrate!(h::RemoteProject; levels::Union{Nothing,Real}=nothing, numqu
     return [_calibration_level(request(h.conn, "POST", dataset_path(h.id, "/calibrate"); body))]
 end
 
-# The `CalibrationLevel` of a calibration response, of a dataset or of a partition of a follower.
+# The `CalibrationLevel` of a calibration response.
 function _calibration_level(resp)
     b, c = resp[:baseline], resp[:calibration]
     CalibrationLevel(Float32(c[:minrecall]), (bsize=Int(b[:bsize]), delta=Float64(b[:delta]), maxvisits=Int(b[:maxvisits])),

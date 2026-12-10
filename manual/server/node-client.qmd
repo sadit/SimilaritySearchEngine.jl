@@ -9,6 +9,10 @@ The client has the shape of the Python client: one class, `SimilaritySearchClien
 
 ## 1. Installation
 
+The version of the package is 0.2.0 since 2026-12-09. It follows the server 0.3.0, and its
+methods and types changed with it. The version before it, 0.1.0, is the client of the server
+0.2.
+
 The package is not published on npm. Build it from a copy of this repository, and install it in a project from that directory:
 
 ```bash
@@ -28,16 +32,16 @@ npm 11 does not run the script `prepare` of a dependency that the project has no
 ```ts
 import { SimilaritySearchClient, NotFound } from "similarity-search-client";
 
-const client = new SimilaritySearchClient("http://127.0.0.1:8080", { token: process.env.SSE_TOKEN });
+const client = new SimilaritySearchClient("http://127.0.0.1:8080");
 
-await client.createDataset({ id: "papers", index_kind: "searchgraph", distance: "NormCosine",
-                             partition_by: "repo", max_k: 1000 });
-await client.append("papers", vectors.map((v, i) => ({ doc_id: `p${i}`, vector: v, repo: repos[i] })));
+await client.createDataset({ id: "papers", index_kind: "searchgraph", distance: "NormCosine", max_k: 1000 });
+await client.append("papers", vectors.map((v, i) => ({ doc_id: `p${i}`, vector: v, keywords: [`repo=${repos[i]}`] })));
 
 const { results } = await client.search("papers", q, { k: 10 });       // [{ doc_id, _id, distance }, ...]
-await client.search("papers", q, { k: 10, partition: "repo-a" });
-await client.search("papers", q, { k: 10, filter: { year: { gte: 2020 } } });
-await client.fetch("papers", ["p1", 3]);                                // by doc_id or by _id
+await client.search("papers", q, { k: 10, filter: { keywords: "repo=repo-a" } });
+await client.search("papers", q, { k: 10, filter: { keywords: { any: ["repo=repo-a", "repo=repo-b"] }, _id: { gt: 100 } } });
+await client.fetch("papers", ["p1", 3]);                                // by doc_id or by _id: { _id, doc_id, keywords, vector }
+await client.fetch("papers_text", ["p1"]);                              // a text dataset: { _id, doc_id, keywords }, without the text
 await client.exists("papers", ["p1", 3]);
 await client.deleteItem("papers", 3);                                   // the _id
 await client.calibrate("papers", { minrecall: 0.9 });
@@ -54,11 +58,10 @@ Every method is `async`. Several requests at the same time are several promises:
 const [a, b] = await Promise.all([client.search("papers", q1), client.search("papers", q2)]);
 ```
 
-The constructor takes the root of the server, without `/api/v1`, and three options:
+The constructor takes the root of the server, without `/api/v1`, and two options:
 
 | option | what it is | default |
 | :--- | :--- | :--- |
-| `token` | sent as `Authorization: Bearer <token>` with every request | no token |
 | `timeout` | milliseconds to wait for a response; `0` waits without a limit | 60,000 |
 | `fetch` | a function with the signature of `fetch`, used in place of the global one | the global `fetch` |
 
@@ -68,9 +71,13 @@ A vector is a `number[]`, a `Float32Array` or any array-like object of numbers. 
 
 ## 3. The Names of the Fields
 
-The options of a method and the responses have the field names of the server, in snake_case: `index_kind`, `meta_schema`, `max_k`, `doc_id`, `beamsearch_overrides`. The JSON examples of the [server manual](manual.qmd) apply without changes. The names of the methods are in camelCase.
+The options of a method and the responses have the field names of the server, in snake_case: `index_kind`, `max_k`, `doc_id`, `beamsearch_overrides`. The JSON examples of the [server manual](manual.qmd) apply without changes. The names of the methods are in camelCase.
 
-The client does not convert the names. The metadata fields of an item have the names that the user gave them, and a `fetch` returns them merged with the fields of the record. A conversion would change the names of the user. The options that belong to the client and not to the server are in camelCase: `pollInterval` and `timeout` of `waitJob`, and the fields `jobId`, `jobKind` and `exitCode` of the errors.
+The client does not convert the names, so the JSON of the server manual and the objects of the client have the same fields. The options that belong to the client and not to the server are in camelCase: `pollInterval` and `timeout` of `waitJob`, and the fields `jobId`, `jobKind` and `exitCode` of the errors.
+
+An item has what is indexed, `doc_id` and `keywords`. The server refuses an item with another field, and the interface of an item does not declare one. The server ignores no field of a request: a field that a route does not read answers `InvalidOption`. The application keeps the other fields of a document in its own storage, and it reads them with the `doc_id` of a result. A value that a filter or a partition needs goes in `keywords`, as `repo=repo-a`. A `fetch` returns `_id`, `doc_id`, `keywords` and the vector that was indexed, under the field names of `append`: `vector`, or `indices`, `values` and `dimension`. A text dataset keeps the index of its texts and not the texts, so a `fetch` of it returns no `text`: the application keeps the texts, and reads them with the `doc_id` of a result. A `Filter` has the fields `_id`, `doc_id` and `keywords`, and "Filters" in the [server manual](manual.qmd#filters) lists its conditions.
+
+Until version 0.3.0, on 2026-12-09, an item had `meta` and `refs`, and a dataset had `meta_schema` and `partition_by`. The types `MetaField`, `MetaType`, `PartitionList`, `FollowerCalibrateOptions` and `MigratePartitionsOptions`, and the methods `getPartitions`, `followerCalibrate` and `migratePartitions`, were removed with them. The interface of an item no longer accepts other fields. `getVocab` takes no options: `scan` and `sample` read the documents that a text dataset stored, and the type `VocabOptions` and the fields `live_*` of `VocabReport` were removed with them.
 
 `src/types.ts` declares an interface for each request and each response that the server manual documents. A response can have more fields than its interface: the server adds a field without changing its version.
 
@@ -84,34 +91,30 @@ The client does not convert the names. The metadata fields of an item have the n
 | `listDatasets({ offset, limit })` | `GET /api/v1/datasets` |
 | `getDataset(id)`, `deleteDataset(id)` | `GET`, `DELETE /api/v1/datasets/{id}` |
 | `getLog(id, { offset, limit })` | `GET /api/v1/datasets/{id}/log` |
-| `getVocab(id, { scan, sample })` | `GET /api/v1/datasets/{id}/vocab` |
-| `getPartitions(id)` | `GET /api/v1/datasets/{id}/partitions` |
+| `getVocab(id)` | `GET /api/v1/datasets/{id}/vocab` |
 | `append(id, items)` | `POST /api/v1/datasets/{id}/append` |
-| `search(id, vector, { k, filter, beamsearch_overrides, partition })` | `POST /api/v1/datasets/{id}/search` |
-| `ftsearch(id, text, { k, filter, partition })` | `POST /api/v1/datasets/{id}/ftsearch` |
+| `search(id, vector, { k, filter, beamsearch_overrides })` | `POST /api/v1/datasets/{id}/search` |
+| `ftsearch(id, text, { k, filter })` | `POST /api/v1/datasets/{id}/ftsearch` |
 | `hybridSearch(denseId, lexicalId, { vector, text, k })` | `POST /api/v1/search/hybrid` |
 | `fetch(id, ids)`, `exists(id, ids)` | `POST .../fetch`, `GET .../exists` |
 | `deleteItem(id, _id)` | `POST /api/v1/datasets/{id}/delete` |
-| `calibrate(id, { minrecall, numqueries, ksearch, queries, partition })` | `POST /api/v1/datasets/{id}/calibrate` |
+| `calibrate(id, { minrecall, numqueries, ksearch, queries })` | `POST /api/v1/datasets/{id}/calibrate` |
 | `postingList(id, key, { follower, limit })` | `GET .../postings`, or `GET .../followers/{follower}/postings` |
 | `createFollower(id, options)`, `listFollowers(id)` | `POST`, `GET /api/v1/datasets/{id}/followers` |
 | `getFollower(id, name)`, `deleteFollower(id, name)` | `GET`, `DELETE .../followers/{name}` |
 | `syncFollower(id, name)`, `rebuildFollower(id, name)` | `POST .../followers/{name}/sync`, `/rebuild` |
 | `followerPartitions(id, name)` | `GET .../followers/{name}/partitions` |
-| `followerSearch(id, follower, { vector or keys, k, t, filter, minrecall })` | `POST .../followers/{follower}/search` |
+| `followerSearch(id, follower, { vector or keys, k, t, filter })` | `POST .../followers/{follower}/search` |
 | `followerFtsearch(id, follower, text, { k, filter })` | `POST .../followers/{follower}/ftsearch` |
-| `followerCalibrate(id, follower, { minrecall, numqueries, ksearch })` | `POST .../followers/{follower}/calibrate` |
-| `migratePartitions(id, { name, disjoint })` | `POST /api/v1/datasets/{id}/migrate-partitions` |
 | `getGroup(id)` | `GET /api/v1/datasets/{id}/group` |
 | `listPlugins()` | `GET /api/v1/plugins` |
 | `submitJob(kind, params)`, `getJob(jobId)`, `listJobs(options)` | `POST /api/v1/jobs/{kind}`, `GET /api/v1/jobs/{jobId}`, `GET /api/v1/jobs` |
 | `getJobResult(jobId)` | `GET /api/v1/jobs/{jobId}/result`; returns the text of the result |
 | `blockJob`, `resumeJob`, `killJob`, `cancelJob` | `POST .../block`, `/resume`, `/kill`, `DELETE /api/v1/jobs/{jobId}` |
-| `createToken`, `listTokens`, `pruneTokens`, `revokeToken` | `/api/v1/admin/tokens` |
 | `jobsGc({ retention_seconds })` | `POST /api/v1/admin/jobs/gc` |
 | `unloadDataset(id)`, `reloadDataset(id, { max_k, edit_correction })` | `POST /api/v1/admin/datasets/{id}/unload`, `/reload` |
 
-The client escapes a dataset id, a follower name, a job id and a token as one segment of the path. A follower of one partition is written `name=value`, as in the HTTP API: `client.followerSearch("papers", "by_repo=unicach", { vector: q })`.
+The client escapes a dataset id, a follower name and a job id as one segment of the path. A follower of one partition is written `name=value`, as in the HTTP API: `client.followerSearch("papers", "by_repo=unicach", { vector: q })`.
 
 `request(method, path, { body, query, text })` sends a request to a route that has no method. `path` starts with `/`, and `text: true` returns the text of the response instead of its JSON.
 
@@ -123,7 +126,7 @@ The client throws the error classes of the engine, with the same names and the s
 
 ```ts
 try {
-  await client.search("papers", q, { partition: "repo-x" });
+  await client.followerSearch("papers", "by_repo=repo-x", { vector: q });
 } catch (e) {
   if (!(e instanceof UnknownPartition)) throw e;
   console.log(e.message);          // the message lists the closest partition names
@@ -137,9 +140,10 @@ The server sends the name of the engine's error in the `kind` field of its error
 | 400 | `RequestRejected` | `InvalidRequest` |
 | 404 | `ResourceNotFound`, for example a dataset that does not exist | `NotFound` |
 | 409 | `StateConflict` | `ConflictingState` |
-| 401, 403 | `Unauthenticated`, `Forbidden` | `AccessDenied` |
 | 500 | `ServerFailure` | none |
 | other | `UnexpectedResponse` | none |
+
+The server has no authentication, so it answers no `401` and no `403`. Such a status comes from an application or a proxy in front of the server, and it throws `UnexpectedResponse`. Until version 0.2.0 of the client, the constructor took a `token` option, and the client had the classes `AccessDenied`, `Unauthenticated` and `Forbidden` and the methods `createToken`, `listTokens`, `pruneTokens` and `revokeToken`.
 
 All of them extend `RemoteError`, which extends `Error`. A connection that fails is not wrapped. If no server listens on the address, the error is the `TypeError` of `fetch`. If the response takes longer than `timeout`, the error is a `DOMException` named `TimeoutError`.
 
@@ -184,13 +188,12 @@ The server compresses a large response with gzip. The `fetch` of Node.js asks fo
 A follower of a dataset reads the items of the dataset and organizes them by keys. A partition follower restricts a search to the items of one key. A keyword follower indexes the keys of each item in an inverted file. The [server manual](manual.qmd#followers) describes both kinds and their routes.
 
 ```ts
-await client.createFollower("papers", { name: "by_repo", kind: "partition", source: "meta:repo", disjoint: false });
+await client.createFollower("papers", { name: "by_repo", kind: "partition", source: "keyword_field:repo", disjoint: false });
 await client.createFollower("papers_text", { name: "kw", kind: "keyword", source: "keywords", policy: "manual" });
 
-await client.followerSearch("papers", "by_repo=unicach", { vector: q, k: 10 });     // one partition
+await client.followerSearch("papers", "by_repo=unicach", { vector: q, k: 10 });     // one partition, an exact scan
 await client.followerFtsearch("papers_text", "by_repo=unicach", "redes", { k: 10 });
-await client.followerCalibrate("papers", "by_repo=unicach", { minrecall: 0.9 });
-await client.followerPartitions("papers", "by_repo");
+await client.followerPartitions("papers", "by_repo");                               // [{ name, items }, ...]
 
 await client.followerSearch("papers_text", "kw", { keys: ["Elizabeth", "Geneva"], k: 10, t: 1 });
 await client.postingList("papers_text", "Elizabeth", { follower: "kw", limit: 100 });
@@ -198,10 +201,9 @@ await client.postingList("papers_text", "monster");                             
 
 (await client.getFollower("papers_text", "kw")).lag;      // items not processed yet
 await client.syncFollower("papers_text", "kw");           // processes them
-await client.migratePartitions("papers", { name: "repo", disjoint: true });
 ```
 
-`followerSearch` takes `vector` for one partition, `name=value`, or `keys` for a keyword follower. It throws a `TypeError` before the request when it receives both or neither. `migratePartitions` throws a `TypeError` when `disjoint` is not `true` or `false`, because the server has no default for it.
+The source `keyword_field:repo` gives the keys of an item from its keywords: the values `v` of the keywords `repo=v`. The other sources are `keywords` and `doc_id`. `followerSearch` takes `vector` for one partition, `name=value`, or `keys` for a keyword follower. It throws a `TypeError` before the request when it receives both or neither. A partition has no graph, so it has no calibration and its search takes no `minrecall`.
 
 A key source or a kind of a plugin of the server is named `Plugin.name`. With options, it is an object:
 
@@ -213,7 +215,7 @@ await client.createFollower("papers", { name: "by_decade", kind: "partition",
 
 ## 9. Administration
 
-`createToken`, `listTokens`, `revokeToken` and `pruneTokens` manage the tokens, and need the `admin` permission. The token is in the response of `createToken` only. `unloadDataset` and `reloadDataset` close and open a dataset without stopping the server. `getLog` reads the operation log of a dataset. `jobsGc` removes the finished jobs older than `retention_seconds`, one day by default. The [server manual](manual.qmd#tokens) describes the permissions.
+`unloadDataset` and `reloadDataset` close and open a dataset without stopping the server. `getLog` reads the operation log of a dataset. `jobsGc` removes the finished jobs older than `retention_seconds`, one day by default. The server has no authentication: the [server manual](manual.qmd#access) says who can call these routes.
 
 ## 10. Tests
 
@@ -225,4 +227,4 @@ npm install
 npm test
 ```
 
-The tests against a server are in `test/server.test.ts` and `test/auth.test.ts`. They run in the full level of the server's suite, in `server/test/api/test_21_node_client.jl`, which starts the server, builds the client and runs them. That file uses the `node` of the environment variable `SSE_NODE`, or the one in `PATH`. When that `node` is older than 22, the file skips the tests and prints why. CI runs the tests without a server with Node.js 22 and 24.
+The tests against a server are in `test/server.test.ts`. They run in the full level of the server's suite, in `server/test/api/test_21_node_client.jl`, which starts the server, builds the client and runs them. That file uses the `node` of the environment variable `SSE_NODE`, or the one in `PATH`. When that `node` is older than 22, the file skips the tests and prints why. CI runs the tests without a server with Node.js 22 and 24.

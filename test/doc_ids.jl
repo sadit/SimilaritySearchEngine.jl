@@ -8,7 +8,6 @@
         @test hits[1]._id == 3 && hits[1].doc_id === nothing
         @test only(fetch_items(h, [3])).doc_id === nothing
         close_project!(h)
-        # the startup backfill of the doc_id index reads such records too
         close_project!(open_project(workdir, "no_docid_ds"))
     end
 end
@@ -48,27 +47,23 @@ end
     end
 end
 
-@testset "a project written before the doc_id index gets it backfilled on the next open" begin
+@testset "a record written over another one leaves no entry of the earlier doc_id" begin
     mktempworkdir() do workdir
         P = SimilaritySearchEngine.Project
-        items = [JSON.parse(l) for l in readlines(FRANKENSTEIN_PATH)[1:10]]
-        h = create_project(workdir, "backfill_ds", DenseVectors())
-        append_items!(h, dense_items(items))
-        index!(h)
-
-        # Wipe the column family down to what a project written before it existed holds.
-        keys_to_drop = [k for (k, _) in RocksDB.DBIterator(h.project.db; cf=h.project.cf_idx_docid)]
-        for k in keys_to_drop
-            delete!(h.project.db, k, cf=h.project.cf_idx_docid)
-        end
-        @test isempty([k for (k, _) in RocksDB.DBIterator(h.project.db; cf=h.project.cf_idx_docid)])
+        h = create_project(workdir, "replace_ds", DenseVectors(; index=Exhaustive()))
+        append_items!(h, [DenseItem(Float32[1, 2, 3]; doc_id="old", keywords=["a"]),
+                          DenseItem(Float32[3, 2, 1]; doc_id="other")])
+        P.replace_metadata!(h.project, Schema.MetadataRecord(Int32(1), "new", ["b"]))
+        @test isempty(fetch_items(h, ["old"]))
+        got = only(fetch_items(h, ["new"]))
+        @test got._id == 1 && got.keywords == ["b"] && got.payload == Float32[1, 2, 3]
+        @test only(fetch_items(h, ["other"]))._id == 2
+        # The same doc_id again, and a record without doc_id.
+        P.replace_metadata!(h.project, Schema.MetadataRecord(Int32(1), "new", ["c"]))
+        @test only(fetch_items(h, ["new"])).keywords == ["c"]
+        P.replace_metadata!(h.project, Schema.MetadataRecord(Int32(1), nothing, String[]))
+        @test isempty(fetch_items(h, ["new"])) && only(fetch_items(h, [1])).doc_id === nothing
         close_project!(h)
-
-        h2 = open_project(workdir, "backfill_ds")
-        @test [it.doc_id for it in fetch_items(h2, ["frankenstein_4"])] == ["frankenstein_4"]
-        # ... and it is a one-time migration: the marker stops the next open from rescanning.
-        @test P.backfill_docid_index!(h2.project) == 0
-        close_project!(h2)
     end
 end
 
@@ -78,9 +73,8 @@ end
         append_items!(h, [DenseItem(Float32[1, 2, 3]; doc_id="k1", keywords=["a", "b"]),
                           DenseItem(Float32[3, 2, 1]; doc_id="k2", keywords=["b"])])
         @test fetch_items(h, ["k1"])[1].keywords == ["a", "b"]
-        has_a(record, meta) = "a" in record.keywords
+        has_a(record) = "a" in record.keywords
         @test [r._id for r in search(h, Float32[3, 2, 1], 2; filter=has_a)] == [1]
-        @test isempty(collect(RocksDB.DBIterator(h.project.db; cf=h.project.cf_idx_keywords)))
         close_project!(h)
     end
 end

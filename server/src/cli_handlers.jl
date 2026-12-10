@@ -3,6 +3,7 @@ using JSON
 using TOML
 using HTTP
 using Dates
+using SparseArrays: SparseArrays
 
 # The value of `build --storage`: a JSON object, as the `storage` field of `POST /api/v1/datasets`.
 function _storage_arg(arg)
@@ -76,23 +77,14 @@ function execute_build(cmd_args::Dict)
 
     println("Building index '$index_kind' for dataset '$project_id'")
 
-    partition_by = get(cmd_args, "partition-by", nothing)
-    graph_min = get(cmd_args, "partition-graph-min", nothing)
-    graph_min === nothing || partition_by !== nothing ||
-        SSE.Errors.invalid_option(:partition_graph_min, "--partition-graph-min needs --partition-by: it is the " *
-                                  "size from which a partition has its own graph")
     spec = @cli_engine_call Server.dataset_spec(index_kind, distance, nothing, _storage_arg(get(cmd_args, "storage", nothing)))
     spec isa Cint && return spec
-    handle = SSE.create_project(workdir, project_id, spec;
-        partitions=partition_by === nothing ? nothing : SSE.PartitionBy(partition_by; graph_min))
-
-    kind = SSE.payload_kind(handle.engine)
-    items = SSE.AbstractItem[]
-    for line in eachline(input_file)
-        isempty(strip(line)) && continue
-        it = Server._typed_item(kind, JSON.parse(codeunits(line); dicttype=Dict{String,Any}))
-        it === nothing || push!(items, it)
-    end
+    # The items are read before the project is created, so that a line that the engine refuses
+    # leaves no dataset behind.
+    kind = Server.parse_index_kind(index_kind)
+    items = @cli_engine_call _read_items(kind, input_file)
+    items isa Cint && return items
+    handle = SSE.create_project(workdir, project_id, spec)
 
     inserted = isempty(items) ? 0 : SSE.append_items!(handle, items)
     inserted > 0 && SSE.index!(handle)
@@ -106,6 +98,64 @@ function execute_build(cmd_args::Dict)
 
     println("Successfully built index with $inserted items. Saved to $(joinpath(workdir, project_id))")
     return 0
+end
+
+"""
+    _json_line(line, n, file) -> Dict{String,Any}
+
+Line `n` of the JSON lines file `file` as an object. A line that is not a JSON object raises
+`SSE.InvalidOption`, with the number of the line.
+"""
+function _json_line(line::AbstractString, n::Integer, file::AbstractString)
+    obj = try
+        JSON.parse(codeunits(line); dicttype=Dict{String,Any})
+    catch e
+        e isa ArgumentError || rethrow()
+        throw(SSE.InvalidOption(:input, "line $n of $file is not JSON: $(sprint(showerror, e))"))
+    end
+    obj isa AbstractDict || throw(SSE.InvalidOption(:input, "line $n of $file is not a JSON object"))
+    return obj
+end
+
+"""
+    _check_line_fields(obj, n, file, what, needed, optional=()) -> obj
+
+Checks the fields of line `n` of `file`: it has every field of `needed`, and no field besides
+`needed` and `optional`. The command lines ignore no field of an input line, as the server
+ignores none of a request. Raises `SSE.InvalidOption` with the number of the line.
+"""
+function _check_line_fields(obj::AbstractDict, n::Integer, file::AbstractString, what::AbstractString, needed, optional=())
+    for field in sort!(String[string(k) for k in keys(obj)])
+        field in needed || field in optional || throw(SSE.InvalidOption(Symbol(field),
+            "line $n of $file: " * Server.field_error(what, field, (needed..., optional...)).msg))
+    end
+    for field in needed
+        haskey(obj, field) || throw(SSE.InvalidOption(Symbol(field), "line $n of $file: $what needs '$field'"))
+    end
+    return obj
+end
+
+"""
+    _read_items(kind, input_file) -> Vector{SSE.AbstractItem}
+
+The items of the JSON lines of `input_file`, for a project that holds `kind` (`:dense`, `:text`
+or `:sparse`). A line is an item of `append`: `Server._typed_item` reads it and refuses a field
+that an item of `kind` does not have, and a line without what `kind` indexes. A line that it refuses
+raises `SSE.InvalidOption`, with the number of the line. A blank line is skipped.
+"""
+function _read_items(kind::Symbol, input_file::AbstractString)
+    items = SSE.AbstractItem[]
+    for (n, line) in enumerate(eachline(input_file))
+        isempty(strip(line)) && continue
+        it = try
+            Server._typed_item(kind, _json_line(line, n, input_file))
+        catch e
+            e isa SSE.InvalidOption && e.option !== :input || rethrow()
+            throw(SSE.InvalidOption(e.option, "line $n of $input_file: $(e.msg)"))
+        end
+        push!(items, it)
+    end
+    return items
 end
 
 """
@@ -252,15 +302,19 @@ function execute_hsp(cmd_args::Dict)
     handle = _open_handle(project_id, workdir; read_only=true)
     handle === nothing && return 1
 
-    query_vecs = Vector{Float32}[]
-    for line in eachline(queries_file)
-        isempty(strip(line)) && continue
-        item = JSON.parse(codeunits(line); dicttype=Dict{String,Any})
-        haskey(item, "vector") || continue
-        push!(query_vecs, convert(Vector{Float32}, item["vector"]))
+    # A line of the queries file is `{"vector": [...]}`, and nothing else.
+    query_vecs = @cli_engine_call begin
+        vecs = Vector{Float32}[]
+        for (n, line) in enumerate(eachline(queries_file))
+            isempty(strip(line)) && continue
+            item = _check_line_fields(_json_line(line, n, queries_file), n, queries_file, "a query of hsp", ("vector",))
+            push!(vecs, convert(Vector{Float32}, item["vector"]))
+        end
+        vecs
     end
+    query_vecs isa Cint && (SSE.close_project!(handle; compact=false); return query_vecs)
     if isempty(query_vecs)
-        println("Error: no valid queries with a 'vector' field found in $queries_file")
+        println("Error: no queries found in $queries_file")
         return 1
     end
 
@@ -315,17 +369,11 @@ function execute_searchbatch(cmd_args::Dict)
     handle isa Cint && return handle
     handle === nothing && return 1
     kind = SSE.payload_kind(handle.engine)
-    partition = get(cmd_args, "partition", nothing)
     # `--follower name=value` searches one partition of a partition follower, and `--follower
     # name` a keyword follower with the keys of each query (CHANGELOG.md §5.12).
     fname = get(cmd_args, "follower", nothing)
     target = handle
     if fname !== nothing
-        if partition !== nothing
-            println("Error: --partition and --follower both restrict the search; give one of them")
-            SSE.close_project!(handle; compact=false)
-            return Cint(2)
-        end
         target = @cli_engine_call SSE.open_follower(handle, fname)
         if target isa SSE.Follower && SSE.follower_status(target).kind != "KeywordFollower"
             println("Error: '$fname' is a $(SSE.follower_status(target).kind); search one of its partitions with ",
@@ -338,23 +386,23 @@ function execute_searchbatch(cmd_args::Dict)
     # The exit code of the first query the engine refused, or 0. A `return` inside the `do`
     # block below would leave only the block, not this function: the command then exited 0
     # after an engine error, which is how an unknown partition went unreported.
+    # A line of the queries file has the query of the target, and nothing else: `keys` and
+    # optionally `t` for a keyword follower, `text` for a text dataset, `vector` for the others.
     status = open(out_file, "w") do out_io
-        for line in eachline(queries_file)
+        for (n, line) in enumerate(eachline(queries_file))
             isempty(strip(line)) && continue
-            item = JSON.parse(codeunits(line); dicttype=Dict{String,Any})
-
-            hits = if target isa SSE.Follower
-                haskey(item, "keys") || continue
-                @cli_engine_call SSE.search(target, String.(item["keys"]), k; t=Int(get(item, "t", 1)))
-            elseif kind === :text
-                haskey(item, "text") || continue
-                @cli_engine_call(target isa SSE.FollowerView ? SSE.ftsearch(target, item["text"], k) :
-                                 SSE.ftsearch(handle, item["text"], k; partition))
-            else
-                haskey(item, "vector") || continue
-                vector = convert(Vector{Float32}, item["vector"])
-                @cli_engine_call(target isa SSE.FollowerView ? SSE.search(target, vector, k) :
-                                 SSE.search(handle, vector, k; partition))
+            hits = @cli_engine_call begin
+                item = _json_line(line, n, queries_file)
+                if target isa SSE.Follower
+                    _check_line_fields(item, n, queries_file, "a query of a keyword follower", ("keys",), ("t",))
+                    SSE.search(target, String.(item["keys"]), k; t=Int(get(item, "t", 1)))
+                elseif kind === :text
+                    _check_line_fields(item, n, queries_file, "a query of a text dataset", ("text",))
+                    SSE.ftsearch(target, item["text"], k)
+                else
+                    _check_line_fields(item, n, queries_file, "a query of a $kind dataset", ("vector",))
+                    SSE.search(target, convert(Vector{Float32}, item["vector"]), k)
+                end
             end
             hits isa Cint && return hits
 
@@ -478,11 +526,9 @@ function execute_describe(cmd_args::Dict)
         Server._descriptor_max_k(JSON.parse(read(descriptor_file); dicttype=Dict{String,Any})) : Server.DEFAULT_MAX_K
 
     if is_text
-        # The vocabulary and its out-of-vocabulary rates belong to the engine, which fitted
-        # it. `sample=0` asks for every document rather than the bounded sample the HTTP
-        # endpoint takes: this command is offline and nobody is waiting on a connection, so it
-        # answers exactly (CHANGELOG.md §5's drift signal, see `execute_rebuild`).
-        desc["vocab"] = SSE.vocabulary_report(handle; scan=true, sample=0)
+        # The vocabulary and the out-of-vocabulary counters of the queries. The project keeps
+        # no text (PLAN.md §5.18), so the report measures no documents.
+        desc["vocab"] = SSE.vocabulary_report(handle)
     else
         # The distance of the dataset: a quantized or sketched index searches with the distance
         # of its codes (CHANGELOG.md §5.14).
@@ -536,73 +582,54 @@ function _report_followers(project_id::String, statuses::Vector{SSE.FollowerStat
 end
 
 """
-    _live_items(handle) -> (all_ids::Vector{Int}, live::Vector{Tuple{Int,Dict}})
+    _live_items(handle) -> (total::Int, live::Vector{SSE.AbstractItem}, without_payload::Int)
 
-Scans the metadata column family of the project of `handle` once, returning every doc_id
-currently stored (`all_ids`, needed to wipe stale rows during a rebuild) alongside the
-reconstructed raw item (`declared_fields` merged with the decoded `extra` JSON -- see
-`Schema.MetadataRecord`) for every *live* (non-tombstoned) one, sorted by original doc_id.
-The index of a quantized or sketched project holds codes, so its vectors are the ones it
-keeps (`keep_vectors`), read with `fetch_items`.
+Reads the records of the dense or sparse project of `handle` once, in the order of `_id`.
+`total` is the number of records. `live` holds one item per record that is not deleted, with
+its `doc_id`, its `keywords` and its vector, as `append_items!` takes it. `without_payload`
+counts the records that are not deleted and have no vector to index again, which are left out
+of `live`. The index of a quantized or sketched project holds codes, so its vectors are the
+ones it keeps (`keep_vectors`), read with `fetch_items`.
 """
 function _live_items(handle)
     ds, engine = handle.project, handle.engine
     quantized = IndexEngine.isquantized(engine)
-    all_ids = Int[]
-    live = Tuple{Int, Dict{String, Any}}[]
+    total, without_payload = 0, 0
+    live = SSE.AbstractItem[]
+    # The keys of `cf_records` are big-endian `_id`s, so the records come in the order of `_id`.
     for (_, v) in RocksDB.DBIterator(ds.db; cf=ds.cf_records)
         record = JSON.parse(v, Schema.MetadataRecord)
-        push!(all_ids, record._id)
+        total += 1
         record._id in engine.deleted_ids && continue
-        
-        raw = Dict{String, Any}(
-            "doc_id" => record.doc_id,
-            "keywords" => record.keywords,
-            "refs" => record.refs
-        )
-        
-        meta = Project.get_meta(ds, record._id; lazy=false)
-        if meta !== nothing
-            merge!(raw, Dict{String, Any}("meta" => meta))
-        end
-        
         payload = quantized ? only(SSE.fetch_items(handle, [record._id])).payload :
                               IndexEngine.stored_payload(engine, record._id)
-        if payload !== nothing
-            raw[payload isa String ? "text" : "vector"] = payload
+        if payload === nothing
+            without_payload += 1
+            continue
         end
-        
-        push!(live, (record._id, raw))
+        push!(live, _item(payload, record))
     end
-    sort!(live, by=first)
-    return all_ids, live
+    return total, live, without_payload
 end
+
+_item(payload::SparseArrays.AbstractSparseVector, record) = SSE.SparseItem(payload; doc_id=record.doc_id, keywords=record.keywords)
+_item(payload::AbstractVector, record) = SSE.DenseItem(payload; doc_id=record.doc_id, keywords=record.keywords)
 
 """
     execute_rebuild(cmd_args::Dict) -> Int
 
-`rebuild` (CHANGELOG.md §1): purges soft-deleted (tombstoned) documents and, for a text index,
-retrains the `Vocabulary` from scratch against the dataset's current live corpus -- the
-only way to recover from vocabulary drift (CHANGELOG.md §1's note: `TextSearch.jl`'s
-`Vocabulary` never mutates after training, so append-time out-of-vocabulary tokens are
-silently and permanently dropped otherwise).
+`rebuild` (CHANGELOG.md §1): creates the dense or sparse dataset again from the items that are
+not deleted. It reads their vectors from the project, creates a new project with the same spec,
+and appends and indexes them. The deleted items are not in the new project, and the items get
+new `_id`s, from 1, in the order of the old ones. The old directory is kept as `<dir>.old`
+until the new project is complete. The followers are attached to the new project and are stale
+until they are rebuilt, which `--rebuild-followers` does in the same command.
 
-!!! note "Full reindex only -- there is no lighter 'compact posting lists' mode"
-    An earlier draft of this plan described a second, lighter `rebuild` mode for text
-    indices (`filter_lists!`, compacting posting lists without retraining the vocabulary).
-    Verified against the current `TextSearch.jl`/`SimilaritySearch.jl` source: no such
-    function exists anywhere in either package today (grepped both repos; `BM25InvertedFile`
-    has no compaction method at all). This command therefore only implements the one mode
-    that *is* real: a full reindex from the live corpus.
-
-Since every dense/text index in this app is a dense array with no notion of a "gap",
-purging tombstones means the survivors get **renumbered** to fresh sequential doc_ids
-(`1..n'`) matching their new index positions -- their old metadata rows are deleted and
-rewritten under the new ids, not merely filtered in place. For a `SearchGraph`, the fresh
-index is additionally passed through `SimilaritySearch.rebuild` (a real library function,
-not hand-rolled): it recomputes graph topology seeing the whole survivor set at once,
-rather than the incremental one-vertex-at-a-time bias `add_item!` reintroduces -- CHANGELOG.md
-§1's "use specific functions when available" guidance for a case where one exists.
+A text dataset is refused with `SSE.UnsupportedOperation`, exit code 2: a text project keeps
+the index of a text and not the text (PLAN.md §5.18), so `rebuild` has no texts to index again.
+The caller creates the dataset again with `build`, from its own texts, which also fits a new
+vocabulary. A quantized or sketched dataset without `keep_vectors` is refused in the same way,
+because it does not keep the vectors.
 """
 function execute_rebuild(cmd_args::Dict)
     project_id = cmd_args["dataset"]
@@ -615,24 +642,14 @@ function execute_rebuild(cmd_args::Dict)
     dir = handle.dir
     engine = handle.engine
 
-    kind = SSE.payload_kind(engine)
-    field = kind === :text ? "text" : "vector"
-    # The fresh project has the spec of the old one and is partitioned like it: the field lives
-    # in the project, and the partition lists are rebuilt from the items' `meta` as they are
-    # appended again.
+    # The fresh project has the spec of the old one.
     spec = SSE.project_spec(handle)
-    # A quantized or sketched project encodes its vectors again, with a new encoder, from the
-    # Float32 vectors it keeps. Without them there is nothing to encode (CHANGELOG.md §5.14).
-    if spec isa SSE.DenseVectors && spec.storage isa Union{SSE.Quantized,SSE.Sketched} && !spec.storage.keep_vectors
+    refused = _rebuild_refusal(project_id, spec)
+    if refused !== nothing
         SSE.close_project!(handle; compact=false)
-        println("Error: dataset '$project_id' stores its vectors as $(spec.storage isa SSE.Quantized ? "quantized codes" : "sketches") " *
-                "and does not keep the Float32 vectors (keep_vectors=false), so rebuild has no vectors to encode again. " *
-                "Build the dataset again from its source.")
-        return Cint(2)
+        println("Error: ", sprint(showerror, refused))
+        return cli_exit_code(refused)
     end
-    partition_by = SSE.partition_field(handle)
-    partitions = partition_by === nothing ? nothing :
-                 SSE.PartitionBy(partition_by; graph_min=SSE.partition_graph_min(handle))
 
     # The followers stay in `<dir>.followers`, beside the project, and are attached to the new
     # project (CHANGELOG.md §5.12). A follower whose directory is missing is not kept.
@@ -642,31 +659,22 @@ function execute_rebuild(cmd_args::Dict)
         st.missing && println("The follower '$(st.name)' has no directory and is not kept.")
     end
 
-    all_ids, live = _live_items(handle)
-    live_valid = [(id, item) for (id, item) in live if haskey(item, field)]
-    dropped_missing_field = length(live) - length(live_valid)
+    total, items, without_payload = _live_items(handle)
 
-    println("Rebuilding dataset '$project_id': $(length(all_ids)) total record(s), $(length(engine.deleted_ids)) tombstoned, $(length(live_valid)) will be reindexed" *
-        (dropped_missing_field > 0 ? " ($dropped_missing_field live record(s) missing '$field', also dropped)" : ""))
-
-    items = SSE.AbstractItem[]
-    for (_, item) in live_valid
-        it = Server._typed_item(kind, item)
-        it === nothing || push!(items, it)
-    end
+    println("Rebuilding dataset '$project_id': $total total record(s), $(length(engine.deleted_ids)) tombstoned, $(length(items)) will be reindexed" *
+        (without_payload > 0 ? " ($without_payload live record(s) without a payload, also dropped)" : ""))
     SSE.close_project!(handle)
 
-    # A rebuild is a fresh project written from the live items, not a surgical edit of the old
-    # one: tombstoned rows disappear, ids are renumbered from 1, and a text project refits its
-    # vocabulary over what actually survived. The old directory is moved aside rather than
-    # deleted until the new one is complete, so an interrupted rebuild leaves the previous
-    # project intact under `<dir>.old`.
+    # A rebuild is a fresh project written from the live items, not an edit of the old one:
+    # the deleted rows disappear, and the ids are numbered again from 1. The old directory is
+    # moved aside rather than deleted until the new one is complete, so an interrupted rebuild
+    # leaves the previous project intact under `<dir>.old`.
     root, name = dirname(dir), basename(dir)
     stale = dir * ".old"
     ispath(stale) && rm(stale; recursive=true)
     mv(dir, stale)
 
-    fresh = SSE.create_project(root, name, spec; partitions)
+    fresh = SSE.create_project(root, name, spec)
     reindexed = isempty(items) ? 0 : SSE.append_items!(fresh, items)
     reindexed > 0 && SSE.index!(fresh)
     # The new project has a new generation: an attached follower is stale until it is rebuilt,
@@ -682,8 +690,8 @@ function execute_rebuild(cmd_args::Dict)
     end
     statuses = SSE.followers(fresh)
     SSE.close_project!(fresh)
-    # `descriptor.json` is the HTTP server's own sidecar (index kind, distance, join group,
-    # meta schema), written next to the project rather than inside it, and `create_project`
+    # `descriptor.json` is the HTTP server's own sidecar (index kind, distance, `max_k`),
+    # written next to the project rather than inside it, and `create_project`
     # above knows nothing about it. Carrying it over is what lets a live server reload the
     # rebuilt dataset -- without it, `POST /admin/datasets/{id}/reload` answers 404 for a
     # dataset that is sitting right there on disk.
@@ -694,6 +702,28 @@ function execute_rebuild(cmd_args::Dict)
     println("Rebuild completed for '$project_id': $reindexed item(s) reindexed into $dir")
     _report_followers(project_id, statuses)
     return code
+end
+
+"""
+    _rebuild_refusal(project_id, spec) -> Union{Nothing, SSE.UnsupportedOperation}
+
+The error of a `rebuild` of a dataset whose project does not keep what was indexed, or `nothing`
+when the dataset can be rebuilt: a text dataset, which keeps the index of a text and not the
+text (PLAN.md §5.18), and a quantized or sketched dataset without `keep_vectors` (CHANGELOG.md
+§5.14).
+"""
+function _rebuild_refusal(project_id::AbstractString, spec)
+    spec isa SSE.TextDocuments && return SSE.UnsupportedOperation(:rebuild,
+        "rebuild does not apply to the text dataset '$project_id': a text dataset keeps the index of its texts and " *
+        "not the texts, so there are no texts to index again. Create the dataset again with `build`, from the texts " *
+        "that the application keeps; `build` also fits a new vocabulary")
+    if spec isa SSE.DenseVectors && spec.storage isa Union{SSE.Quantized,SSE.Sketched} && !spec.storage.keep_vectors
+        return SSE.UnsupportedOperation(:rebuild,
+            "dataset '$project_id' stores its vectors as $(spec.storage isa SSE.Quantized ? "quantized codes" : "sketches") " *
+            "and does not keep the Float32 vectors (keep_vectors=false), so rebuild has no vectors to encode again. " *
+            "Build the dataset again from its source.")
+    end
+    return nothing
 end
 
 """
@@ -713,7 +743,7 @@ _dense_index_kind_name(::SimilaritySearch.ParallelExhaustiveSearch) = "parallel_
     execute_dump(cmd_args::Dict) -> Int
 
 `dump` (CHANGELOG.md §4.4/§1): exports a dataset as a portable bundle directory --
-`dataset.jsonl` (the metadata of every item, deleted or not, one `Persistence.DumpRecord` per
+`dataset.jsonl` (the record of every item, deleted or not, one `Persistence.DumpRecord` per
 line, CHANGELOG.md §5.16), `project/` (a copy of the project directory, which is the index: `load`
 restores it as it is and never rebuilds it from the lines, so the bundle comes back with the
 same graph topology and posting lists it had when it was written), `followers/`, and
@@ -743,8 +773,7 @@ function execute_dump(cmd_args::Dict)
     # The keys of `cf_records` are big-endian `_id`s, so the lines come in the order of `_id`.
     for (_, v) in RocksDB.DBIterator(ds.db; cf=ds.cf_records)
         record = JSON.parse(v, Schema.MetadataRecord)
-        push!(records, Persistence.DumpRecord(record, Project.get_raw_meta(ds, record._id),
-                                              record._id in engine.deleted_ids))
+        push!(records, Persistence.DumpRecord(record, record._id in engine.deleted_ids))
     end
 
     descriptor_file = joinpath(dir, "descriptor.json")
@@ -801,58 +830,6 @@ function execute_dump(cmd_args::Dict)
 end
 
 """
-    execute_add_token(cmd_args::Dict) -> Int
-
-`add-token`: writes one access token straight into the token database of a working
-directory. This is how the first token is created, because a server started with
-`[auth] enabled` refuses to run while no token exists, and the administrative endpoint that
-creates tokens is itself behind authentication.
-
-It opens the token database for writing, so it cannot run while a server holds that working
-directory open. Later tokens are created through `POST /api/v1/admin/tokens`, or with
-`similarity-search-ctl add-token`, which is the same endpoint.
-"""
-function execute_add_token(cmd_args::Dict)
-    workdir = cmd_args["workdir"]
-    user = cmd_args["user"]
-    raw = split(cmd_args["permissions"], ','; keepempty=false)
-    permissions = String[strip(p) for p in raw]
-    expires_at = get(cmd_args, "expires-at", nothing)
-
-    given = Tokens.normalize_permissions(permissions)
-    if isempty(given)
-        println("Error: no valid permission in $(repr(cmd_args["permissions"])). Each one is `operation:dataset`, ",
-                "with operation in read|write|admin and dataset an id or `*`.")
-        return 1
-    end
-    dropped = length(permissions) - length(given)
-    dropped > 0 && println("Ignored $dropped permission(s) that are not `operation:dataset`.")
-
-    isdir(workdir) || mkpath(workdir)
-    mgr = try
-        Tokens.open_token_manager(workdir)
-    catch e
-        println("Error: cannot open the token database in $workdir. A running server holds it open; stop it first.")
-        println("  ", sprint(showerror, e))
-        return 1
-    end
-    token = try
-        Tokens.create_token!(mgr, user, permissions; expires_at=expires_at)
-    catch e
-        e isa ArgumentError || rethrow()
-        println("Error: ", e.msg)
-        Tokens.close_token_manager(mgr)
-        return 2
-    end
-    Tokens.close_token_manager(mgr)
-
-    println("Token created for user $(repr(user)) with permissions $(join(given, ", ")):")
-    println(token)
-    println("This is the only time it is printed.")
-    return 0
-end
-
-"""
     execute_load(cmd_args::Dict) -> Int
 
 `load` (CHANGELOG.md §4.4/§1): the inverse of `execute_dump` -- always targets the HTTP-layout
@@ -861,12 +838,15 @@ via `Server.reload_datasets!` with no extra step, regardless of which layout the
 dump came from. Refuses to overwrite an existing target (`--dataset` must be a fresh id).
 Copies `project/` back as it is (see `execute_dump` for why this is a copy and not a
 reconstruction from the lines). When the bundle has `dataset.jsonl`, it then writes the
-record and the `meta` of each line over the copy, so that metadata edited in the bundle with a
-text editor or `jq` takes effect (CHANGELOG.md §5.16). The lines are read before anything is
-copied, so a line that cannot be read leaves no dataset behind. The deleted items come from the
-copy of the project, not from `deleted`. A bundle without `dataset.jsonl` is loaded from
-`project/` alone. A bundle written before 2026-11-23 has `dataset.avro` instead, which is
-ignored, with a warning: the copy of the project holds the same metadata.
+record of each line (`doc_id` and `keywords`) over the copy, so that a record edited in the
+bundle with a text editor or `jq` takes effect (CHANGELOG.md §5.16). The lines are read before
+anything is copied, so a line that cannot be read leaves no dataset behind. The deleted items
+come from the copy of the project, not from `deleted`. A bundle without `dataset.jsonl` is
+loaded from `project/` alone. `Persistence.read_dump_records` refuses a line with a field that a record does
+not have, which stops `load` with exit code 2 and the number of the line. An edited `doc_id`
+replaces the earlier one: `Project.replace_metadata!` removes the entry of the earlier `doc_id`,
+so a fetch by it does not find the item. A bundle whose project the engine does not open, such as one
+written by an earlier version, exits with the code of the engine error and leaves no dataset.
 """
 function execute_load(cmd_args::Dict)
     bundle_dir = cmd_args["bundle"]
@@ -881,10 +861,6 @@ function execute_load(cmd_args::Dict)
     manifest = JSON.parse(read(manifest_path); dicttype=Dict{String,Any})
     records = isfile(lines_src) ? (@cli_engine_call Persistence.read_dump_records(lines_src)) : Persistence.DumpRecord[]
     records isa Cint && return records
-    if !isfile(lines_src) && isfile(joinpath(bundle_dir, "dataset.avro"))
-        println("Warning: bundle '$bundle_dir' has dataset.avro, written before 2026-11-23; it is ignored, ",
-                "and the metadata come from project/")
-    end
 
     target_path = joinpath(workdir, "datasets", target_id)
     if ispath(target_path)
@@ -898,7 +874,7 @@ function execute_load(cmd_args::Dict)
         return 1
     end
     # The project comes back whole, then the lines are written over it: the copy carries the
-    # index, and the lines are what makes metadata edited in `dataset.jsonl` take effect.
+    # index, and the lines are what makes a record edited in `dataset.jsonl` take effect.
     mkpath(dirname(target_path))   # `cp` creates the project directory itself, not its parent
     cp(project_src, target_path)
     isdir(followers_src) && cp(followers_src, followers_dst)
@@ -906,12 +882,19 @@ function execute_load(cmd_args::Dict)
     # Opened through the engine, not `Project.open_project`: a restored project carries the
     # engine's own column families too, and RocksDB refuses an open that does not list every
     # column family the directory holds.
-    handle = SSE.open_project(joinpath(workdir, "datasets"), target_id)
+    handle = @cli_engine_call SSE.open_project(joinpath(workdir, "datasets"), target_id)
+    if handle isa Cint
+        # The engine does not open the project of the bundle, for example one written by an
+        # earlier version (PLAN.md §5.18). What this command copied is removed, so that the
+        # target id stays free.
+        rm(target_path; recursive=true, force=true)
+        isdir(followers_src) && rm(followers_dst; recursive=true, force=true)
+        println("Nothing was loaded: the copy of the bundle was removed from $target_path")
+        return handle
+    end
     restored = 0
     for rec in records
-        meta_record = Schema.MetadataRecord(rec._id, rec.schema_version, rec.doc_id, rec.keywords, rec.refs)
-        meta = rec.meta === nothing ? nothing : JSON.parse(codeunits(rec.meta); dicttype=Dict{String,Any})
-        Project.put_metadata!(handle.project, meta_record, meta)
+        Project.replace_metadata!(handle.project, Schema.MetadataRecord(rec._id, rec.doc_id, rec.keywords))
         restored += 1
     end
     # The project lists its followers already. Attaching each one writes the new id of its
@@ -938,7 +921,7 @@ function execute_load(cmd_args::Dict)
     write(joinpath(target_path, "descriptor.json"), JSON.json(descriptor))
 
     println("Load completed: '$target_id' restored from bundle '$bundle_dir', with $restored line(s) of dataset.jsonl ",
-            "written over its metadata. Saved to $target_path")
+            "written over its records. Saved to $target_path")
     _report_followers(target_id, statuses)
     return code
 end
@@ -973,11 +956,6 @@ function follower_request(cmd_args::AbstractDict)
     if get(cmd_args, "non-disjoint", false)
         kind == "partition" || return "--non-disjoint applies to a partition follower"
         d["disjoint"] = false
-    end
-    graph_min = get(cmd_args, "graph-min", nothing)
-    if graph_min !== nothing
-        kind == "partition" || return "--graph-min applies to a partition follower"
-        d["graph_min"] = graph_min
     end
     distance = get(cmd_args, "distance", nothing)
     if distance !== nothing
@@ -1143,24 +1121,6 @@ function execute_follower_delete(cmd_args::AbstractDict)
 end
 
 """
-    execute_migrate_partitions(cmd_args) -> Cint
-
-`migrate-partitions` (CHANGELOG.md §5.11): moves the partitions of a dataset created with
-`--partition-by` to a partition follower named `--name`. `--disjoint` is required: the command
-does not choose between disjoint and non-disjoint partitions.
-"""
-function execute_migrate_partitions(cmd_args::AbstractDict)
-    _with_dataset(cmd_args; read_only=false) do handle
-        f = SSE.migrate_partitions!(handle, cmd_args["name"]; disjoint=cmd_args["disjoint"] == "true")
-        st = SSE.follower_status(f)
-        println("Migrated the partitions of '$(cmd_args["dataset"])' to the follower '$(st.name)'. ",
-                "Search one partition with searchbatch --follower $(cmd_args["name"])=<value>.")
-        _print_follower_status(st)
-        nothing
-    end
-end
-
-"""
     execute_postings(cmd_args) -> Cint
 
 `postings` (CHANGELOG.md §5.11): prints the ids of the items that hold one key, in ascending order,
@@ -1214,16 +1174,17 @@ end
     load_cli_plugins(config_path) -> Bool
 
 Loads the plugins of the `[plugins]` section of `config_path` for a command of
-`similarity-search`. Returns `false`, after it prints the error, when a plugin cannot be loaded
-or the file is not valid TOML.
+`similarity-search`. Returns `false`, after it prints the error, when a plugin cannot be loaded,
+the file is not valid TOML, or the file has a section or a key that the server does not read
+(`check_config`).
 """
 function load_cli_plugins(config_path::AbstractString)
     try
-        Server.load_plugins!(TOML.parsefile(config_path); base_dir=dirname(abspath(config_path)))
+        Server.load_plugins!(check_config(TOML.parsefile(config_path), config_path); base_dir=dirname(abspath(config_path)))
     catch e
-        e isa Union{Server.PluginLoadError,TOML.ParserError} || rethrow()
+        e isa Union{Server.PluginLoadError,TOML.ParserError,ConfigError} || rethrow()
         println("Error: ", sprint(showerror, e))
-        println("Correct or remove the plugin in ", config_path, ", or run the command with another --config.")
+        println("Correct ", config_path, ", or run the command with another --config.")
         return false
     end
     return true
@@ -1258,9 +1219,9 @@ The function that runs each data-operation subcommand of `similarity-search`, by
 
 The value type is `Function`, an abstract type, so the call to the function is a dynamic call.
 Julia then compiles only the function of the command that runs. With a chain of `if` branches,
-Julia compiles the functions of all 19 commands the first time the dispatcher runs. Measured on
-2026-11-24, a `build searchgraph` in a new process took 30.3 s with the chain of branches, and
-12.1 s of it was the compilation of `dispatch_command`.
+Julia compiles the functions of all the commands the first time the dispatcher runs. Measured on
+2026-11-24, with 19 commands, a `build searchgraph` in a new process took 30.3 s with the chain
+of branches, and 12.1 s of it was the compilation of `dispatch_command`.
 """
 const CLI_COMMANDS = Dict{String,Function}(
     "build" => execute_build,
@@ -1274,13 +1235,11 @@ const CLI_COMMANDS = Dict{String,Function}(
     "rebuild" => execute_rebuild,
     "dump" => execute_dump,
     "load" => execute_load,
-    "add-token" => execute_add_token,
     "follower-create" => execute_follower_create,
     "follower-list" => execute_follower_list,
     "follower-sync" => execute_follower_sync,
     "follower-rebuild" => execute_follower_rebuild,
     "follower-delete" => execute_follower_delete,
-    "migrate-partitions" => execute_migrate_partitions,
     "postings" => execute_postings,
 )
 

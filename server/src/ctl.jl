@@ -4,20 +4,14 @@
 #     `similarity-search-ctl` talks HTTP to a *running* `similarity-search-serve`, never
 #     touches a local workdir directly (CHANGELOG.md §1's "admin is a control-plane client, not
 #     a second process touching the same RocksDB files" note) -- its command surface
-#     (list/stats/jobs */add-token/del-token) has nothing in common with `similarity-search`'s
+#     (list/stats/jobs *) has nothing in common with `similarity-search`'s
 #     data-operation commands (build/searchbatch/.../load), so it gets its own settings
 #     object rather than being force-fit into `build_settings()`'s subcommand list.
 #
-# !!! note "Scoped to what already has a real HTTP endpoint behind it"
-#     CHANGELOG.md's full admin surface (§1) is `list | log | stats | dump | load | add-token |
-#     del-token | prune-tokens | log-tokens | jobs queue|result|block|resume|kill|gc`. This
-#     file now covers every one of those, including `log` (chunk 17) -- `Telemetry.log_operation`
-#     is wired into `search`/`ftsearch`/`append`/`delete` (`server.jl`'s `_run_search`/
-#     `handle_append`/`handle_delete_item`) and `GET /api/v1/datasets/{id}/log` proxies the
-#     resulting `op_log` column family, so `log` finally has real content to show instead of
-#     an always-empty CF. `dump`/`load` (chunk 14's `POST /api/v1/jobs/dump|load`) and
-#     `prune-tokens`/`log-tokens` (`POST /api/v1/admin/tokens/prune` / `GET
-#     /api/v1/admin/tokens`, chunk 15) each joined the same day their HTTP prerequisite did.
+# The commands are `list`, `stats`, `log`, `dump`, `load`, `jobs queue|result|block|resume|kill|gc`,
+# the follower commands and `plugins`. The token commands (`add-token`, `del-token`,
+# `prune-tokens`, `log-tokens`) were removed in version 0.3.0, with the tokens of the server
+# (PLAN.md §5.18): the server answers every request that reaches its port.
 #
 # !!! note "`interactive` (chunk 16): `-ctl` gets a real guided form too"
 #     `interactive.jl`'s `run_interactive_ctl` introspects this same settings object --
@@ -29,7 +23,7 @@
     build_ctl_settings() -> ArgParse.ArgParseSettings
 
 The `similarity-search-ctl` command line: the control-plane subcommands that talk to a
-running server over HTTP (`list`, `stats`, `log`, the token commands, the `jobs` subtree, and
+running server over HTTP (`list`, `stats`, `log`, the `jobs` subtree, and
 the follower commands of CHANGELOG.md §5.12). The counterpart of [`build_settings`](@ref), which is the data plane against a
 working directory, and introspected by `interactive.jl` the same way.
 """
@@ -56,18 +50,6 @@ function build_ctl_settings()
         "jobs"
             help = "Job lifecycle administration"
             action = :command
-        "add-token"
-            help = "Create a new access token"
-            action = :command
-        "del-token"
-            help = "Revoke an access token"
-            action = :command
-        "prune-tokens"
-            help = "Revoke every token whose expires_at has already passed"
-            action = :command
-        "log-tokens"
-            help = "List every access token (audit listing)"
-            action = :command
         "dump"
             help = "Export a dataset as a portable bundle (submits a dump job and waits for it)"
             action = :command
@@ -91,9 +73,6 @@ function build_ctl_settings()
             action = :command
         "follower-delete"
             help = "Delete a follower"
-            action = :command
-        "migrate-partitions"
-            help = "Move the partitions of a dataset created with partition_by to a partition follower"
             action = :command
         "interactive"
             help = "Guided interactive mode (menu-driven command builder)"
@@ -179,22 +158,6 @@ function build_ctl_settings()
             default = 86400
     end
 
-    @add_arg_table! s["add-token"] begin
-        "--user"
-            default = "anonymous"
-        "--permissions"
-            help = "Comma-separated permission list"
-            default = ""
-        "--expires-at"
-            help = "RFC3339 expiry timestamp (omit for a non-expiring token)"
-            default = nothing
-    end
-
-    @add_arg_table! s["del-token"] begin
-        "--token"
-            required = true
-    end
-
     @add_arg_table! s["dump"] begin
         "--dataset"
             help = "Source dataset ID/name to export"
@@ -219,7 +182,6 @@ function build_ctl_settings()
     for cmd in ("follower-sync", "follower-rebuild", "follower-delete")
         _add_follower_name_args!(s[cmd])
     end
-    _add_migrate_partitions_args!(s["migrate-partitions"])
 
     return s
 end

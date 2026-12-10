@@ -31,6 +31,13 @@ def _load_docs(n=30):
     return docs
 
 
+def _items(docs, payload):
+    """The items of a dataset that indexes `payload` ("vector" or "text"): an item has `doc_id`,
+    `keywords` and the payload of its kind of dataset, and the server refuses another field. A
+    row of the fixtures has a text and a vector, so each dataset gets its own items."""
+    return [{"doc_id": d["doc_id"], "keywords": d["keywords"], payload: d[payload]} for d in docs]
+
+
 def run(base_url):
     docs = _load_docs()
     print(f"Loaded {len(docs)} docs from test fixtures.")
@@ -42,7 +49,7 @@ def run(base_url):
         # 2. dense dataset: create, append, search
         c.create_dataset(id="stress_dense", index_type="searchgraph", distance="L2")
         print("Created dense dataset 'stress_dense'.")
-        resp = c.append("stress_dense", docs)
+        resp = c.append("stress_dense", _items(docs, "vector"))
         print("Appended:", resp)
         results = c.search("stress_dense", docs[0]["vector"], k=5)["results"]
         assert results, "search returned no results"
@@ -51,7 +58,7 @@ def run(base_url):
 
         # 3. text dataset: create, append, ftsearch
         c.create_dataset(id="stress_text", index_type="bm25_invfile")
-        c.append("stress_text", docs)
+        c.append("stress_text", _items(docs, "text"))
         ft_results = c.ftsearch("stress_text", "Chapter", k=5)["results"]
         assert ft_results, "ftsearch returned no results"
         print(f"ftsearch hits: {len(ft_results)}")
@@ -85,12 +92,7 @@ def run(base_url):
         everything = c.search("stress_dense", docs[0]["vector"], k=min(len(docs), 100))
         print(f"one search: {len(everything['results'])} results in one response")
 
-        # 9. admin: tokens, unload/reload, jobs gc
-        token = c.create_token(user="stress-test", permissions=["search"])["token"]
-        assert any(t["token"] == token for t in c.list_tokens()["tokens"])
-        c.revoke_token(token)
-        print("token create/list/revoke OK.")
-
+        # 9. admin: unload/reload, jobs gc
         c.unload_dataset("stress_text")
         c.reload_dataset("stress_text")
         print("unload/reload OK.")

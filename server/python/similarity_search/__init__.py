@@ -10,7 +10,7 @@ from .async_client import AsyncSimilaritySearchClient
 from .jobs import run_job, run_job_async
 from .fields import ftsearch_fields, ftsearch_fields_async
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "SimilaritySearchClient",

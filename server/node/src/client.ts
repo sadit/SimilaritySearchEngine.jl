@@ -11,7 +11,6 @@ import type {
   CalibrateResponse,
   CreateDatasetOptions,
   CreateFollowerOptions,
-  CreateTokenOptions,
   DatasetCreated,
   DatasetInfo,
   DatasetList,
@@ -19,7 +18,6 @@ import type {
   DeleteItemResponse,
   ExistsResponse,
   FetchResponse,
-  FollowerCalibrateOptions,
   FollowerDeleted,
   FollowerList,
   FollowerPartitions,
@@ -42,8 +40,6 @@ import type {
   JobsGcResponse,
   ListJobsOptions,
   LogPage,
-  MigratePartitionsOptions,
-  PartitionList,
   PluginList,
   PostingList,
   PostingListOptions,
@@ -51,18 +47,18 @@ import type {
   SearchHit,
   SearchOptions,
   SearchResponse,
-  TokenCreated,
-  TokenList,
   Vector,
-  VocabOptions,
   VocabReport,
   WaitOptions,
 } from "./types.js";
 
-/** The options of {@link SimilaritySearchClient}. */
+/**
+ * The options of {@link SimilaritySearchClient}. The server has no authentication, and the client
+ * sends no credentials: the server listens on `127.0.0.1`, and an application or a reverse proxy
+ * in front of it decides who can call it. Until the version 0.3.0 of the server there was a
+ * `token` option.
+ */
 export interface ClientOptions {
-  /** Sent as `Authorization: Bearer <token>` with every request. */
-  token?: string;
   /** Milliseconds to wait for a response. 60,000 by default, and 0 waits without a limit. */
   timeout?: number;
   /** A function with the signature of `fetch`, used in place of the global one. */
@@ -80,7 +76,7 @@ interface RequestOptions {
 
 const API = "/api/v1";
 
-/** One path segment: a dataset id, a follower name (`name=value`), a job id or a token. */
+/** One path segment: a dataset id, a follower name (`name=value`) or a job id. */
 const seg = (s: string): string => encodeURIComponent(s);
 
 /** A vector as a JSON array. `JSON.stringify` writes a `Float32Array` as an object, not an array. */
@@ -109,7 +105,7 @@ const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout
  * `fetch`.
  *
  * ```ts
- * const client = new SimilaritySearchClient("http://127.0.0.1:8080", { token });
+ * const client = new SimilaritySearchClient("http://127.0.0.1:8080");
  * await client.createDataset({ id: "docs", index_kind: "searchgraph", distance: "NormCosine" });
  * await client.append("docs", [{ doc_id: "a", vector: new Float32Array([0.1, 0.2]) }]);
  * const { results } = await client.search("docs", [0.1, 0.2], { k: 5 });
@@ -119,13 +115,11 @@ export class SimilaritySearchClient {
   /** The root of the server, without `/api/v1` and without a final `/`. */
   readonly url: string;
   readonly timeout: number;
-  readonly #token: string | undefined;
   readonly #fetch: typeof globalThis.fetch;
 
   constructor(url: string = "http://127.0.0.1:8080", options: ClientOptions = {}) {
     this.url = url.replace(/\/+$/, "");
     this.timeout = options.timeout ?? 60_000;
-    this.#token = options.token;
     this.#fetch = options.fetch ?? globalThis.fetch;
   }
 
@@ -139,7 +133,6 @@ export class SimilaritySearchClient {
       if (value !== undefined) url.searchParams.set(name, String(value));
     }
     const headers: Record<string, string> = { accept: "application/json" };
-    if (this.#token !== undefined) headers.authorization = `Bearer ${this.#token}`;
     const init: RequestInit = { method, headers };
     if (options.body !== undefined) {
       headers["content-type"] = "application/json";
@@ -192,19 +185,14 @@ export class SimilaritySearchClient {
     return this.request("DELETE", `${API}/datasets/${seg(id)}`);
   }
 
-  /** `GET /api/v1/datasets/{id}/log`: the operation log. It requires the permission `admin`. */
+  /** `GET /api/v1/datasets/{id}/log`: the operation log. */
   getLog(id: string, options: { offset?: number; limit?: number } = {}): Promise<LogPage> {
     return this.request("GET", `${API}/datasets/${seg(id)}/log`, { query: options });
   }
 
   /** `GET /api/v1/datasets/{id}/vocab`: what the vocabulary of a text dataset covers. */
-  getVocab(id: string, options: VocabOptions = {}): Promise<VocabReport> {
-    return this.request("GET", `${API}/datasets/${seg(id)}/vocab`, { query: { ...options } });
-  }
-
-  /** `GET /api/v1/datasets/{id}/partitions`: the partitions of a dataset with `partition_by`. */
-  getPartitions(id: string): Promise<PartitionList> {
-    return this.request("GET", `${API}/datasets/${seg(id)}/partitions`);
+  getVocab(id: string): Promise<VocabReport> {
+    return this.request("GET", `${API}/datasets/${seg(id)}/vocab`);
   }
 
   // --- Items and searches ---------------------------------------------------------------------
@@ -242,7 +230,10 @@ export class SimilaritySearchClient {
     });
   }
 
-  /** `POST /api/v1/datasets/{id}/fetch`: the records of the items, by `doc_id` or `_id`. */
+  /**
+   * `POST /api/v1/datasets/{id}/fetch`: the items, by `doc_id` or `_id`, with the vector that was
+   * indexed. An item of a text dataset has no text: the dataset keeps the index and not the text.
+   */
   fetch(id: string, ids: ItemId[]): Promise<FetchResponse> {
     return this.request("POST", `${API}/datasets/${seg(id)}/fetch`, { body: { ids } });
   }
@@ -319,7 +310,8 @@ export class SimilaritySearchClient {
 
   /**
    * `POST .../followers/{follower}/search`. `follower` is `name=value` with a `vector`, to search
-   * one partition of a dense dataset, or the name of a keyword follower with `keys`.
+   * one partition of a dense dataset with an exact scan of its members, or the name of a keyword
+   * follower with `keys`.
    */
   followerSearch(id: string, follower: string, options: FollowerSearchOptions): Promise<SearchResponse> {
     const { vector, ...rest } = options;
@@ -336,22 +328,6 @@ export class SimilaritySearchClient {
   /** `POST .../followers/{name=value}/ftsearch`: a text search in one partition. */
   followerFtsearch(id: string, follower: string, text: string, options: { k?: number; filter?: FtsearchOptions["filter"] } = {}): Promise<SearchResponse> {
     return this.request("POST", this.#follower(id, follower, "/ftsearch"), { body: { ...options, text } });
-  }
-
-  /** `POST .../followers/{name=value}/calibrate`: calibrates the graph of one partition. */
-  followerCalibrate(id: string, follower: string, options: FollowerCalibrateOptions = {}): Promise<CalibrateResponse> {
-    return this.request("POST", this.#follower(id, follower, "/calibrate"), { body: options });
-  }
-
-  /**
-   * `POST /api/v1/datasets/{id}/migrate-partitions`: moves the partitions of `partition_by` to a
-   * partition follower. `disjoint` has no default.
-   */
-  migratePartitions(id: string, options: MigratePartitionsOptions): Promise<FollowerStatus & { status: "migrated" }> {
-    if (typeof options.disjoint !== "boolean") {
-      throw new TypeError("migratePartitions needs disjoint: true or disjoint: false");
-    }
-    return this.request("POST", `${API}/datasets/${seg(id)}/migrate-partitions`, { body: options });
   }
 
   /** `GET /api/v1/datasets/{id}/group`: the leader and the status of every follower. */
@@ -457,28 +433,6 @@ export class SimilaritySearchClient {
   }
 
   // --- Administration -------------------------------------------------------------------------
-
-  /** `POST /api/v1/admin/tokens`. The token is returned once, in this response. */
-  createToken(options: CreateTokenOptions = {}): Promise<TokenCreated> {
-    return this.request("POST", `${API}/admin/tokens`, {
-      body: { user: options.user ?? "anonymous", permissions: options.permissions ?? [], expires_at: options.expires_at },
-    });
-  }
-
-  /** `GET /api/v1/admin/tokens`: every stored token, expired or not. */
-  listTokens(): Promise<TokenList> {
-    return this.request("GET", `${API}/admin/tokens`);
-  }
-
-  /** `POST /api/v1/admin/tokens/prune`: removes the expired tokens. */
-  pruneTokens(): Promise<{ status: "ok"; pruned: number }> {
-    return this.request("POST", `${API}/admin/tokens/prune`);
-  }
-
-  /** `DELETE /api/v1/admin/tokens/{token}`. */
-  revokeToken(token: string): Promise<{ status: "revoked" }> {
-    return this.request("DELETE", `${API}/admin/tokens/${seg(token)}`);
-  }
 
   /** `POST /api/v1/admin/jobs/gc`: removes the finished jobs older than `retention_seconds`. */
   jobsGc(options: { retention_seconds?: number } = {}): Promise<JobsGcResponse> {

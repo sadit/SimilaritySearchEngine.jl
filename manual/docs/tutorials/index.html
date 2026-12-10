@@ -210,16 +210,17 @@ ul.task-list li input[type="checkbox"] {
 <li>Dense vector similarity search using LSI-derived embeddings with <code>SearchGraph</code>.</li>
 <li>Sparse vector indexing with <code>InvertedFile</code>.</li>
 <li>Full-text retrieval with BM25 and TF-IDF models.</li>
-<li>Logical soft deletions and metadata filtering.</li>
+<li>Logical soft deletions, and filters over the record of each item.</li>
+<li>Followers: the search of one partition, and an index of the keywords.</li>
 <li>Target recall calibration via <code>calibrate!</code>.</li>
 <li>Transactional persistence (closing and reopening projects).</li>
 <li>Whole-dataset metric operations (<code>allknn</code>, <code>fft</code>, <code>closestpairs</code>, <code>bichromatic_kclosestpairs</code>).</li>
 </ul></li>
-<li><strong><a href="../tutorials/paragraph-search.html">Multilingual Paragraph Search</a></strong>: indexing of corpora in three languages: the English, Spanish and Portuguese collections of Project Gutenberg, and English Wikipedia. It covers:
+<li><strong><a href="../tutorials/paragraph-search.html">Multilingual Paragraph Search</a></strong>: indexing of three corpora in two languages: the English and Spanish collections of Project Gutenberg, and English Wikipedia. The program keeps the paragraphs, and the engine keeps their index. It covers:
 <ul>
 <li>Fitting and configuring linguistic profiles (<code>TextProfile</code>).</li>
 <li>Orthographic query variant resolution and semantic query expansion.</li>
-<li>Measurements of indexing rate, memory use, and search latency.</li>
+<li>Measurements of the time to create, append and index each project, and of its size on disk.</li>
 </ul></li>
 </ul>
 <p>After the model of the engine is known, the <a href="../server/manual.html">server manual</a> describes the translation it performs: one endpoint per call, one status code per error category, and one job per operation over an entire dataset.</p>

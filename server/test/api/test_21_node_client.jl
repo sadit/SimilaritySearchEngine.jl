@@ -3,8 +3,8 @@ using HTTP
 using JSON
 
 # The Node.js client (node/, PLAN.md §5.17) against the suite's server. The tests are TypeScript, in
-# node/test/server.test.ts and node/test/auth.test.ts. This file builds the client, runs the two
-# files with `node --test`, and reads the counts that the TAP reporter prints.
+# node/test/server.test.ts. This file builds the client, runs that file with `node --test`, and
+# reads the counts that the TAP reporter prints.
 #
 # The `node` is the one of the environment variable SSE_NODE, or the one in PATH. It must be
 # Node.js 22 or later. Without it, the tests are skipped and the reason is printed.
@@ -79,23 +79,5 @@ end
         @test r.pass >= 11
         r.exitcode == 0 || println(r.output)
 
-        # The same server with authentication, as test_14 does: two tokens, created before it is
-        # enabled, and the switch set back afterwards.
-        new_token(user, perm) = JSON.parse(String(HTTP.post("$(srv.base_url)/admin/tokens", [],
-            JSON.json(Dict("user" => user, "permissions" => [perm]))).body)).token
-        admin, reader = new_token("node_admin", "admin:*"), new_token("node_reader", "read:*")
-        srv.app.auth_enabled[] = true
-        a = try
-            run_node_tests(node, dir, "dist/test/auth.test.js",
-                           merge(env, Dict("SSE_TEST_ADMIN_TOKEN" => admin, "SSE_TEST_READER_TOKEN" => reader)))
-        finally
-            srv.app.auth_enabled[] = false
-        end
-        @test a.exitcode == 0
-        @test a.pass == 1 && a.fail == 0 && a.skipped == 0
-        a.exitcode == 0 || println(a.output)
-        for t in (admin, reader)
-            HTTP.delete("$(srv.base_url)/admin/tokens/$t")
-        end
     end
 end

@@ -8,7 +8,7 @@ using JSON
         resp = HTTP.post("$base_url/datasets", [], JSON.json(Dict("id" => "ops_dataset", "index_type" => "searchgraph")))
         @test resp.status == 201
 
-        # 1. Fetch Metadata (Data Access by ID) -- ids that were never appended simply
+        # 1. Fetch (data access by id) -- ids that were never appended simply
         # come back as an empty result list, not an error.
         fetch_req = JSON.json(Dict(
             "ids" => ["frankenstein_1", "frankenstein_2"]
@@ -22,7 +22,7 @@ using JSON
         # `_require_dense` guard), not something these tests want to exercise.
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:100]]
-        resp = HTTP.post("$base_url/datasets/ops_dataset/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/ops_dataset/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
 
         function wait_terminal(job_id)
@@ -82,7 +82,8 @@ using JSON
         @test neardup_result.duplicate_count == length(neardup_result.assign) - length(neardup_result.centers)
 
         # 5. hsp Job Execution (needs a queries file -- CLI/offline-style, like searchbatch).
-        resp = HTTP.post("$base_url/jobs/hsp", [], JSON.json(Dict("dataset" => "ops_dataset", "queries" => data_path, "k" => 5)))
+        resp = HTTP.post("$base_url/jobs/hsp", [], JSON.json(Dict("dataset" => "ops_dataset",
+                                                                    "queries" => _queries_file(data_path, "vector"), "k" => 5)))
         @test resp.status == 202
         hsp_job_id = JSON.parse(String(resp.body)).job_id
         @test wait_terminal(hsp_job_id) == "completed"

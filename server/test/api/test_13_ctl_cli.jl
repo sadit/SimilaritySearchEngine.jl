@@ -14,7 +14,7 @@ using JSON
 
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:5]]
-        resp = HTTP.post("$base_url/datasets/ctl_ds/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/ctl_ds/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
 
         # --- list / stats -------------------------------------------------------------
@@ -46,43 +46,6 @@ using JSON
         code, out = _run_ctl(["--port", port, "log", "--dataset", "does_not_exist"])
         @test code == 1
         @test occursin("404", out)
-
-        # --- add-token / del-token -----------------------------------------------------
-
-        code, out = _run_ctl(["--port", port, "add-token", "--user", "alice", "--permissions", "read,write"])
-        @test code == 0
-        token = JSON.parse(out).token
-        @test !isempty(token)
-
-        code, out = _run_ctl(["--port", port, "del-token", "--token", token])
-        @test code == 0
-        @test JSON.parse(out).status == "revoked"
-
-        # --- log-tokens / prune-tokens --------------------------------------------------
-
-        code, out = _run_ctl(["--port", port, "add-token", "--user", "carol", "--permissions", ""])
-        @test code == 0
-        alive_token = JSON.parse(out).token
-
-        code, out = _run_ctl(["--port", port, "add-token", "--user", "dave", "--permissions", "", "--expires-at", "2000-01-01T00:00:00"])
-        @test code == 0
-        expired_token = JSON.parse(out).token
-
-        code, out = _run_ctl(["--port", port, "log-tokens"])
-        @test code == 0
-        logged = JSON.parse(out).tokens
-        @test any(t -> t.token == alive_token, logged)
-        @test any(t -> t.token == expired_token, logged)
-
-        code, out = _run_ctl(["--port", port, "prune-tokens"])
-        @test code == 0
-        @test JSON.parse(out).pruned == 1
-
-        code, out = _run_ctl(["--port", port, "log-tokens"])
-        @test code == 0
-        logged_after = JSON.parse(out).tokens
-        @test any(t -> t.token == alive_token, logged_after)
-        @test !any(t -> t.token == expired_token, logged_after)
 
         # --- dump / load (submits a real job and blocks until it finishes) -------------
 

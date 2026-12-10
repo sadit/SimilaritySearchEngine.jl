@@ -400,7 +400,13 @@ function run_interactive_serve(config_path::String)
         return 1
     end
 
-    config = load_config(config_path)
+    config = try
+        load_config(config_path)
+    catch e
+        e isa Union{ConfigError,TOML.ParserError} || rethrow()
+        println("Error: ", sprint(showerror, e))
+        return 1
+    end
     server_cfg = get(config, "server", Dict{String, Any}())
     paths_cfg = get(config, "paths", Dict{String, Any}())
 
@@ -429,11 +435,10 @@ function run_interactive_serve(config_path::String)
         return 0
     end
 
-    auth_enabled = get(get(config, "auth", Dict{String, Any}()), "enabled", false) === true
     resources_cfg = get(config, "resources", Dict{String, Any}())
     batch_threads_pct = resolve_batch_threads_pct(resources_cfg)
     configured_slots = get(resources_cfg, "max_concurrent_queries", 0)
     max_concurrent_queries = configured_slots isa Integer ? Int(configured_slots) : 0
     gzip, gzip_min_bytes = resolve_gzip(server_cfg)
-    return run_serve(host, port, workdir; auth_enabled, batch_threads_pct, max_concurrent_queries, gzip, gzip_min_bytes)
+    return run_serve(host, port, workdir; batch_threads_pct, max_concurrent_queries, gzip, gzip_min_bytes)
 end

@@ -17,14 +17,14 @@ export type ItemId = string | number;
 // --- Items ------------------------------------------------------------------------------------
 
 /**
- * The fields that every item can carry. `doc_id`, `keywords`, `refs` and any other field become
- * the metadata of the item.
+ * The fields that every item can carry, besides what is indexed. `doc_id` is the identifier of
+ * the caller. `keywords` are free keys, which a follower indexes and a filter reads. A keyword
+ * of the form `field=value` gives a value of a field: the key source `keyword_field:<field>` of
+ * a follower reads it. The server keeps no other field of an item.
  */
 export interface ItemFields {
   doc_id?: string;
   keywords?: string[];
-  refs?: string[];
-  [field: string]: unknown;
 }
 
 /** An item of a dense dataset. */
@@ -41,13 +41,15 @@ export interface TextItem extends ItemFields {
 export interface SparseItem extends ItemFields {
   indices: ArrayLike<number>;
   values: ArrayLike<number>;
+  /** The dimension of the vector. The largest index when it is absent. */
+  dimension?: number;
 }
 
 export type Item = DenseItem | TextItem | SparseItem;
 
 // --- Filters ----------------------------------------------------------------------------------
 
-/** A comparison of one field. A field that an item does not have fails the filter. */
+/** A comparison of `_id` or `doc_id`. An item without `doc_id` fails a comparison of it. */
 export interface FilterSpec {
   eq?: unknown;
   neq?: unknown;
@@ -59,8 +61,23 @@ export interface FilterSpec {
   nin?: unknown[];
 }
 
-/** A filter: each field name maps to a value, compared for equality, or to a {@link FilterSpec}. */
-export type Filter = Record<string, string | number | boolean | null | FilterSpec>;
+/** A condition on the keywords of an item: it has every one of `all`, and at least one of `any`. */
+export interface KeywordFilter {
+  all?: string[];
+  any?: string[];
+}
+
+/**
+ * A filter over the fields of a stored item. Every condition must hold. `_id` and `doc_id` take
+ * a value, compared for equality, or a {@link FilterSpec}. `keywords` takes one keyword that the
+ * item must have, a list of keywords that it must have, or a {@link KeywordFilter}. The server
+ * answers `InvalidOption` for another field.
+ */
+export interface Filter {
+  _id?: number | FilterSpec;
+  doc_id?: string | FilterSpec;
+  keywords?: string | string[] | KeywordFilter;
+}
 
 // --- Datasets ---------------------------------------------------------------------------------
 
@@ -72,14 +89,6 @@ export type IndexKind =
   | "bm25_invfile"
   | "invfile"
   | "sparse_invfile";
-
-/** The types of a declared metadata field. */
-export type MetaType = "string" | "int64" | "float64" | "bool" | "timestamp";
-
-export interface MetaField {
-  name: string;
-  type: MetaType;
-}
 
 /** The storage of a dense dataset. The server manual lists the fields of each kind. */
 export type Storage =
@@ -114,10 +123,7 @@ export interface CreateDatasetOptions {
   distance?: string;
   /** Required for `sparse_invfile`, and refused for the other kinds. */
   dimension?: number;
-  meta_schema?: MetaField[];
   edit_correction?: boolean;
-  partition_by?: string;
-  partition_graph_min?: number;
   storage?: Storage;
   /** The largest `k` of a search. 100 when it is absent. */
   max_k?: number;
@@ -142,9 +148,6 @@ export interface DatasetInfo {
   doc_count?: number;
   tombstone_count?: number;
   tombstone_ratio?: number;
-  meta_schema?: MetaField[] | null;
-  partition_by?: string | null;
-  partition_graph_min?: number | null;
   beamsearch_baseline?: BeamSearchParams | null;
   storage?: Record<string, unknown> | null;
   encoder?: Record<string, unknown> | null;
@@ -185,13 +188,6 @@ export interface LogPage {
   limit: number;
 }
 
-export interface VocabOptions {
-  /** Reads the documents of the dataset to count the tokens outside the vocabulary. */
-  scan?: boolean;
-  /** The number of documents that `scan` reads. 0 reads every document. */
-  sample?: number;
-}
-
 export interface VocabReport {
   id: string;
   vocsize: number;
@@ -203,28 +199,13 @@ export interface VocabReport {
   query_tokens: number;
   query_oov_tokens: number;
   query_oov_rate: number;
-  live_tokens?: number;
-  live_oov_tokens?: number;
-  live_oov_rate?: number;
-  live_documents_scanned?: number;
-  live_documents_total?: number;
-  live_sampled?: boolean;
   [field: string]: unknown;
 }
 
-/** One partition: its name, the number of items appended to it, and whether it has a graph. */
+/** One partition of a partition follower: its name and the number of items that it holds. */
 export interface PartitionInfo {
   name: string;
   items: number;
-  graph: boolean;
-}
-
-export interface PartitionList {
-  status: "ok";
-  id: string;
-  partition_by: string;
-  partition_graph_min: number | null;
-  partitions: PartitionInfo[];
 }
 
 // --- Items and searches -----------------------------------------------------------------------
@@ -241,14 +222,11 @@ export interface SearchOptions {
   filter?: Filter;
   /** The parameters of the beam search of a `searchgraph` dataset for this request. */
   beamsearch_overrides?: Partial<BeamSearchParams>;
-  /** One partition of a dense dataset with `partition_by`. */
-  partition?: string;
 }
 
 export interface FtsearchOptions {
   k?: number;
   filter?: Filter;
-  partition?: string;
 }
 
 /** One result. `distance` of a text search is the BM25 score with its sign inverted. */
@@ -283,20 +261,28 @@ export interface HybridSearchResponse {
   results: HybridHit[];
 }
 
-/** A stored record: its fixed fields and, merged into it, the metadata of the item. */
+/**
+ * A stored item: its `_id`, its `doc_id`, its `keywords`, and the vector that was indexed, under
+ * the field names of an appended item. A dense item has `vector`, and a sparse item `indices`,
+ * `values` and `dimension`. An item of a dataset that does not keep what it indexed has none of
+ * them: an item of a text dataset, which keeps the index of a text and not the text, and an item
+ * of a quantized or sketched dataset without `keep_vectors`. The application keeps the texts,
+ * and reads them with the `doc_id` of the item.
+ */
 export interface StoredRecord {
   doc_id: string | null;
   _id: number;
   keywords: string[];
-  refs: string[];
-  schema_version: number;
-  [field: string]: unknown;
+  vector?: number[];
+  indices?: number[];
+  values?: number[];
+  dimension?: number;
 }
 
 export interface FetchResponse {
   status: "fetched";
   id: string;
-  /** The records that exist. An identifier that does not exist has no entry. */
+  /** The items that exist. An identifier that does not exist has no entry, and a `doc_id` of several items has one entry per item. */
   results: StoredRecord[];
 }
 
@@ -328,8 +314,6 @@ export interface CalibrateOptions {
   queries?: Vector[];
   tradeoff?: unknown;
   transition?: unknown;
-  /** Calibrates the graph of one partition of a dense dataset. */
-  partition?: string;
 }
 
 export interface Calibration {
@@ -347,8 +331,6 @@ export interface Calibration {
 export interface CalibrateResponse {
   status: "calibrated";
   id: string;
-  partition?: string;
-  follower?: string;
   baseline: BeamSearchParams;
   calibration: Calibration;
 }
@@ -373,7 +355,6 @@ export interface PostingList {
 /** The policy of a follower: when it processes the new items of its leader. */
 export type FollowerPolicy =
   | "on_index"
-  | "on_write"
   | "manual"
   | { periodic: { seconds?: number; items?: number } };
 
@@ -388,10 +369,13 @@ export interface CreateFollowerOptions {
   name: string;
   /** `partition`, `keyword`, or a kind of a plugin. */
   kind: string | PluginName;
-  /** `keywords`, `refs`, `doc_id`, `meta:<field>`, or a key source of a plugin. */
+  /**
+   * `keywords`, `doc_id`, `keyword_field:<field>`, or a key source of a plugin. With
+   * `keyword_field:lang`, the keys of an item are the values `v` of its keywords `lang=v`.
+   */
   source: string | PluginName;
+  /** A partition follower only: `false` when an item can have several keys. `true` when absent. */
   disjoint?: boolean;
-  graph_min?: number;
   distance?: "jaccard" | "dice" | "intersection" | "cosine_set";
   policy?: FollowerPolicy;
 }
@@ -440,7 +424,10 @@ export interface FollowerPartitions {
   partitions: PartitionInfo[];
 }
 
-/** The search of a follower: a vector in one partition, or keys in a keyword follower. */
+/**
+ * The search of a follower: a vector in one partition, or keys in a keyword follower. A partition
+ * is searched with an exact scan of its members.
+ */
 export interface FollowerSearchOptions {
   vector?: Vector;
   keys?: string[];
@@ -448,18 +435,6 @@ export interface FollowerSearchOptions {
   /** The number of keys of the query that an item must hold to be a candidate. 1 by default. */
   t?: number;
   filter?: Filter;
-  minrecall?: number;
-}
-
-export interface FollowerCalibrateOptions {
-  minrecall?: number;
-  numqueries?: number;
-  ksearch?: number;
-}
-
-export interface MigratePartitionsOptions {
-  name: string;
-  disjoint: boolean;
 }
 
 export interface Group {
@@ -556,33 +531,6 @@ export interface WaitOptions {
 }
 
 // --- Administration ---------------------------------------------------------------------------
-
-export interface CreateTokenOptions {
-  user?: string;
-  /** Permissions of the form `operation:dataset`: `read:*`, `write:papers`, `admin:*`. */
-  permissions?: string[];
-  /** An ISO 8601 timestamp. */
-  expires_at?: string;
-}
-
-export interface TokenCreated {
-  status: "created";
-  token: string;
-  permissions: string[];
-}
-
-export interface TokenInfo {
-  token: string;
-  user: string;
-  permissions: string[];
-  created_at: string;
-  expires_at: string | null;
-}
-
-export interface TokenList {
-  status: "ok";
-  tokens: TokenInfo[];
-}
 
 export interface ReloadOptions {
   max_k?: number;

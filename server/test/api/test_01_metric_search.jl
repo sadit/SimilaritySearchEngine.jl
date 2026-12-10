@@ -16,7 +16,7 @@ using JSON
         # Leemos los primeros 200 párrafos generados
         lines = readlines(data_path)[1:200]
         docs = [JSON.parse(line) for line in lines]
-        append_body = JSON.json(Dict("items" => docs))
+        append_body = JSON.json(Dict("items" => _items(docs, "vector")))
 
         resp = HTTP.post("$base_url/datasets/metric_ds/append", [], append_body)
         @test resp.status == 200
@@ -37,13 +37,15 @@ using JSON
         @test parsed.results[1].doc_id == docs[1].doc_id
         @test parsed.results[1].distance ≈ 0.0 atol=1e-6
 
-        # 4. Fetch by original id round-trips the appended vector/metadata.
+        # 4. Fetch by original id returns the row that was appended: its doc_id, keywords and vector.
         fetch_req = JSON.json(Dict("ids" => [docs[1].doc_id]))
         resp = HTTP.post("$base_url/datasets/metric_ds/fetch", [], fetch_req)
         @test resp.status == 200
         fetched = JSON.parse(String(resp.body)).results
         @test length(fetched) == 1
-        @test fetched[1].doc_id == docs[1].doc_id
+        @test fetched[1].doc_id == docs[1].doc_id && fetched[1]._id == 1
+        @test collect(fetched[1].keywords) == collect(docs[1].keywords)
+        @test Float32.(fetched[1].vector) == Float32.(docs[1].vector)
 
         # 5. Soft delete: the deleted doc must no longer be returned by search.
         del_req = JSON.json(Dict("_id" => 1))

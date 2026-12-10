@@ -9,7 +9,7 @@ using JSON
 
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:10]]
-        resp = HTTP.post("$base_url/datasets/dump_admin_ds/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/dump_admin_ds/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
 
         resp = HTTP.post("$base_url/datasets/dump_admin_ds/delete", [], JSON.json(Dict("_id" => 6)))
@@ -56,7 +56,7 @@ using JSON
         resp = HTTP.post("$base_url/datasets", [], JSON.json(Dict("id" => "dump_edits_ds",
                          "index_type" => "bm25_invfile", "edit_correction" => true)))
         @test resp.status == 201
-        @test HTTP.post("$base_url/datasets/dump_edits_ds/append", [], JSON.json(Dict("items" => docs))).status == 200
+        @test HTTP.post("$base_url/datasets/dump_edits_ds/append", [], JSON.json(Dict("items" => _items(docs, "text")))).status == 200
         @test HTTP.post("$base_url/admin/datasets/dump_edits_ds/unload", [], "").status == 200
         edits_bundle = joinpath(workdir, "dump_edits_bundle")
         @test success(`julia --project=$proj $cli_script dump --dataset dump_edits_ds --workdir $workdir --output $edits_bundle`)

@@ -27,17 +27,14 @@ using JSON
     settings = SimilaritySearchServer.build_settings()
 
     names = SimilaritySearchServer._command_menu_names(settings)
-    # `add-token` is here because it is a data-plane command like the rest: it acts on a
-    # working directory, not on a running server, which is what the guided menu offers.
     @test names == ["build", "searchbatch", "allknn", "fft", "neardup", "hsp", "closestpair",
-                    "describe", "rebuild", "dump", "load", "add-token", "follower-create", "follower-list",
-                    "follower-sync", "follower-rebuild", "follower-delete", "migrate-partitions", "postings"]
+                    "describe", "rebuild", "dump", "load", "follower-create", "follower-list",
+                    "follower-sync", "follower-rebuild", "follower-delete", "postings"]
     @test "interactive" ∉ names
     @test "serve" ∉ names
 
     build_fields = SimilaritySearchServer._command_fields(settings, "build")
-    @test Set(f.dest_name for f in build_fields) == Set(["dataset", "input", "index-kind", "distance", "workdir", "partition-by",
-                                                               "partition-graph-min", "storage", "max-k"])
+    @test Set(f.dest_name for f in build_fields) == Set(["dataset", "input", "index-kind", "distance", "workdir", "storage", "max-k"])
 
     @test SimilaritySearchServer._is_new_id_field("build", "dataset") == true
     @test SimilaritySearchServer._is_new_id_field("load", "dataset") == true
@@ -132,9 +129,9 @@ using JSON
 
     ctl_settings = SimilaritySearchServer.build_ctl_settings()
     ctl_names = SimilaritySearchServer._command_menu_names(ctl_settings)
-    @test Set(ctl_names) == Set(["list", "stats", "log", "jobs", "add-token", "del-token", "prune-tokens", "log-tokens", "dump", "load",
+    @test Set(ctl_names) == Set(["list", "stats", "log", "jobs", "dump", "load",
                                  "followers", "plugins", "follower-create", "follower-sync", "follower-rebuild",
-                                 "follower-delete", "migrate-partitions"])
+                                 "follower-delete"])
     @test "interactive" ∉ ctl_names
 
     jobs_sub = ctl_settings["jobs"]

@@ -4,17 +4,16 @@ using JSON
 
 @testset "10. Server-restart dataset reload (Server.reload_datasets!)" begin
     with_test_server() do base_url, workdir
-        # --- Dataset 1: dense, schema-declared indexed field, some appended items, one soft-delete ---
+        # --- Dataset 1: dense, some appended items, one soft-delete ---
 
         resp = HTTP.post("$base_url/datasets", [], JSON.json(Dict(
             "id" => "reload_ds1", "index_type" => "searchgraph", "distance" => "L2",
-            "meta_schema" => [Dict("name" => "category", "type" => "string", "indexed" => true)],
         )))
         @test resp.status == 201
 
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:10]]
-        resp = HTTP.post("$base_url/datasets/reload_ds1/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/reload_ds1/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
         @test JSON.parse(String(resp.body)).inserted == 10
 
@@ -70,7 +69,7 @@ using JSON
         @test length(results) == 9
         @test !any(r -> r._id == 3, results)
 
-        resp = HTTP.post("$base_url/datasets/reload_ds2/append", [], JSON.json(Dict("items" => docs[1:3])))
+        resp = HTTP.post("$base_url/datasets/reload_ds2/append", [], JSON.json(Dict("items" => _items(docs[1:3], "text"))))
         @test resp.status == 200
         @test JSON.parse(String(resp.body)).inserted == 3
 

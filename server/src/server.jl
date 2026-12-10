@@ -1,7 +1,6 @@
 module Server
 
 using HTTP
-using SHA: sha256
 using Oxygen
 using JSON
 using Dates
@@ -17,7 +16,6 @@ import TextSearch
 import CodecZlib
 using ..Schema
 using ..Project
-using ..Tokens
 using ..IndexEngine
 using ..Jobs
 using ..Executors
@@ -134,7 +132,6 @@ Holds the global application state for the server.
 - `workdir::String`: Root working directory for data and jobs.
 - `job_mgr::Any`: Job manager instance.
 - `executor::Any`: Job executor backend.
-- `token_mgr::Any`: Token manager instance (§4.1 identity model).
 - `datasets::Dict{String, ProjectManager}`: Cache of open datasets.
 - `engines::Dict{String, AbstractSearchEngine}`: Cache of open search engines.
 - `lock::ReentrantLock`: Thread-safe lock for modifying caches.
@@ -143,7 +140,6 @@ struct AppState
     workdir::String
     job_mgr::Any # JobManager
     executor::Any # AbstractJobExecutor
-    token_mgr::Any # Tokens.TokenManager
     # One open project per dataset id. This used to be two maps -- a ProjectManager and an
     # AbstractSearchEngine, opened and wired by hand here -- which is how this module ended up
     # depending on the engine's internals and breaking every time they moved. An
@@ -152,14 +148,6 @@ struct AppState
     handles::Dict{String, SSE.EmbeddedEngine}
 
     lock::ReentrantLock
-
-    # Whether every /api/v1 endpoint requires a valid token (CHANGELOG.md §4.1, `[auth] enabled` in
-    # config.toml). False keeps the behavior of a server that has never had authentication.
-    #
-    # A `Ref` rather than a plain `Bool` because `AppState` is immutable and the test suite
-    # enables authentication on the server it already started. No endpoint writes it: the value
-    # comes from the configuration file, once, at startup.
-    auth_enabled::Base.RefValue{Bool}
 
     # What `/metrics` reports, accumulated as requests are recorded in the operation log.
     metrics::Telemetry.MetricsRegistry
@@ -182,17 +170,13 @@ struct AppState
     max_k::Dict{String,Int}
 end
 
-AppState(workdir, job_mgr, executor, token_mgr, handles, lock, auth_enabled::Bool,
+AppState(workdir, job_mgr, executor, handles, lock,
          query_slots::Int=query_slot_count(Threads.nthreads(), 20, 0),
          batch_cap::Int=inprocess_batch_cap(Threads.nthreads(), 20)) =
-    AppState(workdir, job_mgr, executor, token_mgr, handles, lock, Ref(auth_enabled),
+    AppState(workdir, job_mgr, executor, handles, lock,
              Telemetry.MetricsRegistry(), Base.Semaphore(query_slots),
              Threads.Atomic{Int}(0), Threads.Atomic{Int}(0), batch_cap, FollowerRegistry(DEFAULT_FOLLOWER_CHECK_SECONDS),
              Dict{String,Int}())
-
-# The six-argument form leaves authentication off, which is the default of `[auth] enabled`.
-AppState(workdir, job_mgr, executor, token_mgr, handles, lock) =
-    AppState(workdir, job_mgr, executor, token_mgr, handles, lock, false)
 
 """
     DEFAULT_MAX_K
@@ -220,6 +204,18 @@ _parse_max_k(v) = v isa Integer && !(v isa Bool) && v >= 1 ? Int(v) : nothing
 _descriptor_max_k(descriptor::AbstractDict) = something(_parse_max_k(get(descriptor, "max_k", nothing)), DEFAULT_MAX_K)
 
 """
+    check_page_size(data) -> Union{Nothing, HTTP.Response}
+
+The `400` response of a search request with `page_size`, which was removed with the result
+cursors on 2026-11-23, or `nothing`. A search route calls it before it checks its other fields
+([`check_fields`](@ref)), so that `page_size` keeps the message that says what replaced it.
+"""
+check_page_size(data::AbstractDict) = haskey(data, "page_size") ?
+    engine_error_response(SSE.InvalidOption(:page_size,
+        "'page_size' was removed on 2026-11-23: a search answers its k results in one response, " *
+        "and the max_k of the dataset limits k")) : nothing
+
+"""
     check_search_k(app, ids, data) -> Union{Nothing, HTTP.Response}
 
 Checks the `k` of a search request against the `max_k` of each dataset in `ids` (CHANGELOG.md
@@ -228,9 +224,8 @@ Checks the `k` of a search request against the `max_k` of each dataset in `ids` 
 `page_size`, which was removed with the result cursors on 2026-11-23.
 """
 function check_search_k(app::AppState, ids, data::AbstractDict)
-    haskey(data, "page_size") && return engine_error_response(SSE.InvalidOption(:page_size,
-        "'page_size' was removed on 2026-11-23: a search answers its k results in one response, " *
-        "and the max_k of the dataset limits k"))
+    bad = check_page_size(data)
+    bad === nothing || return bad
     k = get(data, "k", 10)
     k isa Integer && !(k isa Bool) && k >= 1 ||
         return engine_error_response(SSE.InvalidOption(:k, "'k' must be a positive integer; got $(repr(k))"))
@@ -321,59 +316,22 @@ function _with_query_slot(f, app::AppState)
 end
 
 """
-    _guard(handler, req, app, op::Symbol, dataset::AbstractString) -> HTTP.Response
+    _route(handler) -> HTTP.Response
 
-Runs `handler()` if the request may perform `op` on `dataset`, and answers `401` or `403`
-otherwise. Every `/api/v1` route is registered through this function in `run_server`, which
-is where the authorization table of this server can be read in one place.
+Runs the handler of a route. Every `/api/v1` route is registered through this function in
+`run_server`.
 
-`dataset` is the dataset the route acts on, or `"*"` for a route that is not about one
-dataset. With `app.auth_enabled` false the handler runs without any check, which is the
-behavior of a server that has never had authentication.
-
-- `401` when no token is presented, or the token does not exist, or it has expired. The
-  response says which of those it was only as far as "invalid or expired": a caller that does
-  not hold a token learns nothing from the difference.
-- `403` when the token is valid and does not carry the permission. The response names the
-  permission that was required, because its holder is a legitimate caller who needs to know
-  what to ask for.
+The server has no authentication (PLAN.md §5.18): it answers every request that reaches its
+port. It is meant to listen on `127.0.0.1`, behind an application or a reverse proxy that
+decides who can call it. Until version 0.3.0 this function was `_guard`, which checked the
+token of the request and its permission.
 
 The handler runs with `Base.invokelatest`. A task of the HTTP server keeps the world of the code
 that started the server, and the methods of a plugin (CHANGELOG.md §5.13) loaded later are not
 visible in it. `serve` loads its plugins before it starts the server, so this matters for a
 process that loads a plugin while the server runs, such as the test suite.
 """
-function _guard(handler, req::HTTP.Request, app::AppState, op::Symbol, dataset::AbstractString)
-    app.auth_enabled[] || return Base.invokelatest(handler)
-    record = Tokens.validate_token(app.token_mgr, _request_token(req))
-    record === nothing &&
-        return json_response(401, Dict("error" => "a valid token is required", "kind" => "Unauthenticated"))
-    Tokens.has_permission(record, op, dataset) ||
-        return json_response(403, Dict("error" => "token lacks permission $(op):$(dataset)",
-                                       "kind" => "Forbidden", "required" => "$(op):$(dataset)"))
-    return Base.invokelatest(handler)
-end
-
-"""
-    _body_dataset(req, keys...) -> String
-
-The dataset a request names in its body, for the two routes whose scope is not in the path:
-job submission (`"dataset"`) and the queries that span two datasets (`"dense_index"`,
-`"lexical_index"`). Returns `"*"` when the body names none, so that such a request requires a
-permission over every dataset rather than accidentally requiring none.
-"""
-function _body_dataset(req::HTTP.Request, keys::String...)
-    data = try
-        JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
-    catch
-        return "*"
-    end
-    for k in keys
-        v = get(data, k, nothing)
-        v isa AbstractString && !isempty(v) && return String(v)
-    end
-    return "*"
-end
+_route(handler) = Base.invokelatest(handler)
 
 # ==========================================
 # Control / Health Endpoints
@@ -390,14 +348,14 @@ handle_healthz(req::HTTP.Request) = json_response(200, Dict("status" => "ok"))
 """
     handle_readyz(req, app) -> HTTP.Response
 
-Readiness (CHANGELOG.md §5.8): the working directory is accessible and the job/token
-managers this process depends on for every request were actually constructed. Crash
+Readiness (CHANGELOG.md §5.8): the working directory is accessible and the job manager
+that this process depends on was constructed. Crash
 recovery (`Jobs.requeue_stale_running!`) already runs synchronously in `main` before
 `run_server` is ever called, so there's no separate "WAL replay pending" state to check
 here — by the time this handler is reachable, that pass has already completed.
 """
 function handle_readyz(req::HTTP.Request, app::AppState)
-    ready = isdir(app.workdir) && app.job_mgr !== nothing && app.token_mgr !== nothing
+    ready = isdir(app.workdir) && app.job_mgr !== nothing
     return json_response(ready ? 200 : 503, Dict("status" => ready ? "ok" : "not_ready"))
 end
 
@@ -467,62 +425,12 @@ end
 # ==========================================
 
 """
-    parse_meta_schema(data::AbstractDict) -> Schema.MetaSchema
-
-The optional `"meta_schema"` of a `POST /api/v1/datasets` body, as the engine's own
-declaration (CHANGELOG.md §4.5). The wire form is an array of `{"name": ..., "type": ...}`, with
-the type one of `string`, `int64`, `float64`, `bool` or `timestamp`:
-
-```json
-{"id": "papers", "index_kind": "bm25_invfile",
- "meta_schema": [{"name": "year", "type": "int64"}, {"name": "lang", "type": "string"}]}
-```
-
-An absent `meta_schema` is the empty declaration, which is what every dataset had before
-this existed: `meta` is stored as it arrives. Declaring is additive -- an undeclared field is
-still accepted -- so this says what the declared fields must hold, not what an item may
-carry. Raises `SSE.InvalidOption` for a malformed entry or an unknown type, which the
-handler answers as a 400 like any other invalid request.
-
-There is no `indexed` flag. §4.5 proposed one, to back a pre-filter over a
-`meta_idx_<field>` column family; the decision on 2026-09-13 was that `meta` is stored with
-a schema and not indexed, and that filtering keeps using the indexes the engine already
-maintains (`keywords`, `refs`, `doc_id`).
-"""
-function parse_meta_schema(data::AbstractDict)
-    raw = get(data, "meta_schema", nothing)
-    raw === nothing && return SSE.MetaSchema()
-    raw isa AbstractVector ||
-        throw(SSE.InvalidOption(:meta_schema, "meta_schema is an array of {\"name\", \"type\"} objects"))
-    fields = SSE.MetaField[]
-    for entry in raw
-        entry isa AbstractDict && haskey(entry, "name") && haskey(entry, "type") ||
-            throw(SSE.InvalidOption(:meta_schema, "each meta_schema entry needs a \"name\" and a \"type\"; got $(repr(entry))"))
-        push!(fields, SSE.MetaField(string(entry["name"]), Symbol(entry["type"])))
-    end
-    return SSE.MetaSchema(fields)
-end
-
-"""
-    serialize_meta_schema(schema::Schema.MetaSchema) -> Vector
-
-The inverse of [`parse_meta_schema`](@ref): the declaration in the shape a response reports
-it, `[{"name": ..., "type": ...}, ...]`. Used by the dataset endpoints, which read the
-declaration from the project itself -- the engine stores it there, so a restarted server
-recovers it by opening the dataset and there is no second copy to keep in step.
-"""
-serialize_meta_schema(schema) =
-    [Dict("name" => f.name, "type" => String(f.type)) for f in schema.fields]
-
-"""
     descriptor_path(app, id) -> String
 
 Path of the `descriptor.json` of a dataset. It holds `index_kind`, `distance`, `created_at`,
 `edit_correction` and `max_k`, written at creation. `GET /api/v1/datasets` and
 `GET /api/v1/datasets/{id}` read it to list a dataset that is not in `app.handles`.
-`reload_datasets!` reads it to reopen each dataset when the server starts. The `meta_schema`
-of a dataset is not in this file: the project stores it, and `dataset_descriptor` reads it
-from the project.
+`reload_datasets!` reads it to reopen each dataset when the server starts.
 """
 descriptor_path(app::AppState, id::String) = joinpath(app.workdir, "datasets", id, "descriptor.json")
 
@@ -533,12 +441,119 @@ them from a descriptor written before the removal, and `load` ignores them in a 
 """
 const REMOVED_DATASET_FIELDS = ("join_group", "holds_metadata", "key")
 
-function handle_create_dataset(req::HTTP.Request, app::AppState)
+"""
+    REMOVED_FIELDS
+
+The request fields that version 0.3.0 removed (PLAN.md §5.18), each with what replaces it. A
+request that sends one of them is refused with a `400` of the kind `InvalidOption`, as any field
+that a route does not read ([`check_fields`](@ref)). The message of a removed field says what
+replaces it, so that a caller of an earlier version sees the change.
+"""
+const REMOVED_FIELDS = Dict{String,String}(
+    "meta" => "an item has no 'meta'. Keep the fields of a document in the storage of the application, and put " *
+              "in 'keywords' the values that a filter or a partition needs, as \"field=value\"",
+    "refs" => "an item has no 'refs'. Keep the references between documents in the storage of the application",
+    "ref" => "an item has no 'ref'. Keep the references between documents in the storage of the application",
+    "schema_version" => "an item has no 'schema_version'",
+    "meta_schema" => "a dataset has no 'meta_schema', because an item has no 'meta'",
+    "partition_by" => "a dataset has no partitions of its own. Create a partition follower with " *
+                      "POST /api/v1/datasets/{id}/followers, with the kind partition and the source keyword_field:<field>",
+    "partition_graph_min" => "a partition has no graph: it is searched with an exact scan of its members",
+    "partition" => "a partition is searched through its follower: POST /api/v1/datasets/{id}/followers/{name}={value}/search " *
+                   "or .../ftsearch",
+    "minrecall" => "a partition has no graph, so its search has no 'minrecall': it is an exact scan of its members",
+    "graph_min" => "a partition has no graph: it is searched with an exact scan of its members",
+    "scan" => "a text dataset keeps the index of its texts and not the texts, so the server has no documents to read. " *
+              "The report has the counters of the queries",
+    "sample" => "a text dataset keeps the index of its texts and not the texts, so the server has no documents to read",
+)
+
+"""
+    field_error(what, field, allowed; removed=(), noun="field") -> SSE.InvalidOption
+
+The error of `field`, which the request object `what` does not take. `allowed` are the fields
+that it takes. A field of `removed`, which are keys of [`REMOVED_FIELDS`](@ref), has the message
+that says what replaces it.
+"""
+function field_error(what::AbstractString, field::AbstractString, allowed; removed=(), noun::AbstractString="field")
+    field in removed && return SSE.InvalidOption(Symbol(field), "'$field' was removed in version 0.3.0: $(REMOVED_FIELDS[field])")
+    return SSE.InvalidOption(Symbol(field), "$what has no $noun '$field'; " *
+        (isempty(allowed) ? "it takes no $noun" : "it takes $(join(allowed, ", "))"))
+end
+
+"""
+    check_fields(data, what, allowed...; removed=(), noun="field") -> Union{Nothing, HTTP.Response}
+
+The `400` response, of the kind `InvalidOption`, for the first field of the request object
+`data` that is not in `allowed`, or `nothing` when every field is. The server ignores no field
+of a request: a field that a route does not read answers an error that names it. `what` names
+the object in the message, as "a search". The fields are checked in alphabetical order, so the
+answer does not depend on the order of the object.
+"""
+function check_fields(data::AbstractDict, what::AbstractString, allowed::String...; removed=(), noun::AbstractString="field")
+    for field in sort!(String[string(k) for k in keys(data)])
+        field in allowed || return engine_error_response(field_error(what, field, allowed; removed, noun))
+    end
+    return nothing
+end
+
+"""
+    read_object(req, what) -> Union{Dict{String,Any}, HTTP.Response}
+
+The body of the request as a JSON object, or the `400` response for a body that is not one. An
+empty body is an empty object.
+"""
+function read_object(req::HTTP.Request, what::AbstractString)
     body = String(req.body)
-    data = isempty(body) ? Dict{String, Any}() : JSON.parse(codeunits(body); dicttype=Dict{String,Any})
+    isempty(strip(body)) && return Dict{String,Any}()
+    data = try
+        JSON.parse(codeunits(body); dicttype=Dict{String,Any})
+    catch e
+        e isa ArgumentError || rethrow()
+        return engine_error_response(SSE.InvalidOption(:body, "the body of $what is not JSON: $(sprint(showerror, e))"))
+    end
+    data isa AbstractDict ||
+        return engine_error_response(SSE.InvalidOption(:body, "the body of $what is a JSON object; got $(repr(data))"))
+    return data
+end
+
+"""
+    read_body(req, what, allowed...; removed=()) -> Union{Dict{String,Any}, HTTP.Response}
+
+The body of the request as a JSON object whose fields are all in `allowed`, or the `400`
+response of [`read_object`](@ref) or of [`check_fields`](@ref). A route that reads no body calls
+it without `allowed`, so that a body with a field is refused there too.
+"""
+function read_body(req::HTTP.Request, what::AbstractString, allowed::String...; removed=())
+    data = read_object(req, what)
+    data isa HTTP.Response && return data
+    bad = check_fields(data, what, allowed...; removed)
+    return bad === nothing ? data : bad
+end
+
+"""
+    read_query(req, what, allowed...; removed=()) -> Union{AbstractDict, HTTP.Response}
+
+The query parameters of the request, all of them in `allowed`, or the `400` response of
+[`check_fields`](@ref) for another one.
+"""
+function read_query(req::HTTP.Request, what::AbstractString, allowed::String...; removed=())
+    params = HTTP.queryparams(HTTP.URI(req.target))
+    bad = check_fields(params, what, allowed...; removed, noun="query parameter")
+    return bad === nothing ? params : bad
+end
+
+"The fields of the body of `POST /api/v1/datasets`."
+const DATASET_FIELDS = ("id", "index_kind", "index_type", "distance", "dimension", "edit_correction", "storage", "max_k")
+
+function handle_create_dataset(req::HTTP.Request, app::AppState)
+    # The fields of the join groups are refused below, with their own message.
+    data = read_body(req, "a dataset", DATASET_FIELDS..., REMOVED_DATASET_FIELDS...;
+                     removed=("meta_schema", "partition_by", "partition_graph_min"))
+    data isa HTTP.Response && return data
 
     id = get(data, "id", Project.generate_id())
-    valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
+    id isa AbstractString && valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
 
     # Removed on 2026-11-10 (CHANGELOG.md §0, item 11). A request that still sends them is refused
     # instead of creating a dataset that silently lacks what the caller asked for.
@@ -558,30 +573,8 @@ function handle_create_dataset(req::HTTP.Request, app::AppState)
     # CHANGELOG.md §5.16: the largest `k` that a search of the dataset can ask for.
     max_k = _parse_max_k(get(data, "max_k", DEFAULT_MAX_K))
     max_k === nothing && return json_response(400, Dict("error" => "'max_k' must be a positive integer"))
-    # Stored by the engine inside the project (CHANGELOG.md §5.9), so it is not written to
-    # `descriptor.json`: reopening the project restores it.
-    partition_by = get(data, "partition_by", nothing)
-    partition_by === nothing || partition_by isa AbstractString ||
-        return json_response(400, Dict("error" => "'partition_by' must be the name of a meta field"))
-    # CHANGELOG.md §5.10: the size from which a partition of a dense dataset has its own graph. The
-    # engine refuses it on a dataset that is not dense or has no `partition_by`.
-    partition_graph_min = get(data, "partition_graph_min", nothing)
-    partition_graph_min === nothing || partition_graph_min isa Integer ||
-        return json_response(400, Dict("error" => "'partition_graph_min' must be an integer"))
-
-    partition_graph_min === nothing || partition_by !== nothing ||
-        return json_response(400, Dict("error" => "'partition_graph_min' needs 'partition_by': it is the size from " *
-                                                  "which a partition has its own graph"))
-
     spec = try
         dataset_spec(index_type, distance, dimension, get(data, "storage", nothing))
-    catch e
-        e isa SSE.EngineError || rethrow()
-        return engine_error_response(e)
-    end
-
-    declared = try
-        parse_meta_schema(data)
     catch e
         e isa SSE.EngineError || rethrow()
         return engine_error_response(e)
@@ -590,9 +583,7 @@ function handle_create_dataset(req::HTTP.Request, app::AppState)
     try
         lock(app.lock) do
             haskey(app.handles, id) && return
-            partitions = partition_by === nothing ? nothing : SSE.PartitionBy(partition_by; graph_min=partition_graph_min)
             app.handles[id] = SSE.create_project(datasets_root(app), id, spec;
-                meta_schema=declared, partitions,
                 runtime=SSE.Runtime(maxbatches=app.batch_cap, edit_correction=edit_correction))
             app.max_k[id] = max_k
         end
@@ -731,6 +722,8 @@ intended flow for refreshing a live server's view of a dataset after an out-of-b
 `id` isn't currently loaded (nothing to unload).
 """
 function handle_unload_dataset(req::HTTP.Request, app::AppState, id::String)
+    bad = read_body(req, "an unload")
+    bad isa HTTP.Response && return bad
     haskey(app.handles, id) || return json_response(404, Dict("error" => "dataset_not_loaded"))
     lock(app.lock) do
         SSE.close_project!(app.handles[id]; compact=false)
@@ -758,8 +751,8 @@ dataset can ask for (CHANGELOG.md §5.16) in the same way; `n` is a positive int
 function handle_reload_dataset(req::HTTP.Request, app::AppState, id::String)
     valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
 
-    body = String(req.body)
-    data = isempty(body) ? Dict{String, Any}() : JSON.parse(codeunits(body); dicttype=Dict{String,Any})
+    data = read_body(req, "a reload", "max_k", "edit_correction")
+    data isa HTTP.Response && return data
     if haskey(data, "max_k")
         max_k = _parse_max_k(data["max_k"])
         max_k === nothing && return json_response(400, Dict("error" => "'max_k' must be a positive integer"))
@@ -830,18 +823,11 @@ function dataset_descriptor(app::AppState, id::String)
 
     loaded = haskey(app.handles, id)
     base["loaded"] = loaded
-    # The declaration lives in the project, so it is reported for a dataset that is open and
-    # left out for one that is not, rather than kept as a second copy in this sidecar.
-    get!(base, "meta_schema", nothing)
     get!(base, "storage", nothing)
     get!(base, "encoder", nothing)
     if loaded
         handle = app.handles[id]
-        declared = SSE.meta_schema(handle)
-        base["meta_schema"] = isempty(declared) ? nothing : serialize_meta_schema(declared)
-        base["partition_by"] = SSE.partition_field(handle)
-        base["partition_graph_min"] = SSE.partition_graph_min(handle)
-        # The storage and its encoder live in the project too (CHANGELOG.md §5.14).
+        # The storage and its encoder live in the project (CHANGELOG.md §5.14).
         spec = SSE.project_spec(handle)
         base["storage"] = spec isa SSE.DenseVectors ? storage_dict(spec.storage) : nothing
         base["encoder"] = encoder_dict(handle)
@@ -877,7 +863,9 @@ function handle_list_datasets(req::HTTP.Request, app::AppState)
     ids = isdir(base) ? sort(filter(n -> isdir(joinpath(base, n)), readdir(base))) : String[]
     total = length(ids)
 
-    offset, limit = _parse_offset_limit(queryparams(HTTP.URI(req.target)), total)
+    params = read_query(req, "the list of datasets", "offset", "limit")
+    params isa HTTP.Response && return params
+    offset, limit = _parse_offset_limit(params, total)
     page_ids = ids[(min(offset, total) + 1):min(offset + limit, total)]
     datasets = [dataset_descriptor(app, id) for id in page_ids]
 
@@ -903,64 +891,34 @@ end
 """
     handle_get_vocab(req, app, id) -> HTTP.Response
 
-`GET /api/v1/datasets/{id}/vocab?scan=` (CHANGELOG.md §5.8): what a text dataset's vocabulary
-covers and what it does not.
+`GET /api/v1/datasets/{id}/vocab` (CHANGELOG.md §5.8): what the vocabulary of a text dataset
+covers.
 
 Reports the size of the vocabulary, the documents it was fitted from, its most frequent
-tokens, and the running out-of-vocabulary counters: how many queries this dataset has
-answered, how many tokens they carried, and what fraction of those the vocabulary did not
-have. That fraction is the signal for a `rebuild`, which refits the vocabulary over the
-documents the dataset holds now.
+tokens, and the out-of-vocabulary counters of the queries: how many queries this dataset has
+answered, how many tokens they had, and what fraction of those the vocabulary did not have.
 
-`scan=true` adds the same fraction measured over the stored documents instead of over the
-queries. That reading costs time linear in the size of the dataset, so it is bounded: at most
-`sample` documents are read, spread evenly over the dataset, and the response says how many
-it read of how many exist. The default is `SSE.DEFAULT_OOV_SCAN_SAMPLE`, about a second's
-work whatever the dataset's size; `sample=0` reads every document, which is a request that
-can take minutes on a large dataset and is better made offline with `describe`.
+A text dataset keeps the index of its texts and not the texts (PLAN.md §5.18), so the report
+measures no documents. The query parameters `scan` and `sample`, which read the stored
+documents until version 0.3.0, answer `400` with the kind `InvalidOption`. A vocabulary is
+fitted once, at the first `append`. To fit another one, the caller creates a dataset and appends
+its texts again.
 
 `404` for a dataset that does not exist or is not loaded, `409` for one that holds no text or
-whose vocabulary has not been fitted yet -- the same condition `index!` resolves.
+whose vocabulary has not been fitted yet.
 """
 function handle_get_vocab(req::HTTP.Request, app::AppState, id::String)
     valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
     haskey(app.handles, id) || return json_response(404, Dict("error" => "dataset_not_found"))
 
-    params = HTTP.queryparams(HTTP.URI(req.target))
-    scan = get(params, "scan", "false") in ("1", "true", "yes")
-    sample = something(tryparse(Int, get(params, "sample", "")), SSE.DEFAULT_OOV_SCAN_SAMPLE)
+    params = read_query(req, "the vocabulary report"; removed=("scan", "sample"))
+    params isa HTTP.Response && return params
 
-    report = SSE.vocabulary_report(app.handles[id]; scan, sample)
+    report = SSE.vocabulary_report(app.handles[id])
     report === nothing && return json_response(409, Dict(
         "error" => "dataset '$id' has no fitted vocabulary: it is not a text dataset, or it has never been indexed",
         "kind" => "NotTrained"))
     return json_response(200, merge(Dict{String,Any}("id" => id), report))
-end
-
-"""
-    handle_get_partitions(req, app, id) -> HTTP.Response
-
-`GET /api/v1/datasets/{id}/partitions` (CHANGELOG.md §5.9 and §5.10): the partition field of a
-text or dense dataset and its partitions, sorted by name, each with the number of items
-appended to it (deleted and not yet indexed items included) and `graph`, whether the partition
-has its own graph. `graph` is `true` only for a partition of a dense `searchgraph` dataset with
-at least `partition_graph_min` indexed members, which the response also carries (`null` for a
-text dataset). A dataset without a partition field answers 400, as the engine does.
-"""
-function handle_get_partitions(req::HTTP.Request, app::AppState, id::String)
-    valid_project_id(id) || return json_response(400, Dict("error" => "invalid dataset id"))
-    haskey(app.handles, id) || return json_response(404, Dict("error" => "dataset_not_found"))
-    handle = app.handles[id]
-    parts = try
-        SSE.partitions(handle)
-    catch e
-        e isa SSE.EngineError || rethrow()
-        return engine_error_response(e)
-    end
-    return json_response(200, Dict("status" => "ok", "id" => id, "partition_by" => SSE.partition_field(handle),
-                                   "partition_graph_min" => SSE.partition_graph_min(handle),
-                                   "partitions" => [Dict("name" => p.name, "items" => p.items, "graph" => p.graph)
-                                                    for p in parts]))
 end
 
 """
@@ -984,7 +942,8 @@ function handle_get_op_log(req::HTTP.Request, app::AppState, id::String)
     entries = Any[JSON.parse(v; dicttype=Dict{String,Any}) for (_, v) in RocksDB.DBIterator(dataset.db; cf=dataset.cf_op_log)]
     reverse!(entries) # newest first -- op_log keys are time_ns()-ordered ascending
 
-    params = queryparams(HTTP.URI(req.target))
+    params = read_query(req, "the operation log", "offset", "limit")
+    params isa HTTP.Response && return params
     total = length(entries)
     offset, limit = _parse_offset_limit(params, total)
     page = entries[(min(offset, total) + 1):min(offset + limit, total)]
@@ -993,35 +952,51 @@ function handle_get_op_log(req::HTTP.Request, app::AppState, id::String)
 end
 
 """
+    _resolve_records(project, raw_id) -> Vector{Schema.MetadataRecord}
+
+The records that `raw_id` names, as the engine resolves an id of `fetch_items` and `exists`: the
+record with that `_id` when `raw_id` reads as an integer and such a record exists, and otherwise
+every record with that `doc_id`, in ascending order of `_id`.
+"""
+function _resolve_records(project, raw_id)
+    id_str = string(raw_id)
+    maybe_int = tryparse(Int, id_str)
+    if maybe_int !== nothing
+        record = Project.get_metadata(project, maybe_int)
+        record === nothing || return [record]
+    end
+    return Project.find_all_by_doc_id(project, id_str)
+end
+
+"""
     handle_exists(req, app, index) -> HTTP.Response
 
-`GET /api/v1/datasets/{id}/exists?ids=a,b,c` (CHANGELOG.md §5.1): lightweight
-existence/tombstone check by id, without paying for a full `fetch`'s metadata decode.
-Accepts either internal `doc_id`s or original ids, same resolution as `handle_fetch`.
+`GET /api/v1/datasets/{id}/exists?ids=a,b,c` (CHANGELOG.md §5.1): whether an item has each id, and
+whether it is deleted, without the payload that `fetch` reads. An id is an internal `_id` or a
+`doc_id`, resolved as in `handle_fetch`. A `doc_id` can belong to several items. The answer then
+has the `_id` of the first one, and `deleted` is `true` only when every one of them is deleted,
+as in the engine's `exists`.
 """
 function handle_exists(req::HTTP.Request, app::AppState, index::String)
     haskey(app.handles, index) || return json_response(404, Dict("error" => "dataset_not_found"))
     dataset = app.handles[index].project
     engine = app.handles[index].engine
 
-    params = queryparams(HTTP.URI(req.target))
+    params = read_query(req, "exists", "ids")
+    params isa HTTP.Response && return params
     raw_ids = filter(!isempty, split(get(params, "ids", ""), ","))
 
     results = Any[]
     for raw_id in raw_ids
         id_str = string(raw_id)
-        record = nothing
-        maybe_int = tryparse(Int, id_str)
-        maybe_int !== nothing && (record = Project.get_metadata(dataset, maybe_int))
-        record === nothing && (record = Project.find_by_doc_id(dataset, id_str))
-
-        exists = record !== nothing
-        deleted = exists && engine !== nothing && (record._id in engine.deleted_ids)
+        records = _resolve_records(dataset, id_str)
+        exists = !isempty(records)
+        deleted = exists && all(r -> r._id in engine.deleted_ids, records)
         # `id` is the string that was asked about, which is neither of the other two names: a
         # caller may ask with a `doc_id` or with an internal id, and gets back both of them.
         push!(results, Dict("id" => id_str,
-                            "doc_id" => exists ? record.doc_id : nothing,
-                            "_id" => exists ? record._id : nothing,
+                            "doc_id" => exists ? first(records).doc_id : nothing,
+                            "_id" => exists ? first(records)._id : nothing,
                             "exists" => exists, "deleted" => deleted))
     end
 
@@ -1032,46 +1007,109 @@ end
 # Index/Search Endpoints
 # ==========================================
 
+"The payload fields of an item of each kind of dataset: what the dataset indexes."
+const ITEM_PAYLOAD_FIELDS = Dict{Symbol,Tuple}(:dense => ("vector",), :text => ("text",),
+                                               :sparse => ("indices", "values", "dimension"))
+
+"The payload fields that an item of each kind of dataset needs. `dimension` of a sparse item is optional."
+const ITEM_NEEDED_FIELDS = Dict{Symbol,Tuple}(:dense => ("vector",), :text => ("text",), :sparse => ("indices", "values"))
+
+"The fields of an item of a dataset of `kind`: `doc_id`, `keywords` and the payload fields of the kind."
+item_fields(kind::Symbol) = ("doc_id", "keywords", ITEM_PAYLOAD_FIELDS[kind]...)
+
+"The fields of an item that version 0.3.0 removed, keys of [`REMOVED_FIELDS`](@ref)."
+const REMOVED_ITEM_FIELDS = ("meta", "refs", "ref", "schema_version")
+
+# What a dataset of each kind indexes, for a message.
+const _KIND_INDEXES = Dict{Symbol,String}(:dense => "dense vectors ('vector')", :text => "texts ('text')",
+                                          :sparse => "sparse vectors ('indices', 'values' and 'dimension')")
+
 """
-    _typed_item(kind::Symbol, item::AbstractDict) -> Union{Nothing,SSE.AbstractItem}
+    _typed_item(kind::Symbol, item::AbstractDict) -> SSE.AbstractItem
 
-One wire item as the engine's own item type, or `nothing` when it carries no payload for
-this kind of project (a text item with no `text`, a dense one with no `vector`).
+One wire item as the engine's own item type, for a dataset that holds `kind` (`:dense`, `:text`
+or `:sparse`).
 
-The metadata half -- `doc_id`, `keywords`, `refs` and the free-form `meta` -- travels on the
-item itself, which is why this module no longer writes `MetadataRecord`s by hand: ids are the
-engine's to assign, and having two places assign them is how they drift.
+An item is a row of an index (PLAN.md §5.18): `doc_id`, `keywords` and what its dataset
+indexes, which is `vector` of a dense dataset, `text` of a text dataset, and `indices`, `values`
+and `dimension` of a sparse dataset. The function raises `SSE.InvalidOption` for an item that is
+not that:
+
+- A field that is not in [`item_fields`](@ref) of `kind`. The server ignores no field of an
+  item: a field that it does not store would be lost without an error. The payload field of
+  another kind is one of them: `text` in an item of a dense dataset is refused, and the message
+  says what the dataset indexes. The message of `meta`, `refs`, `ref` and `schema_version`,
+  which version 0.3.0 removed, says what replaces the field.
+- An item without the fields that its kind of dataset indexes.
 """
 function _typed_item(kind::Symbol, item::AbstractDict)
+    allowed = item_fields(kind)
+    for field in sort!(String[string(k) for k in keys(item)])
+        field in allowed && continue
+        field in REMOVED_ITEM_FIELDS && throw(field_error("an item", field, allowed; removed=REMOVED_ITEM_FIELDS))
+        any(fields -> field in fields, values(ITEM_PAYLOAD_FIELDS)) && throw(SSE.InvalidOption(Symbol(field),
+            "an item of a $kind dataset has no field '$field': this dataset indexes $(_KIND_INDEXES[kind]) and does " *
+            "not read '$field'. An item takes $(join(allowed, ", ")). Send '$field' to a dataset that indexes it"))
+        throw(SSE.InvalidOption(Symbol(field), "an item has no field '$field'; an item of a $kind dataset takes " *
+            "$(join(allowed, ", ")). Put in 'keywords' the values that a filter or a partition needs, as " *
+            "\"$field=value\", and keep the other fields of a document in the storage of the application"))
+    end
+    needed = ITEM_NEEDED_FIELDS[kind]
+    all(f -> haskey(item, f), needed) || throw(SSE.InvalidOption(:item,
+        "an item of a $kind dataset needs $(join(("'$f'" for f in needed), " and ")); got the fields " *
+        join(sort!(String[string(k) for k in keys(item)]), ", ")))
     doc_id = get(item, "doc_id", nothing)
     doc_id = doc_id === nothing ? nothing : string(doc_id)
-    keywords = String[string(k) for k in get(item, "keywords", String[])]
-    raw_refs = get(item, "refs", get(item, "ref", String[]))
-    refs = String[string(r) for r in (raw_refs isa AbstractVector ? raw_refs : [raw_refs])]
-    reserved = ("doc_id", "keywords", "refs", "ref", "vector", "indices", "values", "text", "_id", "schema_version")
-    # An empty dict, not `nothing`: the item constructors take `meta::AbstractDict`, and an
-    # item with no free-form metadata simply has none.
-    meta = if haskey(item, "meta") && item["meta"] isa AbstractDict
-        Dict{String, Any}(string(k) => v for (k, v) in item["meta"])
-    else
-        Dict{String, Any}(string(k) => v for (k, v) in item if string(k) ∉ reserved)
-    end
+    raw_keywords = get(item, "keywords", String[])
+    raw_keywords isa AbstractVector && all(k -> k isa AbstractString, raw_keywords) ||
+        throw(SSE.InvalidOption(:keywords, "'keywords' of an item is a list of strings; got $(repr(raw_keywords))"))
+    keywords = String[String(k) for k in raw_keywords]
 
     if kind === :text
-        haskey(item, "text") || return nothing
-        return SSE.TextItem(string(item["text"]); doc_id, keywords, refs, meta)
+        item["text"] isa AbstractString ||
+            throw(SSE.InvalidOption(:text, "'text' of an item is a string; got $(repr(item["text"]))"))
+        return SSE.TextItem(String(item["text"]); doc_id, keywords)
     elseif kind === :dense
-        haskey(item, "vector") || return nothing
-        return SSE.DenseItem(convert(Vector{Float32}, item["vector"]); doc_id, keywords, refs, meta)
+        return SSE.DenseItem(convert(Vector{Float32}, item["vector"]); doc_id, keywords)
     end
     # sparse: the caller encoded it, so it sends the encoding rather than a dense vector
-    (haskey(item, "indices") && haskey(item, "values")) || return nothing
     ind = Int32[Int32(i) for i in item["indices"]]
     val = Float32[Float32(v) for v in item["values"]]
     dim = Int(get(item, "dimension", maximum(ind; init=Int32(0))))
-    return SSE.SparseItem(SparseArrays.sparsevec(ind, val, dim); doc_id, keywords, refs, meta)
+    return SSE.SparseItem(SparseArrays.sparsevec(ind, val, dim); doc_id, keywords)
 end
 
+"""
+    wire_stored_item(item::SSE.StoredItem) -> Dict{String,Any}
+
+An item of the engine's `fetch_items` in the shape of a wire item: `_id`, `doc_id`, `keywords`
+and the vector that was indexed, under the name that `append` reads (`vector`, or `indices`,
+`values` and `dimension`). An item whose payload the project does not keep has no payload
+field: an item of a text dataset, which keeps the index of a text and not the text (PLAN.md
+§5.18), and an item of a quantized or sketched dataset without `keep_vectors`.
+"""
+function wire_stored_item(item::SSE.StoredItem)
+    d = Dict{String,Any}("_id" => item._id, "doc_id" => item.doc_id, "keywords" => item.keywords)
+    p = item.payload
+    if p isa SparseArrays.AbstractSparseVector
+        d["indices"] = SparseArrays.nonzeroinds(p)
+        d["values"] = SparseArrays.nonzeros(p)
+        d["dimension"] = length(p)
+    elseif p isa AbstractVector
+        d["vector"] = p
+    end
+    return d
+end
+
+"""
+    handle_append(req, app, index) -> HTTP.Response
+
+`POST /api/v1/datasets/{id}/append`: appends the items and indexes them before it answers, so
+they are stored and searchable when the response arrives. Every item is checked before any is
+appended ([`_typed_item`](@ref)), so a request with an item that the server refuses stores none
+of its items. When `index!` of a text dataset fails, `SSE.discard_pending!` drops the items that
+were appended and not indexed.
+"""
 function handle_append(req::HTTP.Request, app::AppState, index::String)
     haskey(app.handles, index) || return json_response(404, Dict("error" => "dataset_not_found"))
 
@@ -1079,32 +1117,37 @@ function handle_append(req::HTTP.Request, app::AppState, index::String)
     engine = handle.engine
     dataset = handle.project
 
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
+    data = read_body(req, "an append", "items")
+    data isa HTTP.Response && return data
     items = get(data, "items", [])
+    items isa AbstractVector || return engine_error_response(SSE.InvalidOption(:items, "'items' is a list of items"))
 
     snapshot = Telemetry.snapshot_costs(engine.backend.ctx)
     t0 = time()
 
     kind = SSE.payload_kind(engine)
     typed = SSE.AbstractItem[]
-    for item in items
-        it = _typed_item(kind, item)
-        it === nothing || push!(typed, it)
-    end
-
     inserted = 0
     try
+        for item in items
+            item isa AbstractDict || throw(SSE.InvalidOption(:items, "each item is a JSON object; got $(repr(item))"))
+            push!(typed, _typed_item(kind, item))
+        end
         if !isempty(typed)
             inserted = SSE.append_items!(handle, typed)
             SSE.index!(handle)
         end
     catch e
+        # A text project keeps the appended items in memory until `index!` writes them (PLAN.md
+        # §5.18). A request that failed stores none of its items, so the ones that an `index!`
+        # that failed left in the handle are dropped.
+        SSE.discard_pending!(handle)
         e isa SSE.EngineError || rethrow()
         return engine_error_response(e)
     end
 
     Telemetry.log_request!(dataset, engine.backend.ctx, "append", index, t0, snapshot; metrics=app.metrics,
-        identity=_request_identity(app, req), distance_name=_engine_distance_name(engine), dimension=_engine_dimension(engine),
+        distance_name=_engine_distance_name(engine), dimension=_engine_dimension(engine),
         extra=Dict{String, Any}("items_inserted" => inserted))
 
     return json_response(200, Dict("status" => "appended", "id" => index, "inserted" => inserted))
@@ -1134,21 +1177,24 @@ function _format_results(hits, k::Int)
 end
 
 """
-    _filter_predicate(filter_spec) -> Function
+    _filter_predicate(filter_spec) -> Union{Function, Nothing}
 
-The wire's filter object as the predicate `SSE.search` takes.
+The filter object of a request as the predicate that `SSE.search` takes, or `nothing` for a
+request without a filter.
 
-The engine's filtering keyword is a plain Julia function over `(record, meta)`, so the JSON
-spec stays this module's business -- `Schema.matches_filter` already knows how to read it --
-and the engine never learns a wire format.
-
-`schema` is the dataset's own declaration, which is what makes a comparison happen in the
-declared type: a field declared `:timestamp` compares as an instant rather than as the text
-that stores it. A dataset that declares nothing passes an empty declaration and compares as
-it always did.
+The filter of the engine is a function `record -> Bool`. The JSON form is read here, with
+`Schema.matches_filter`, so the engine has no wire format. `Schema.check_filter` checks the
+object once, before the search: a condition on a field other than `_id`, `doc_id` and
+`keywords`, an unknown comparison, and a value of another type raise `SSE.InvalidOption`, so
+the request is answered `400` before any work.
 """
-_filter_predicate(filter_spec::AbstractDict, schema) =
-    (record, meta) -> Schema.matches_filter(record, meta, filter_spec, schema)
+function _filter_predicate(filter_spec::AbstractDict)
+    Schema.check_filter(filter_spec)
+    return record -> Schema.matches_filter(record, filter_spec)
+end
+_filter_predicate(::Nothing) = nothing
+_filter_predicate(filter_spec) =
+    throw(SSE.InvalidOption(:filter, "'filter' is an object from a field to a condition; got $(repr(filter_spec))"))
 
 """
     FILTER_CANDIDATES(k) -> Int
@@ -1156,63 +1202,11 @@ _filter_predicate(filter_spec::AbstractDict, schema) =
 How many candidates a filtered search reads before applying the predicate.
 
 `SSE.search` defaults to `2k`, which suits a predicate most items satisfy; this API keeps the
-`max(5k, k+20)` budget it has always used, since a metadata filter here is typically narrow
+`max(5k, k+20)` budget it has always used, since a filter here is typically narrow
 and the caller has no way to pass its own budget yet. A filtered page can still come back
 short, and that is what `insufficient_results` reports.
 """
 FILTER_CANDIDATES(k::Int) = max(k * 5, k + 20)
-
-"""
-    _request_token(req::HTTP.Request) -> Union{Nothing, String}
-
-Best-effort extraction of the caller-presented token from an `Authorization` header
-(`Bearer <token>` or the bare token string), for `op_log` telemetry purposes only --
-`nothing` if the header is absent. **Not authentication**: no request handler in this
-codebase currently validates a presented token against `Tokens.get_token` at all (identity
-enforcement per CHANGELOG.md §4.1 isn't wired up yet, a separate, larger prerequisite) -- this
-just records whatever the caller happened to send, unverified, so a future telemetry query
-already has the field populated once real auth enforcement lands.
-"""
-function _request_token(req::HTTP.Request)
-    raw = HTTP.header(req, "Authorization", "")
-    isempty(raw) && return nothing
-    startswith(raw, "Bearer ") ? raw[8:end] : raw
-end
-
-"""
-    token_fingerprint(token) -> Union{Nothing, String}
-
-A token as it may be written down: the first eight bytes of its SHA-256, in hexadecimal.
-
-Enough to tell two tokens apart in a log and to match a record against a token someone holds,
-and not enough to present as one. `nothing` for no token.
-"""
-token_fingerprint(::Nothing) = nothing
-token_fingerprint(token::AbstractString) = bytes2hex(sha256(String(token)))[1:16]
-
-"""
-    _request_identity(app, req) -> (user, token_fingerprint)
-
-Who a request is logged as. The operation log used to store the `Authorization` header
-verbatim, which put live credentials in a column family of the project, in every `dump` of
-it, and in front of anyone allowed to read the log.
-
-`user` is the name on the token, and is present when the token is valid -- the log then says
-who did something rather than with what. `token_fingerprint` is
-[`token_fingerprint`](@ref) of what was presented, which distinguishes two tokens of the same
-user and is the only identification available when authentication is disabled and a token is
-presented anyway.
-
-The token is looked up again here rather than carried over from [`_guard`](@ref): a point
-read of RocksDB costs microseconds, and a handler that reads its own identity does not depend
-on having been reached through a particular guard.
-"""
-function _request_identity(app::AppState, req::HTTP.Request)
-    token = _request_token(req)
-    token === nothing && return (nothing, nothing)
-    record = Tokens.validate_token(app.token_mgr, token)
-    return (record === nothing ? nothing : record.user, token_fingerprint(token))
-end
 
 """
     _engine_distance_name(engine::AbstractSearchEngine) -> Union{Nothing, String}
@@ -1264,7 +1258,7 @@ function _hydrate_raw(handle, raw)
 end
 
 """
-    _run_search(handle, index, req, query, k; filter_spec, bs_override, text, partition, metrics, identity) -> Vector{SSE.SearchResult}
+    _run_search(handle, index, req, query, k; filter, bs_override, text, metrics) -> Vector{SSE.SearchResult}
 
 Shared search call site for `handle_search` (dense, optionally post-filtered) and
 `handle_ftsearch` (single-index text): runs the search and logs exactly one `op_log`
@@ -1279,8 +1273,7 @@ calibrated target, rather than raw beam parameters). That one path still calls
 `IndexEngine.search_live`; it is the last search-side internal this module reaches for.
 """
 function _run_search(handle, index::String, req::HTTP.Request, query, k::Int;
-                     filter_spec=nothing, bs_override=nothing, text::Bool=false, partition=nothing, metrics=nothing,
-                     identity=(nothing, nothing))
+                     filter=nothing, bs_override=nothing, text::Bool=false, metrics=nothing)
     engine = handle.engine
     dataset = handle.project
     # The cost of this one search, reported by the engine itself. It cannot be recovered by
@@ -1295,16 +1288,14 @@ function _run_search(handle, index::String, req::HTTP.Request, query, k::Int;
         stats.distance_evaluations = raw.distance_evaluations
         _hydrate_raw(handle, raw)
     elseif text
-        filter = filter_spec === nothing ? nothing : _filter_predicate(filter_spec, SSE.meta_schema(handle))
-        SSE.ftsearch(handle, query, k; stats, partition, filter, candidates=FILTER_CANDIDATES(k))
-    elseif filter_spec === nothing
-        SSE.search(handle, query, k; stats, partition)
+        SSE.ftsearch(handle, query, k; stats, filter, candidates=FILTER_CANDIDATES(k))
+    elseif filter === nothing
+        SSE.search(handle, query, k; stats)
     else
-        SSE.search(handle, query, k; filter=_filter_predicate(filter_spec, SSE.meta_schema(handle)), candidates=FILTER_CANDIDATES(k),
-                   stats, partition)
+        SSE.search(handle, query, k; filter, candidates=FILTER_CANDIDATES(k), stats)
     end
     Telemetry.log_request!(dataset, nothing, "search", index, t0, nothing;
-        identity, distance_name=_engine_distance_name(engine),
+        distance_name=_engine_distance_name(engine),
         dimension=_engine_dimension(engine), distance_evaluations=stats.distance_evaluations, metrics)
     return hits
 end
@@ -1314,25 +1305,25 @@ function handle_search(req::HTTP.Request, app::AppState, index::String)
     engine = app.handles[index].engine
     dataset = app.handles[index].project
 
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
-    haskey(data, "vector") || return json_response(400, Dict("error" => "search requires a 'vector' field"))
+    data = read_object(req, "a search")
+    data isa HTTP.Response && return data
+    # `check_search_k` refuses `page_size`, with its own message, before the other fields are checked.
     bad_k = check_search_k(app, (index,), data)
     bad_k === nothing || return bad_k
+    bad = check_fields(data, "a search", "vector", "k", "filter", "beamsearch_overrides"; removed=("partition",))
+    bad === nothing || return bad
+    haskey(data, "vector") || return json_response(400, Dict("error" => "search requires a 'vector' field"))
     k = Int(get(data, "k", 10))
     query = convert(Vector{Float32}, data["vector"])
-    filter_spec = get(data, "filter", nothing)
-    # CHANGELOG.md §5.10: one partition of a dense dataset.
-    partition = get(data, "partition", nothing)
-    partition === nothing || partition isa AbstractString ||
-        return json_response(400, Dict("error" => "'partition' must be a partition name (a string)"))
-    partition !== nothing && haskey(data, "beamsearch_overrides") &&
-        return json_response(400, Dict("error" => "'beamsearch_overrides' applies to the global graph; it cannot " *
-                                                  "be combined with 'partition'"))
 
     bs_override = nothing
     extra_headers = []
     overrides = get(data, "beamsearch_overrides", nothing)
     if overrides !== nothing
+        overrides isa AbstractDict || return engine_error_response(SSE.InvalidOption(:beamsearch_overrides,
+            "'beamsearch_overrides' is an object with bsize, delta and maxvisits; got $(repr(overrides))"))
+        bad = check_fields(overrides, "'beamsearch_overrides'", "bsize", "delta", "maxvisits")
+        bad === nothing || return bad
         bs, warn_or_err = _resolve_beamsearch_override(engine, overrides)
         bs === nothing && return json_response(400, Dict("error" => warn_or_err))
         bs_override = bs
@@ -1343,9 +1334,10 @@ function handle_search(req::HTTP.Request, app::AppState, index::String)
     end
 
     hits = try
+        filter = _filter_predicate(get(data, "filter", nothing))
         _with_query_slot(app) do
-            _run_search(app.handles[index], index, req, query, k; filter_spec, bs_override, partition,
-                        metrics=app.metrics, identity=_request_identity(app, req))
+            _run_search(app.handles[index], index, req, query, k; filter, bs_override,
+                        metrics=app.metrics)
         end
     catch e
         e isa SSE.EngineError || rethrow()
@@ -1373,8 +1365,7 @@ function _update_descriptor!(app::AppState, id::String, updates::Dict)
     write(dpath, JSON.json(current))
 end
 
-# The `baseline` and the `calibration` of a calibration response, for a dataset, a partition and
-# a partition of a follower.
+# The `baseline` and the `calibration` of a calibration response.
 function _calibration_response(cal)
     algo = cal.beamsearch
     baseline = Dict("bsize" => Int(algo.bsize), "delta" => Float64(algo.Δ), "maxvisits" => Int(algo.maxvisits))
@@ -1403,12 +1394,6 @@ The response carries the configuration as `baseline` and its measured recall as 
 the mean over the validation queries, the interval `recall_lo`-`recall_hi` at `confidence`, the
 number of queries, the mean distance evaluations per query, and `heldout`, whether those queries
 took no part in the tuning. Both are written to the descriptor.
-
-`"partition": "name"` calibrates the graph of one partition of a dense dataset (CHANGELOG.md
-§5.10). Its levels are kept in the project, apart from the global ones, and the descriptor is
-not changed: `beamsearch_baseline` describes the global graph. A partition without its own
-graph is the engine's `InvalidOption`, a `400`, and an unknown name its `UnknownPartition`, a
-`404`. The response then carries `partition`.
 """
 function handle_calibrate(req::HTTP.Request, app::AppState, index::String)
     haskey(app.handles, index) || return json_response(404, Dict("error" => "dataset_not_found"))
@@ -1419,8 +1404,9 @@ function handle_calibrate(req::HTTP.Request, app::AppState, index::String)
     ))
     length(engine.backend.index) == 0 && return json_response(400, Dict("error" => "index has no data to calibrate against"))
 
-    body = String(req.body)
-    data = isempty(body) ? Dict{String, Any}() : JSON.parse(codeunits(body); dicttype=Dict{String,Any})
+    data = read_body(req, "a calibration", "minrecall", "numqueries", "ksearch", "queries", "tradeoff", "transition";
+                     removed=("partition",))
+    data isa HTTP.Response && return data
     minrecall = Float64(get(data, "minrecall", 0.9))
     numqueries = Int(get(data, "numqueries", 64))
     ksearch = Int(get(data, "ksearch", 10))
@@ -1431,22 +1417,14 @@ function handle_calibrate(req::HTTP.Request, app::AppState, index::String)
     transition isa AbstractVector && length(transition) == 2 && all(x -> x isa Real, transition) ||
         return json_response(400, Dict("error" => "'transition' must be a pair of numbers [lo, hi]"))
     transition = (Float64(transition[1]), Float64(transition[2]))
-    partition = get(data, "partition", nothing)
-    partition === nothing || partition isa AbstractString ||
-        return json_response(400, Dict("error" => "'partition' must be a partition name (a string)"))
 
     cal = try
-        only(SSE.calibrate!(app.handles[index]; levels=minrecall, numqueries, ksearch, queries, tradeoff, transition,
-                            partition))
+        only(SSE.calibrate!(app.handles[index]; levels=minrecall, numqueries, ksearch, queries, tradeoff, transition))
     catch e
         e isa SSE.EngineError || rethrow()
         return engine_error_response(e)
     end
     baseline, calibration = _calibration_response(cal)
-    if partition !== nothing
-        return json_response(200, Dict("status" => "calibrated", "id" => index, "partition" => partition,
-                                       "baseline" => baseline, "calibration" => calibration))
-    end
     _update_descriptor!(app, index, Dict("beamsearch_baseline" => baseline, "calibration" => calibration))
 
     return json_response(200, Dict("status" => "calibrated", "id" => index, "baseline" => baseline,
@@ -1458,21 +1436,21 @@ function handle_ftsearch(req::HTTP.Request, app::AppState, index::String)
     engine = app.handles[index].engine
     dataset = app.handles[index].project
 
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
-    haskey(data, "text") || return json_response(400, Dict("error" => "ftsearch requires a 'text' field"))
-    data["text"] isa AbstractString || return json_response(400, Dict("error" => "'text' must be a string"))
+    data = read_object(req, "a text search")
+    data isa HTTP.Response && return data
     bad_k = check_search_k(app, (index,), data)
     bad_k === nothing || return bad_k
+    bad = check_fields(data, "a text search", "text", "k", "filter"; removed=("partition",))
+    bad === nothing || return bad
+    haskey(data, "text") || return json_response(400, Dict("error" => "ftsearch requires a 'text' field"))
+    data["text"] isa AbstractString || return json_response(400, Dict("error" => "'text' must be a string"))
     k = Int(get(data, "k", 10))
-    filter_spec = get(data, "filter", nothing)
-    partition = get(data, "partition", nothing)
-    partition === nothing || partition isa AbstractString ||
-        return json_response(400, Dict("error" => "'partition' must be a partition name (a string)"))
 
     hits = try
+        filter = _filter_predicate(get(data, "filter", nothing))
         _with_query_slot(app) do
-            _run_search(app.handles[index], index, req, data["text"], k; text=true, partition, filter_spec,
-                        metrics=app.metrics, identity=_request_identity(app, req))
+            _run_search(app.handles[index], index, req, data["text"], k; text=true, filter,
+                        metrics=app.metrics)
         end
     catch e
         e isa SSE.EngineError || rethrow()
@@ -1496,7 +1474,8 @@ as a separate subprocess that reads only what is on disk.
 """
 function handle_delete_item(req::HTTP.Request, app::AppState, index::String)
     haskey(app.handles, index) || return json_response(404, Dict("error" => "dataset_not_found"))
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
+    data = read_body(req, "a delete", "_id")
+    data isa HTTP.Response && return data
     haskey(data, "_id") || return json_response(400, Dict(
         "error" => "delete requires an '_id' field: the internal identifier of the item, as reported by search and fetch"))
 
@@ -1512,9 +1491,7 @@ function handle_delete_item(req::HTTP.Request, app::AppState, index::String)
 
     # No ctx/timing ceremony here (unlike search/append) -- a soft-delete doesn't evaluate
     # any distances, so log_operation directly rather than through log_request!.
-    Telemetry.log_operation(app.handles[index].project, "delete",
-                            merge(Dict{String, Any}("index_uuid" => index, "_id" => _id),
-                                  Telemetry.identity_fields(_request_identity(app, req)));
+    Telemetry.log_operation(app.handles[index].project, "delete", Dict{String, Any}("index_uuid" => index, "_id" => _id);
                             metrics=app.metrics)
 
     return json_response(200, Dict("status" => "soft_deleted", "id" => index, "_id" => _id))
@@ -1523,41 +1500,27 @@ end
 """
     handle_fetch(req, app, index)
 
-Batch metadata retrieval by id (CHANGELOG.md §5.1). Accepts either the internal integer
-`doc_id` or the caller-supplied original `id` (resolved via a linear scan — see
-`Project.find_by_doc_id`; there is no secondary index from external id to `doc_id`
-in this pass).
+`POST /api/v1/datasets/{id}/fetch` (CHANGELOG.md §5.1): the items with the given `ids`, through
+the engine's `fetch_items`. An id is an internal `_id` or a `doc_id`. An id that matches no item
+is left out, and a `doc_id` that several items have returns all of them, in ascending order of
+`_id`. Each result has `_id`, `doc_id`, `keywords` and the payload of the item, in the shape of
+[`wire_stored_item`](@ref).
 """
 function handle_fetch(req::HTTP.Request, app::AppState, index::String)
     haskey(app.handles, index) || return json_response(404, Dict("error" => "dataset_not_found"))
-    dataset = app.handles[index].project
 
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
+    data = read_body(req, "a fetch", "ids")
+    data isa HTTP.Response && return data
     ids = get(data, "ids", [])
+    ids isa AbstractVector || return json_response(400, Dict("error" => "'ids' must be a list of ids"))
 
-    results = Any[]
-    for raw_id in ids
-        record = nothing
-        maybe_int = tryparse(Int, string(raw_id))
-        if maybe_int !== nothing
-            record = Project.get_metadata(dataset, maybe_int)
-        end
-        record === nothing && (record = Project.find_by_doc_id(dataset, string(raw_id)))
-        record === nothing && continue
-
-        meta = Project.get_meta(dataset, record._id; lazy=false)
-        meta_dict = meta isa AbstractDict ? Dict{String, Any}(string(k) => v for (k, v) in meta) : Dict{String, Any}()
-        entry = merge(Dict{String, Any}(
-            "doc_id" => record.doc_id,
-            "_id" => record._id,
-            "keywords" => record.keywords,
-            "refs" => record.refs,
-            "schema_version" => record.schema_version
-        ), meta_dict)
-        push!(results, entry)
+    items = try
+        SSE.fetch_items(app.handles[index], ids)
+    catch e
+        e isa SSE.EngineError || rethrow()
+        return engine_error_response(e)
     end
-
-    return json_response(200, Dict("status" => "fetched", "id" => index, "results" => results))
+    return json_response(200, Dict("status" => "fetched", "id" => index, "results" => map(wire_stored_item, items)))
 end
 
 """
@@ -1585,7 +1548,12 @@ Fuses a dense (`dense_index`) and lexical (`lexical_index`) search over the same
 the two datasets actually has it for a given id.
 """
 function handle_hybrid_search(req::HTTP.Request, app::AppState)
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
+    data = read_object(req, "a hybrid search")
+    data isa HTTP.Response && return data
+    bad = check_page_size(data)
+    bad === nothing || return bad
+    bad = check_fields(data, "a hybrid search", "dense_index", "lexical_index", "vector", "text", "k")
+    bad === nothing || return bad
     dense_id = get(data, "dense_index", nothing)
     lexical_id = get(data, "lexical_index", nothing)
     (dense_id === nothing || lexical_id === nothing) &&
@@ -1638,6 +1606,11 @@ chunk 10 shipped them as CLI-only; this pass adds the `POST /api/v1/jobs/dump|lo
 surface on top of the same `execute_dump`/`execute_load` CLI functions, unchanged.
 """
 const HEAVY_JOB_KINDS = ("allknn", "fft", "neardup", "hsp", "dump", "load")
+
+"The fields of the body of `POST /api/v1/jobs/{kind}` for each kind of [`HEAVY_JOB_KINDS`](@ref)."
+const JOB_FIELDS = Dict{String,Tuple}(
+    "allknn" => ("dataset", "k"), "fft" => ("dataset", "k"), "neardup" => ("dataset", "epsilon"),
+    "hsp" => ("dataset", "queries", "k"), "dump" => ("dataset",), "load" => ("bundle", "dataset"))
 
 """
     build_heavy_job_command(kind, data, output_path, workdir) -> Union{Vector{String}, Nothing}
@@ -1701,10 +1674,15 @@ it through every later state transition, so `GET /api/v1/jobs/{id}/result` can s
 once `status == completed` with no further plumbing. Anything else is a `400`.
 """
 function handle_submit_job(req::HTTP.Request, app::AppState, kind::String)
-    body = String(req.body)
-    data = isempty(body) ? Dict{String, Any}() : JSON.parse(codeunits(body); dicttype=Dict{String,Any})
+    data = read_object(req, "a job")
+    data isa HTTP.Response && return data
 
     if haskey(data, "command")
+        # An explicit command is the whole request: the other fields belong to the form with a kind.
+        bad = check_fields(data, "a job with 'command'", "command")
+        bad === nothing || return bad
+        data["command"] isa AbstractVector && all(x -> x isa AbstractString, data["command"]) ||
+            return engine_error_response(SSE.InvalidOption(:command, "'command' is a list of strings"))
         command = String.(data["command"])
         job_id = Jobs.create_job!(app.job_mgr, kind, command)
         return json_response(202, Dict("status" => "accepted", "job_id" => job_id))
@@ -1713,6 +1691,8 @@ function handle_submit_job(req::HTTP.Request, app::AppState, kind::String)
     kind in HEAVY_JOB_KINDS || return json_response(400, Dict(
         "error" => "unsupported job kind '$kind' -- pass an explicit 'command' array, or use one of: $(join(HEAVY_JOB_KINDS, ", "))"
     ))
+    bad = check_fields(data, "a job of the kind $kind", JOB_FIELDS[kind]...)
+    bad === nothing || return bad
 
     results_dir = joinpath(app.workdir, "jobs", "results")
     mkpath(results_dir)
@@ -1750,7 +1730,8 @@ don't track which dataset/index they targeted as a queryable field, and adding t
 its own separate bookkeeping change, not part of this endpoint.
 """
 function handle_list_jobs(req::HTTP.Request, app::AppState)
-    params = queryparams(HTTP.URI(req.target))
+    params = read_query(req, "the list of jobs", "status", "kind", "offset", "limit")
+    params isa HTTP.Response && return params
 
     states = (Jobs.Queued, Jobs.Running, Jobs.Blocked, Jobs.Completed, Jobs.Failed)
     if haskey(params, "status")
@@ -1830,6 +1811,8 @@ already running, or already blocked) since the request landed too late for a "pa
 before it starts" operation to make sense.
 """
 function handle_block_job(req::HTTP.Request, app::AppState, job_id::String)
+    bad = read_body(req, "a block of a job")
+    bad isa HTTP.Response && return bad
     state, _ = Jobs.get_job(app.job_mgr, job_id)
     state === nothing && return json_response(404, Dict("error" => "not_found"))
     state === Jobs.Queued || return json_response(409, Dict("error" => "job is not queued", "status" => lowercase(string(state))))
@@ -1844,6 +1827,8 @@ end
 moves a `blocked` job back to `queued/`. `409` if it isn't currently `blocked`.
 """
 function handle_resume_job(req::HTTP.Request, app::AppState, job_id::String)
+    bad = read_body(req, "a resume of a job")
+    bad isa HTTP.Response && return bad
     state, _ = Jobs.get_job(app.job_mgr, job_id)
     state === nothing && return json_response(404, Dict("error" => "not_found"))
     state === Jobs.Blocked || return json_response(409, Dict("error" => "job is not blocked", "status" => lowercase(string(state))))
@@ -1865,6 +1850,8 @@ below gets to run: that raises inside `Jobs.update_job_content!` (the record is 
 in `running/`), caught here and reported as the same `409` rather than a `500`.
 """
 function handle_kill_job(req::HTTP.Request, app::AppState, job_id::String)
+    bad = read_body(req, "a kill of a job")
+    bad isa HTTP.Response && return bad
     state, record = Jobs.get_job(app.job_mgr, job_id)
     state === nothing && return json_response(404, Dict("error" => "not_found"))
     state === Jobs.Running || return json_response(409, Dict("error" => "job is not running", "status" => lowercase(string(state))))
@@ -1911,70 +1898,12 @@ every `completed`/`failed` job record older than `retention_seconds` (`Jobs.purg
 in a hardened test without actually waiting a day).
 """
 function handle_jobs_gc(req::HTTP.Request, app::AppState)
-    body = String(req.body)
-    data = isempty(body) ? Dict{String, Any}() : JSON.parse(codeunits(body); dicttype=Dict{String,Any})
+    data = read_body(req, "a collection of jobs", "retention_seconds")
+    data isa HTTP.Response && return data
     retention_seconds = get(data, "retention_seconds", 86400)
 
     jobs_purged = Jobs.purge_finished!(app.job_mgr; retention_seconds=retention_seconds)
     return json_response(200, Dict("status" => "ok", "jobs_purged" => jobs_purged))
-end
-
-# ==========================================
-# Token Admin Endpoints
-# ==========================================
-
-function handle_create_token(req::HTTP.Request, app::AppState)
-    data = JSON.parse(codeunits(String(req.body)); dicttype=Dict{String,Any})
-    user = get(data, "user", "anonymous")
-    # `String.(...)` over an empty `Vector{Any}` (no permissions at all) stays a `Vector{Any}`,
-    # which `create_token!` does not accept -- collect into the element type instead.
-    permissions = collect(String, get(data, "permissions", String[]))
-    expires_at = get(data, "expires_at", nothing)
-
-    # `create_token!` rejects an `expires_at` that is not a timestamp, and drops a permission
-    # that is not `operation:dataset`. The first is the caller's error and is reported; the
-    # second is reported by returning the permissions that were actually stored.
-    token_str = try
-        Tokens.create_token!(app.token_mgr, user, permissions; expires_at=expires_at)
-    catch e
-        e isa ArgumentError || rethrow()
-        return json_response(400, Dict("error" => e.msg, "kind" => "InvalidRequest"))
-    end
-    return json_response(201, Dict("status" => "created", "token" => token_str,
-                                   "permissions" => Tokens.normalize_permissions(permissions)))
-end
-
-function handle_revoke_token(req::HTTP.Request, app::AppState, token::String)
-    Tokens.revoke_token!(app.token_mgr, token)
-    return json_response(200, Dict("status" => "revoked"))
-end
-
-"""
-    handle_list_tokens(req, app) -> HTTP.Response
-
-`GET /api/v1/admin/tokens` (backs `similarity-search-ctl log-tokens`, CHANGELOG.md §1's admin
-command surface): an audit listing of every token currently stored, expired or not --
-`token`/`user`/`permissions`/`created_at`/`expires_at` for each, same fields `add-token`'s
-own response already exposes in plaintext (this is a local admin/control-plane surface,
-not a public API -- see CHANGELOG.md §1's note on how `-ctl` reaches it).
-"""
-function handle_list_tokens(req::HTTP.Request, app::AppState)
-    tokens = [Dict(
-        "token" => rec.token_str, "user" => rec.user, "permissions" => rec.permissions,
-        "created_at" => rec.created_at, "expires_at" => rec.expires_at,
-    ) for rec in Tokens.list_tokens(app.token_mgr)]
-    return json_response(200, Dict("status" => "ok", "tokens" => tokens))
-end
-
-"""
-    handle_prune_tokens(req, app) -> HTTP.Response
-
-`POST /api/v1/admin/tokens/prune` (backs `similarity-search-ctl prune-tokens`): revokes
-every token whose `expires_at` has already passed, via `Tokens.prune_expired!`.
-"""
-function handle_prune_tokens(req::HTTP.Request, app::AppState)
-    pruned = Tokens.prune_expired!(app.token_mgr)
-    return json_response(200, Dict("status" => "ok", "pruned" => pruned))
 end
 
 # ==========================================
@@ -2003,67 +1932,55 @@ function run_server(host::String, port::Int, app::AppState; async::Bool=false, g
     @get "/readyz" req -> handle_readyz(req, app)
     @get "/metrics" req -> handle_metrics(req, app)
 
-    # Every route below states the permission it requires, as `operation, dataset`. This is the
-    # authorization table of the server: read it here rather than in the handlers, which do not
-    # know about tokens. `"*"` is a route that is not about one dataset.
-    @post "/api/v1/datasets" req -> _guard(() -> handle_create_dataset(req, app), req, app, :admin, "*")
-    @get "/api/v1/datasets" req -> _guard(() -> handle_list_datasets(req, app), req, app, :read, "*")
-    # The operation log records the token presented by each request, so reading it is an
-    # administrative operation even though it is a GET.
-    @get "/api/v1/datasets/{id}/log" (req, id) -> _guard(() -> handle_get_op_log(req, app, id), req, app, :admin, id)
-    @get "/api/v1/datasets/{id}/vocab" (req, id) -> _guard(() -> handle_get_vocab(req, app, id), req, app, :read, id)
-    @get "/api/v1/datasets/{id}/partitions" (req, id) -> _guard(() -> handle_get_partitions(req, app, id), req, app, :read, id)
-    @get "/api/v1/datasets/{id}" (req, id) -> _guard(() -> handle_get_dataset(req, app, id), req, app, :read, id)
-    @delete "/api/v1/datasets/{id}" (req, id) -> _guard(() -> handle_delete_dataset(req, app, id), req, app, :admin, id)
+    # Every route below answers whoever reaches the port: the server has no authentication
+    # (see `_route`).
+    @post "/api/v1/datasets" req -> _route(() -> handle_create_dataset(req, app))
+    @get "/api/v1/datasets" req -> _route(() -> handle_list_datasets(req, app))
+    @get "/api/v1/datasets/{id}/log" (req, id) -> _route(() -> handle_get_op_log(req, app, id))
+    @get "/api/v1/datasets/{id}/vocab" (req, id) -> _route(() -> handle_get_vocab(req, app, id))
+    @get "/api/v1/datasets/{id}" (req, id) -> _route(() -> handle_get_dataset(req, app, id))
+    @delete "/api/v1/datasets/{id}" (req, id) -> _route(() -> handle_delete_dataset(req, app, id))
 
-    @post "/api/v1/search/hybrid" req -> _guard(() -> handle_hybrid_search(req, app), req, app, :read, _body_dataset(req, "dense_index", "lexical_index"))
-    @post "/api/v1/datasets/{id}/append" (req, id) -> _guard(() -> handle_append(req, app, id), req, app, :write, id)
-    @post "/api/v1/datasets/{id}/search" (req, id) -> _guard(() -> handle_search(req, app, id), req, app, :read, id)
-    @post "/api/v1/datasets/{id}/calibrate" (req, id) -> _guard(() -> handle_calibrate(req, app, id), req, app, :write, id)
-    @post "/api/v1/datasets/{id}/ftsearch" (req, id) -> _guard(() -> handle_ftsearch(req, app, id), req, app, :read, id)
-    @post "/api/v1/datasets/{id}/delete" (req, id) -> _guard(() -> handle_delete_item(req, app, id), req, app, :write, id)
-    @post "/api/v1/datasets/{id}/fetch" (req, id) -> _guard(() -> handle_fetch(req, app, id), req, app, :read, id)
-    @get "/api/v1/datasets/{id}/exists" (req, id) -> _guard(() -> handle_exists(req, app, id), req, app, :read, id)
+    @post "/api/v1/search/hybrid" req -> _route(() -> handle_hybrid_search(req, app))
+    @post "/api/v1/datasets/{id}/append" (req, id) -> _route(() -> handle_append(req, app, id))
+    @post "/api/v1/datasets/{id}/search" (req, id) -> _route(() -> handle_search(req, app, id))
+    @post "/api/v1/datasets/{id}/calibrate" (req, id) -> _route(() -> handle_calibrate(req, app, id))
+    @post "/api/v1/datasets/{id}/ftsearch" (req, id) -> _route(() -> handle_ftsearch(req, app, id))
+    @post "/api/v1/datasets/{id}/delete" (req, id) -> _route(() -> handle_delete_item(req, app, id))
+    @post "/api/v1/datasets/{id}/fetch" (req, id) -> _route(() -> handle_fetch(req, app, id))
+    @get "/api/v1/datasets/{id}/exists" (req, id) -> _route(() -> handle_exists(req, app, id))
 
-    # A job is submitted against the dataset named in its body. The job records themselves are
-    # global objects with no dataset of their own, so reading them requires read over every
-    # dataset, and controlling one is administrative.
-    @post "/api/v1/jobs/{kind}" (req, kind) -> _guard(() -> handle_submit_job(req, app, kind), req, app, :write, _body_dataset(req, "dataset"))
-    @post "/api/v1/jobs/{job_id}/block" (req, job_id) -> _guard(() -> handle_block_job(req, app, job_id), req, app, :admin, "*")
-    @post "/api/v1/jobs/{job_id}/resume" (req, job_id) -> _guard(() -> handle_resume_job(req, app, job_id), req, app, :admin, "*")
-    @post "/api/v1/jobs/{job_id}/kill" (req, job_id) -> _guard(() -> handle_kill_job(req, app, job_id), req, app, :admin, "*")
-    @delete "/api/v1/jobs/{job_id}" (req, job_id) -> _guard(() -> handle_delete_job(req, app, job_id), req, app, :admin, "*")
-    @get "/api/v1/jobs/{job_id}/result" (req, job_id) -> _guard(() -> handle_get_job_result(req, app, job_id), req, app, :read, "*")
-    @get "/api/v1/jobs/{job_id}" (req, job_id) -> _guard(() -> handle_get_job(req, app, job_id), req, app, :read, "*")
-    @get "/api/v1/jobs" req -> _guard(() -> handle_list_jobs(req, app), req, app, :read, "*")
+    # A job has no owner: any caller submits, reads, blocks, resumes, kills and deletes any job.
+    @post "/api/v1/jobs/{kind}" (req, kind) -> _route(() -> handle_submit_job(req, app, kind))
+    @post "/api/v1/jobs/{job_id}/block" (req, job_id) -> _route(() -> handle_block_job(req, app, job_id))
+    @post "/api/v1/jobs/{job_id}/resume" (req, job_id) -> _route(() -> handle_resume_job(req, app, job_id))
+    @post "/api/v1/jobs/{job_id}/kill" (req, job_id) -> _route(() -> handle_kill_job(req, app, job_id))
+    @delete "/api/v1/jobs/{job_id}" (req, job_id) -> _route(() -> handle_delete_job(req, app, job_id))
+    @get "/api/v1/jobs/{job_id}/result" (req, job_id) -> _route(() -> handle_get_job_result(req, app, job_id))
+    @get "/api/v1/jobs/{job_id}" (req, job_id) -> _route(() -> handle_get_job(req, app, job_id))
+    @get "/api/v1/jobs" req -> _route(() -> handle_list_jobs(req, app))
 
 
-    @post "/api/v1/admin/tokens" req -> _guard(() -> handle_create_token(req, app), req, app, :admin, "*")
-    @get "/api/v1/admin/tokens" req -> _guard(() -> handle_list_tokens(req, app), req, app, :admin, "*")
-    @post "/api/v1/admin/tokens/prune" req -> _guard(() -> handle_prune_tokens(req, app), req, app, :admin, "*")
-    @delete "/api/v1/admin/tokens/{token}" (req, token) -> _guard(() -> handle_revoke_token(req, app, token), req, app, :admin, "*")
-    @post "/api/v1/admin/jobs/gc" req -> _guard(() -> handle_jobs_gc(req, app), req, app, :admin, "*")
-    @post "/api/v1/admin/datasets/{id}/unload" (req, id) -> _guard(() -> handle_unload_dataset(req, app, id), req, app, :admin, id)
-    @post "/api/v1/admin/datasets/{id}/reload" (req, id) -> _guard(() -> handle_reload_dataset(req, app, id), req, app, :admin, id)
+    @post "/api/v1/admin/jobs/gc" req -> _route(() -> handle_jobs_gc(req, app))
+    @post "/api/v1/admin/datasets/{id}/unload" (req, id) -> _route(() -> handle_unload_dataset(req, app, id))
+    @post "/api/v1/admin/datasets/{id}/reload" (req, id) -> _route(() -> handle_reload_dataset(req, app, id))
 
-    # Followers (CHANGELOG.md §5.12), with the permissions of their leader. `{f}` is a follower name,
+    # Followers (CHANGELOG.md §5.12). `{f}` is a follower name,
     # or `name=value` for one partition.
-    @post "/api/v1/datasets/{id}/followers" (req, id) -> _guard(() -> handle_create_follower(req, app, id), req, app, :admin, id)
-    @get "/api/v1/datasets/{id}/followers" (req, id) -> _guard(() -> handle_list_followers(req, app, id), req, app, :read, id)
-    @get "/api/v1/datasets/{id}/followers/{f}" (req, id, f) -> _guard(() -> handle_get_follower(req, app, id, f), req, app, :read, id)
-    @delete "/api/v1/datasets/{id}/followers/{f}" (req, id, f) -> _guard(() -> handle_delete_follower(req, app, id, f), req, app, :admin, id)
-    @post "/api/v1/datasets/{id}/followers/{f}/sync" (req, id, f) -> _guard(() -> handle_sync_follower(req, app, id, f), req, app, :write, id)
-    @post "/api/v1/datasets/{id}/followers/{f}/rebuild" (req, id, f) -> _guard(() -> handle_rebuild_follower(req, app, id, f), req, app, :admin, id)
-    @get "/api/v1/datasets/{id}/followers/{f}/partitions" (req, id, f) -> _guard(() -> handle_follower_partitions(req, app, id, f), req, app, :read, id)
-    @post "/api/v1/datasets/{id}/followers/{f}/search" (req, id, f) -> _guard(() -> handle_follower_search(req, app, id, f), req, app, :read, id)
-    @post "/api/v1/datasets/{id}/followers/{f}/ftsearch" (req, id, f) -> _guard(() -> handle_follower_ftsearch(req, app, id, f), req, app, :read, id)
-    @post "/api/v1/datasets/{id}/followers/{f}/calibrate" (req, id, f) -> _guard(() -> handle_follower_calibrate(req, app, id, f), req, app, :write, id)
-    @get "/api/v1/datasets/{id}/followers/{f}/postings" (req, id, f) -> _guard(() -> handle_follower_postings(req, app, id, f), req, app, :read, id)
-    @get "/api/v1/datasets/{id}/postings" (req, id) -> _guard(() -> handle_postings(req, app, id), req, app, :read, id)
-    @post "/api/v1/datasets/{id}/migrate-partitions" (req, id) -> _guard(() -> handle_migrate_partitions(req, app, id), req, app, :admin, id)
-    @get "/api/v1/datasets/{id}/group" (req, id) -> _guard(() -> handle_get_group(req, app, id), req, app, :read, id)
+    @post "/api/v1/datasets/{id}/followers" (req, id) -> _route(() -> handle_create_follower(req, app, id))
+    @get "/api/v1/datasets/{id}/followers" (req, id) -> _route(() -> handle_list_followers(req, app, id))
+    @get "/api/v1/datasets/{id}/followers/{f}" (req, id, f) -> _route(() -> handle_get_follower(req, app, id, f))
+    @delete "/api/v1/datasets/{id}/followers/{f}" (req, id, f) -> _route(() -> handle_delete_follower(req, app, id, f))
+    @post "/api/v1/datasets/{id}/followers/{f}/sync" (req, id, f) -> _route(() -> handle_sync_follower(req, app, id, f))
+    @post "/api/v1/datasets/{id}/followers/{f}/rebuild" (req, id, f) -> _route(() -> handle_rebuild_follower(req, app, id, f))
+    @get "/api/v1/datasets/{id}/followers/{f}/partitions" (req, id, f) -> _route(() -> handle_follower_partitions(req, app, id, f))
+    @post "/api/v1/datasets/{id}/followers/{f}/search" (req, id, f) -> _route(() -> handle_follower_search(req, app, id, f))
+    @post "/api/v1/datasets/{id}/followers/{f}/ftsearch" (req, id, f) -> _route(() -> handle_follower_ftsearch(req, app, id, f))
+    @get "/api/v1/datasets/{id}/followers/{f}/postings" (req, id, f) -> _route(() -> handle_follower_postings(req, app, id, f))
+    @get "/api/v1/datasets/{id}/postings" (req, id) -> _route(() -> handle_postings(req, app, id))
+    @get "/api/v1/datasets/{id}/group" (req, id) -> _route(() -> handle_get_group(req, app, id))
     # The plugins of this process (CHANGELOG.md §5.13): the configuration of the server, not data.
-    @get "/api/v1/plugins" req -> _guard(() -> handle_list_plugins(req, app), req, app, :read, "*")
+    @get "/api/v1/plugins" req -> _route(() -> handle_list_plugins(req, app))
 
     println("Starting SimilaritySearchServer at http://$host:$port")
     serve(host=host, port=port, async=async, middleware=gzip ? [gzip_middleware(gzip_min_bytes)] : [])

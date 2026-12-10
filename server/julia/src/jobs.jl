@@ -178,8 +178,8 @@ end
     cancel_job!(conn::Connection, job_id) -> nothing
 
 Cancels a job that has not started: a `queued` or `blocked` job ends as `failed`. A running or
-finished job raises [`StateConflict`](@ref); [`kill_job!`](@ref) stops a running one. Needs the
-`admin` permission, as the next three functions do.
+finished job raises [`StateConflict`](@ref); [`kill_job!`](@ref) stops a running one. A job has
+no owner: any caller of the server cancels, kills, blocks and resumes any job.
 """
 cancel_job!(conn::Connection, job_id::AbstractString) =
     (request(conn, "DELETE", "/api/v1/jobs/" * HTTP.escapeuri(job_id)); nothing)
@@ -280,8 +280,7 @@ end
 
 Creates the dataset `dataset` from the bundle at `bundle_dir`, a path on the server's file
 system that [`dump_project`](@ref) returned, with a `load` job. Then it asks the server to load
-the new dataset (`POST /api/v1/admin/datasets/{id}/reload`), which needs the `admin` permission,
-and returns its handle. A `dataset` that already exists makes the job fail.
+the new dataset (`POST /api/v1/admin/datasets/{id}/reload`), and returns its handle. A `dataset` that already exists makes the job fail.
 """
 function load_project(conn::Connection, bundle_dir::AbstractString, dataset::AbstractString; poll_interval::Real=1.0)
     id = submit_job(conn, "load"; dataset=String(dataset), bundle=String(bundle_dir))

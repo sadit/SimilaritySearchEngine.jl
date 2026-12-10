@@ -26,7 +26,7 @@ are described here.
 | `followers_api.jl` | the routes of followers, and the task of `serve` that processes the periodic followers |
 | `plugins.jl` | loading the plugins of `[plugins]`, and the wire names of their key sources and kinds of follower |
 | `jobs.jl`, `executors.jl` | the job spool: an atomic directory tree (`queued/`, `running/`, `completed/`, `failed/`) of `.job.toml` files, dispatched as independent Julia subprocesses |
-| `tokens.jl`, `telemetry.jl` | access tokens, and the `op_log` operation history |
+| `telemetry.jl` | the `op_log` operation history |
 | `compression.jl` | the compression of responses with gzip, and the result of a job sent in parts |
 | `interactive.jl` | guided invocation through `REPL.TerminalMenus` |
 | `apps/` | the three installable app entry points |
@@ -42,10 +42,16 @@ package. They are `SimilaritySearchEngine.Schema`, `.Persistence`, `.IndexEngine
 ## 2. How a dataset is held
 
 The server holds one `SimilaritySearchEngine.EmbeddedEngine` per dataset identifier, in
-`AppState.handles`. That handle contains the two parts of a project, its RocksDB metadata store
-and its search engine, which keeps them consistent across a restart. `reload_datasets!` opens
+`AppState.handles`. That handle contains the two parts of a project, the RocksDB store of its
+records and its search engine, which keeps them consistent across a restart. `reload_datasets!` opens
 every dataset under `<workdir>/datasets/` with `open_project`, and a reopened dataset preserves
-its index, its text profile, its staged items and its deletion marks.
+its index, its text profile and its deletion marks.
+
+**A text dataset keeps the index of its texts, and not the texts.** The application keeps the
+texts in its own storage, and it reads them with the `doc_id` of a result. The engine stores
+the items of a text dataset when it indexes them, and the server indexes the items of an
+`append` before it answers. So a text dataset of the server has no item that is appended and
+not indexed. Until version 0.3.0, on 2026-12-09, a text dataset also stored each text.
 
 There is no snapshot file. Earlier versions of this package wrote one JLD2 snapshot per dataset
 and read it on demand, because the engine did not store its own index. The engine stores it
@@ -76,15 +82,34 @@ Another name is refused with `400` and the kind `InvalidOption`. Until 2026-11-2
 also listed `jaccard`, and a dataset created with it failed with `500`. `storage` selects how a
 dense dataset stores its vectors (see "Storage of Dense Vectors").
 
-A text project is created with `FitFromCorpus`. Its vocabulary is fitted from the documents the
-dataset has received when `index!` is called for the first time. Sending a pre-computed text
-profile to the server is not available over HTTP.
+A text project is created with `FitFromCorpus`. Its vocabulary is fitted from the documents of
+the first `append`, or from the input of `build`. It is fitted once: to fit another vocabulary,
+create a dataset and append the texts again. Send enough documents in the first `append`,
+because a token that is not in them is out of the vocabulary afterwards. Sending a pre-computed
+text profile to the server is not available over HTTP.
 
 ## 4. REST API (base endpoints)
 
 Every response of this API is JSON. A response that succeeded carries `status`; one that
 failed carries `error` and `kind` (section 5). The bodies below are real responses, not
 sketches.
+
+**The server has no authentication.** Every route is open to whoever can reach the port of the
+server. See "Access" at the end of this section.
+
+**The server ignores no field of a request.** Since version 0.3.0, on 2026-12-09, a field of a
+request body that the route does not read answers `400` with the kind `InvalidOption`, and the
+message names the field and the fields that the route takes. A query parameter that a route
+does not read is refused in the same way, on the routes that read query parameters. A body that
+is not a JSON object is refused too. A route that reads no body, such as `/unload`, refuses a
+body with a field. The message of a field that version 0.3.0 removed says what replaces it.
+Before, the server did not read such a field and answered as if the request did not have it. A
+`GET` or a `DELETE` request has no body, and the server does not read one.
+
+```json
+POST /api/v1/datasets/ds/search   {"vector": [0.1, 0.2], "kk": 5}   [400]
+{"kind":"InvalidOption","error":"a search has no field 'kk'; it takes vector, k, filter, beamsearch_overrides"}
+```
 
 Two names identify an item, everywhere and with one meaning each: **`doc_id`** is the
 identifier the caller gave it, which may be absent, and **`_id`** is the integer the engine
@@ -114,12 +139,13 @@ is read through `GET /api/v1/datasets/{id}/log`.
 ### Datasets
 
 - `POST /api/v1/datasets` — creates one. Accepts `id`, `index_kind` (see section 3),
-  `distance`, `dimension`, an optional `meta_schema`, `edit_correction` for a text dataset,
-  `partition_by` for a text or dense dataset, `partition_graph_min` for a dense dataset
-  with `partition_by`, `storage` for a dense dataset, and `max_k`, the largest `k` of a search
-  (see "Size of a Response"). Answers `201`. The fields `join_group`,
-  `holds_metadata` and `key` were removed on 2026-11-10, and a request that contains one of
-  them answers `400` (see "Searching Several Text Fields").
+  `distance`, `dimension`, `edit_correction` for a text dataset, `storage` for a dense dataset,
+  and `max_k`, the largest `k` of a search (see "Size of a Response"). Answers `201`. The fields
+  `join_group`, `holds_metadata` and `key` were removed on 2026-11-10, and a request that
+  contains one of them answers `400` (see "Searching Several Text Fields"). The fields
+  `meta_schema`, `partition_by` and `partition_graph_min` were removed in version 0.3.0, on
+  2026-12-09, and a request that contains one of them answers `400` with the kind
+  `InvalidOption`.
 - `GET /api/v1/datasets?offset=&limit=` — every dataset on disk, loaded or not.
 - `GET /api/v1/datasets/{id}` — one of them. A dataset with followers also has `followers`,
   the status of each one (see "Followers").
@@ -142,35 +168,22 @@ GET /api/v1/datasets/{id}
  "created_at":"2026-09-14T19:41:57.059", "loaded":true,
  "doc_count":5, "tombstone_count":0, "tombstone_ratio":0,
  "edit_correction":false, "max_k":100,
- "meta_schema":[{"name":"year","type":"int64"}], "partition_by":null,
  "beamsearch_baseline":{"bsize":4,"delta":1,"maxvisits":1000000},
  "storage":{"kind":"float32"}, "encoder":null}
 ```
 
 `GET /api/v1/datasets` wraps a list of those objects: `{"status":"ok", "datasets":[...],
 "total":2, "offset":0, "limit":2}`. `doc_count`, `tombstone_count`, `tombstone_ratio`,
-`meta_schema`, `partition_by`, `partition_graph_min`, `beamsearch_baseline`, `storage` and
-`encoder` are reported for a dataset that is open;
-`beamsearch_baseline` is `null` for one that is not backed by a graph, `meta_schema` is
-`null` for one that declares nothing, and `storage` and `encoder` are `null` for one that is
-not dense. `encoder` is `null` for a dense dataset of `Float32` vectors.
+`beamsearch_baseline`, `storage` and `encoder` are reported for a dataset that is open.
+`beamsearch_baseline` is `null` for one that is not backed by a graph. `storage` and `encoder`
+are `null` for one that is not dense. `encoder` is `null` for a dense dataset of `Float32`
+vectors.
 
-`meta_schema` declares which fields of an item's metadata the dataset expects and what each
-one holds:
-
-```json
-{"id": "papers", "index_kind": "bm25_invfile",
- "meta_schema": [{"name": "year", "type": "int64"},
-                 {"name": "published", "type": "timestamp"}]}
-```
-
-The types are `string`, `int64`, `float64`, `bool` and `timestamp`. An append is refused with
-`400` when a declared field carries another type. Declaring is additive: a field that is not
-declared is stored as it arrives, and a dataset that declares nothing behaves as before. The
-declared fields are not indexed; what the declaration changes is that a filter compares in
-the declared type, so a `timestamp` is compared as an instant rather than as the text that
-stores it. The engine holds the declaration inside the project, which is why it survives a
-restart and travels with `dump`.
+A dataset declares no fields of its items, and it has no partitions of its own. An item is a
+row of an index: its `_id`, its `doc_id`, its `keywords`, and what is indexed (see "Search and
+indexing"). The application keeps the other fields of a document in its own storage, and it
+reads them with the `doc_id` of a result. A partition is a follower of the dataset (see
+"Followers").
 
 `edit_correction` applies to a text dataset (`bm25_invfile` or `invfile`). When it is `true`,
 `ftsearch` corrects a query token that is absent from the vocabulary to the only vocabulary
@@ -193,48 +206,6 @@ The value is stored in `descriptor.json`, next to the project, and it travels wi
 The command line has the same option for a batch of queries:
 `similarity-search searchbatch --edit-correction`. It does not read `descriptor.json`: the
 flag decides it for that run. On a dataset without text the command exits with code 2.
-
-`partition_by` names a metadata field of a text dataset as its partition field. Each value of
-that field is a partition. A text search can then name one partition, and it evaluates only
-the items of that partition. Each result has the score that the search over the whole dataset
-gives it. The value of the field in an item is a non-empty string or a list of them. An item
-whose value is anything else is refused with `400` and the kind `PayloadMismatch`, and no item
-of that request is stored. The engine stores the field inside the project, so it is not in
-`descriptor.json`, and `dump`, `load` and `rebuild` keep it. `partition_by` on a sparse
-dataset is refused with `400`.
-
-On a dense dataset, a search can name one partition too (since 2026-11-18). A partition shares
-the vectors of the dataset and copies none.
-
-- A partition with fewer than `partition_graph_min` indexed members is searched with an exact
-  scan of its members. The default is 4,096.
-- A larger partition of a `searchgraph` dataset has its own graph, which each append builds or
-  extends. Its results are approximate, as those of the dataset's own graph.
-- Every partition of an exact dataset (`exhaustive_search`, `parallel_exhaustive_search`) is
-  scanned.
-
-`partition_graph_min` is stored inside the project. It is refused with `400` on a dataset that
-is not dense, without `partition_by`, or when it is not an integer.
-
-- `GET /api/v1/datasets/{id}/partitions` — the partition field and the partitions, sorted by
-  name, each with the number of items appended to it and `graph`, whether it has its own
-  graph. Deleted items and items not indexed yet are counted. `graph` is `false` for every
-  partition of a text dataset, and `partition_graph_min` is `null` for one. A dataset without
-  a partition field answers `400`.
-
-```json
-{"status":"ok","id":"ds","partition_by":"repo","partition_graph_min":150,
- "partitions":[{"name":"otro","items":200,"graph":true},
-               {"name":"tres","items":100,"graph":false}]}
-```
-
-The command line has `similarity-search build --partition-by <field>`,
-`similarity-search build --partition-graph-min <n>` for a dense dataset, and
-`similarity-search searchbatch --partition <name>`.
-
-A partition follower (see "Followers") divides the items in the same way, outside the project.
-A dataset can have several, and `migrate-partitions` moves the partitions of `partition_by` to
-one.
 
 ### Storage of Dense Vectors
 
@@ -383,23 +354,20 @@ or for a sketched dataset without `rerank`.
 ### Search and indexing
 
 - `POST /api/v1/datasets/{id}/append` — inserts items. A dense item contains `vector`, a text
-  item contains `text`, and a sparse item contains `indices` and `values`. The fields
-  `doc_id`, `keywords` and `refs`, and any other field, become the metadata of the item.
+  item contains `text`, and a sparse item contains `indices`, `values` and `dimension`. Every
+  item can also contain `doc_id` and `keywords`, a list of strings. An item with another field
+  is refused, and no item of that request is stored (see "Items" below).
 - `POST /api/v1/datasets/{id}/search` — dense and sparse search, with `vector`, `k`, and
-  optional `filter`, `beamsearch_overrides`, and `partition` for a dense dataset with a partition
-  field. `k` is 10 when it is absent, and at most `max_k` of the dataset (see "Size of a
-  Response"). `filter` applies to the results of the partition. A partition name the dataset does
-  not hold answers `404` with the kind `UnknownPartition`. `partition` on a dataset without a
-  partition field, or together with `beamsearch_overrides`, answers `400`: the overrides
-  apply to the graph of the whole dataset.
-- `POST /api/v1/datasets/{id}/ftsearch` — text search. Accepts `text`, `k`, an optional
-  `filter` in the format of `search`, and `partition` for a dataset with a partition field.
-  `text` must be a string. A filtered text search reads the same bounded number of candidates
-  as a filtered `search`. A partition name the dataset does not hold answers
-  `404` with the kind `UnknownPartition`, and the message lists the closest names. `partition`
-  on a dataset without a partition field answers `400`.
-- `POST /api/v1/datasets/{id}/fetch` and `GET /api/v1/datasets/{id}/exists?ids=` — records by
-  identifier, and whether an identifier exists.
+  optional `filter` and `beamsearch_overrides`. `k` is 10 when it is absent, and at most
+  `max_k` of the dataset (see "Size of a Response").
+- `POST /api/v1/datasets/{id}/ftsearch` — text search. Accepts `text`, `k`, and an optional
+  `filter` in the format of `search`. `text` must be a string. A filtered text search reads the
+  same bounded number of candidates as a filtered `search`.
+- `POST /api/v1/datasets/{id}/fetch` — the items with the given `ids`. An id is a `doc_id` or
+  an `_id`. Each result has `_id`, `doc_id`, `keywords` and the vector that was indexed, under
+  the field names of `append`. A result of a text dataset has no `text`. An id that matches no
+  item has no result, and a `doc_id` that several items have gives one result per item.
+- `GET /api/v1/datasets/{id}/exists?ids=` — whether each identifier exists.
 - `POST /api/v1/datasets/{id}/delete` — logical deletion. Takes `_id`, the integer a search
   or a fetch reported.
 - `POST /api/v1/datasets/{id}/calibrate` — recall calibration for a graph-backed project.
@@ -407,10 +375,6 @@ or for a sketched dataset without `rerank`.
   `tradeoff` and `transition` (see the `calibrate!` section of the getting-started tutorial).
   The response reports the configuration as `baseline` and the recall it reaches as
   `calibration`, measured on queries that took no part in the tuning, with a 95% interval.
-  `partition` calibrates the graph of one partition of a dense dataset instead. Its levels are
-  stored apart, the response carries `partition`, and `beamsearch_baseline` of the dataset
-  does not change. A partition without its own graph answers `400` with the kind
-  `InvalidOption`, because an exact scan has nothing to calibrate.
 - `POST /api/v1/search/hybrid` — reciprocal rank fusion over two datasets.
 
 ```json
@@ -427,10 +391,10 @@ POST .../search  and  POST .../ftsearch
  "results":[{"doc_id":"d1","_id":1,"distance":0},
             {"doc_id":"d2","_id":2,"distance":1}]}
 
-POST .../fetch
+POST .../fetch   {"ids": ["d1"]}
 {"status":"fetched","id":"ds",
- "results":[{"doc_id":"d1","_id":1,"keywords":["k1"],"refs":[],
-             "schema_version":1,"year":2021}]}
+ "results":[{"doc_id":"d1","_id":1,"keywords":["lang=es","year=2021"],
+             "vector":[0.1,0.2,0.3]}]}
 
 GET .../exists?ids=d1,nope
 {"status":"ok","id":"ds",
@@ -441,12 +405,97 @@ POST /api/v1/search/hybrid
 {"status":"searched","results":[{"doc_id":"d1","_id":1,"score":0.0327}]}
 ```
 
-A `fetch` result merges the item's metadata into the record, which is why `year` sits beside
-`keywords` above. In `exists`, `id` is the string that was asked about, which may be either
-identifier; `doc_id` and `_id` are what it resolved to, and are `null` when nothing did. A `search` over a text dataset reports a BM25 score with its sign inverted,
+A `fetch` result of a sparse dataset has `indices`, `values` and `dimension` in place of
+`vector`. A dataset that does not keep what it indexed has none of them, and its results have
+`_id`, `doc_id` and `keywords` only. A text dataset is one: it keeps the index of a text and not
+the text, and the application reads its texts with the `doc_id`. A quantized or sketched
+dataset without `keep_vectors` is another (see "Storage of Dense Vectors"). In `exists`, `id` is the string that was asked about, which may be either
+identifier. `doc_id` and `_id` are what it resolved to, and are `null` when nothing did. When
+several items have the `doc_id`, they are those of the first item, and `deleted` is `true` only
+when every one of the items is deleted. A `search` over a text dataset reports a BM25 score with its sign inverted,
 under the name `distance`, which is the convention of the library: a smaller value is a closer
 match. A filtered search that could not fill `k` adds `"insufficient_results":true`, since it
 reads a bounded number of candidates before applying the filter.
+
+#### Items
+
+An item is a row of an index. It has what is indexed, a `doc_id` and `keywords`:
+
+```json
+{"doc_id": "d1", "keywords": ["lang=es", "year=2021", "review"], "vector": [0.1, 0.2, 0.3]}
+{"doc_id": "d2", "keywords": ["lang=es"], "text": "el gato duerme sobre el tejado"}
+```
+
+The server indexes the `text` of a text item and does not store it. The application keeps the
+text, and it reads the text with the `doc_id` of a result.
+
+- `doc_id` is the identifier of the application. It can be absent, and two items can have the
+  same one.
+- `keywords` are strings that the application chooses. The server stores and returns them. A
+  filter reads them, and a follower indexes them. A keyword of the form `field=value` gives a
+  value of a field: the key source `keyword_field:<field>` of a follower reads it (see
+  "Followers").
+
+An item has no other field, and the server ignores none. An item has `doc_id`, `keywords` and
+the payload fields of the kind of its dataset:
+
+| kind of dataset | payload fields |
+| :--- | :--- |
+| dense | `vector` |
+| text | `text` |
+| sparse | `indices`, `values`, `dimension` |
+
+- An item with another field answers `400` with the kind `InvalidOption`. The message names the
+  field. No item of that request is stored.
+- A payload field of another kind of dataset is another field: `text` in an item of a dense
+  dataset, or `vector` in an item of a text dataset, is refused. The message says what the
+  dataset indexes. So a file of records that have a `text` and a `vector` is not the input of a
+  dataset: the application writes one file of items for the text dataset and one for the dense
+  dataset. Until version 0.3.0, the server did not read such a field and stored the item.
+- An item without what its dataset indexes is refused in the same way: an item without `vector`
+  in a dense dataset, without `text` in a text dataset, or without `indices` and `values` in a
+  sparse dataset. Before version 0.3.0 the server skipped such an item.
+- `_id` is not a field of an item: the engine assigns it. To append an item of a `fetch` to
+  another dataset, remove its `_id`.
+
+```json
+POST .../append   {"items": [{"doc_id": "d1", "vector": [0.1, 0.2], "year": 2021}]}   [400]
+{"kind":"InvalidOption","error":"an item has no field 'year'; an item of a dense dataset takes doc_id, keywords, vector. Put in 'keywords' the values that a filter or a partition needs, as \"year=value\", and keep the other fields of a document in the storage of the application"}
+
+POST .../append   {"items": [{"doc_id": "d1", "vector": [0.1, 0.2], "text": "el gato"}]}   [400]
+{"kind":"InvalidOption","error":"an item of a dense dataset has no field 'text': this dataset indexes dense vectors ('vector') and does not read 'text'. An item takes doc_id, keywords, vector. Send 'text' to a dataset that indexes it"}
+```
+
+Until version 0.3.0, on 2026-12-09, an item had `meta`, an object with any fields, and `refs`,
+and every field of an item that the server did not know was stored in `meta`. Now the
+application keeps the fields of a document in its own storage. It puts in `keywords` the values
+that a filter or a partition needs. For `meta`, `refs`, `ref` and `schema_version`, the message
+of the `400` says what replaces the field. `similarity-search build --input` reads one item per
+line with the same rules: a line that it refuses stops the command with exit code 2 and the
+number of the line, and no dataset is created.
+
+#### Filters
+
+`filter` is an object from a field of an item to a condition. An item is a result when it
+satisfies every condition. The fields are `_id`, `doc_id` and `keywords`:
+
+```json
+{"filter": {"keywords": "lang=es"}}
+{"filter": {"keywords": ["lang=es", "review"]}}
+{"filter": {"keywords": {"any": ["year=2020", "year=2021"]}, "_id": {"gt": 1000}}}
+{"filter": {"doc_id": {"in": ["d1", "d7"]}}}
+```
+
+| field | condition |
+| :--- | :--- |
+| `_id`, `doc_id` | a value, which the field must equal, or an object with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in` and `nin`. An item without `doc_id` fails a condition on it |
+| `keywords` | a string: the item has that keyword. A list: the item has every keyword of the list. An object with `all` and `any`: the item has every keyword of `all`, and at least one of `any` |
+
+A condition on another field answers `400` with the kind `InvalidOption`. So does a comparison
+that the table does not list, and a value of another type: `_id` is compared with integers, and
+`doc_id` with strings. Until version 0.3.0 a filter compared the fields of `meta`. The server applies the filter to a bounded number of
+candidates, `max(5k, k + 20)`, in the order of the search. The response has
+`"insufficient_results":true` when fewer than `k` of them satisfy it.
 
 An operation on one dataset is addressed under that dataset. The two queries that read more
 than one are under `/api/v1/search/`, which is the only place where a route is not about a
@@ -508,13 +557,22 @@ created and deleted without a change to the items of the leader. There are two k
   items by a set of keys, and it returns the posting list of one key: the `_id`s of the items
   that hold it. The leader can be a dataset of any kind.
 
-The **source** of a follower says where the keys of an item come from: `keywords`, `refs`,
-`doc_id`, or `meta:<field>`, a field of the metadata of the item. A key is a non-empty string.
-A follower cannot process an item whose source holds another value, such as a number. When the
-follower is created, the request answers `400` with the kind `PayloadMismatch`, and the
-follower is not created. When such an item arrives after the follower exists, the leader
-stores it, and the follower stays at the item before it. The `append` answers `200`, and the
-status of the follower has the error. `POST .../followers/{name}/sync` answers the error. The
+The **source** of a follower says where the keys of an item come from:
+
+- `keywords`: each keyword of the item is a key.
+- `keyword_field:<field>`: the keys are the values `v` of the keywords `<field>=v`. With
+  `keyword_field:lang`, an item with the keywords `lang=es` and `topic=law` has the key `es`. An
+  item with two keywords of the field has two keys, and an item without one has no key. The
+  name of the field is not empty and has no `=`.
+- `doc_id`: the `doc_id` of the item is its key. An item without one has no key.
+
+A key is a non-empty string. A disjoint partition follower cannot process an item with several
+keys. When the follower is created over such an item, the request answers `400` with the kind
+`PayloadMismatch`, and the follower is not created. When such an item arrives after the follower
+exists, the leader stores it, and the follower stays at the item before it. The `append` answers
+`200`, and the status of the follower has the error. `POST .../followers/{name}/sync` answers
+the error. Until version 0.3.0, on 2026-12-09, the sources were `keywords`, `refs`, `doc_id` and
+`meta:<field>`. A request with `refs` or `meta:<field>` answers `400`. The
 [architecture page](../architecture.qmd#leader-and-follower-datasets) describes how the engine
 stores and processes followers.
 
@@ -522,7 +580,7 @@ stores and processes followers.
 the leader before it answers:
 
 ```json
-{"name": "by_section", "kind": "partition", "source": "meta:section",
+{"name": "by_section", "kind": "partition", "source": "keyword_field:section",
  "disjoint": true, "policy": "on_index"}
 ```
 
@@ -530,13 +588,14 @@ the leader before it answers:
 | :--- | :--- |
 | `name` | letters, digits, `_` and `-`, at most 128 characters |
 | `kind` | `partition` or `keyword` |
-| `source` | `keywords`, `refs`, `doc_id`, or `meta:<field>` |
-| `disjoint` | a partition follower only. `true` (the default): an item has at most one key, and an item with several keys raises `PayloadMismatch`, as a value that is not a string does. `false`: an item belongs to the partition of each of its keys |
-| `graph_min` | a partition follower of a dense dataset only: the number of members from which a partition has its own graph, as `partition_graph_min` |
+| `source` | `keywords`, `doc_id`, or `keyword_field:<field>` |
+| `disjoint` | a partition follower only. `true` (the default): an item has at most one key, and an item with several keys raises `PayloadMismatch`. `false`: an item belongs to the partition of each of its keys |
 | `distance` | a keyword follower only: `jaccard` (the default), `dice`, `intersection` or `cosine_set` |
-| `policy` | `on_index` (the default), `on_write`, `manual`, or `{"periodic": {"seconds": 60, "items": 1000}}` |
+| `policy` | `on_index` (the default), `manual`, or `{"periodic": {"seconds": 60, "items": 1000}}` |
 
-A field or a value that the server does not know answers `400`. A follower accepts no direct
+A field or a value that the server does not know answers `400`. This includes `graph_min` and
+the policy `on_write`, which version 0.3.0 removed: a partition has no graph, and `on_write` was
+another name of `on_index`. A follower accepts no direct
 write: `append` and `delete` go to the leader. A deleted item stays in the structures of a
 follower, and the server removes it from each result, as it does for the leader.
 
@@ -547,14 +606,8 @@ answers with the items it has processed. The policy says when it processes the n
 | policy | when |
 | :--- | :--- |
 | `on_index` | inside each `append`, after the leader indexes the new items. The response of `append` comes after the follower is processed |
-| `on_write` | another name of `on_index` since 2026-11-23 |
 | `manual` | only at `POST .../followers/{name}/sync` |
 | `periodic` | inside an `append` that leaves the follower `items` or more items behind its leader. In a task of `serve`, when `seconds` have passed since its last processing, or when its lag reaches `items`. The task checks every `[followers] check_seconds` seconds (section 6) |
-
-Before 2026-11-23, `on_write` processed the new items after the leader stored them and before
-it indexed them. A follower processes indexed items only, so a follower of a `searchgraph` or a
-text dataset processed them at the next `append`. A follower created with `on_write` keeps the
-name, and it processes the items as `on_index`.
 
 A follower that fails during an `append` does not undo the write of the leader, and it does not
 change the response of the `append`. The `append` answers `200` with the number of items it
@@ -564,38 +617,46 @@ error of the follower, and a client that sent the request again stored the items
 
 The routes of a follower are under its leader. `{f}` is the name of a follower, or
 `name=value` for one partition, with a character that a path segment does not allow encoded
-with `%`. The permission is the one of the leader:
+with `%`:
 
-| route | permission | what it does |
-| :--- | :--- | :--- |
-| `POST /datasets/{id}/followers` | admin | creates a follower; `201` with its status |
-| `GET /datasets/{id}/followers` | read | the status of every follower |
-| `GET /datasets/{id}/followers/{f}` | read | the status of one follower |
-| `DELETE /datasets/{id}/followers/{f}` | admin | deletes a follower |
-| `POST /datasets/{id}/followers/{f}/sync` | write | processes the new items now |
-| `POST /datasets/{id}/followers/{f}/rebuild` | admin | builds the follower again from every indexed item |
-| `GET /datasets/{id}/followers/{f}/partitions` | read | the partitions of a partition follower |
-| `POST /datasets/{id}/followers/{f}=value/search` | read | `search` in one partition of a dense dataset: `vector`, `k`, `filter`, `minrecall` |
-| `POST /datasets/{id}/followers/{f}=value/ftsearch` | read | `ftsearch` in one partition of a text dataset: `text`, `k`, `filter` |
-| `POST /datasets/{id}/followers/{f}=value/calibrate` | write | calibrates the graph of one partition: `minrecall`, `numqueries`, `ksearch` |
-| `POST /datasets/{id}/followers/{f}/search` | read | a keyword follower: `keys`, `k`, `t`, `filter` |
-| `GET /datasets/{id}/followers/{f}/postings?key=&limit=` | read | the posting list of one key of a keyword follower |
-| `GET /datasets/{id}/postings?key=&limit=` | read | the posting list of a token of a text dataset, or of a dimension of a sparse dataset |
-| `POST /datasets/{id}/migrate-partitions` | admin | moves the partitions of `partition_by` to a partition follower: `name`, `disjoint` |
-| `GET /datasets/{id}/group` | read | the leader and the status of every follower |
+| route | what it does |
+| :--- | :--- |
+| `POST /datasets/{id}/followers` | creates a follower; `201` with its status |
+| `GET /datasets/{id}/followers` | the status of every follower |
+| `GET /datasets/{id}/followers/{f}` | the status of one follower |
+| `DELETE /datasets/{id}/followers/{f}` | deletes a follower |
+| `POST /datasets/{id}/followers/{f}/sync` | processes the new items now |
+| `POST /datasets/{id}/followers/{f}/rebuild` | builds the follower again from every indexed item |
+| `GET /datasets/{id}/followers/{f}/partitions` | the partitions of a partition follower |
+| `POST /datasets/{id}/followers/{f}=value/search` | `search` in one partition of a dense dataset: `vector`, `k`, `filter` |
+| `POST /datasets/{id}/followers/{f}=value/ftsearch` | `ftsearch` in one partition of a text dataset: `text`, `k`, `filter` |
+| `POST /datasets/{id}/followers/{f}/search` | a keyword follower: `keys`, `k`, `t`, `filter` |
+| `GET /datasets/{id}/followers/{f}/postings?key=&limit=` | the posting list of one key of a keyword follower |
+| `GET /datasets/{id}/postings?key=&limit=` | the posting list of a token of a text dataset, or of a dimension of a sparse dataset |
+| `GET /datasets/{id}/group` | the leader and the status of every follower |
 
 All routes are under `/api/v1`. The searches answer in the shape of the searches of a dataset.
+A partition of a dense dataset is searched with an exact scan of its members, which reads the
+vectors of the leader. A partition has no graph, so its results are exact, and the time of a
+search grows with the number of members. A dataset that needs a graph over a group of items
+keeps that group in a dataset of its own. A search of the whole dataset with a `filter` on a
+keyword uses the graph of the dataset and reads a bounded number of candidates.
 `t` is the number of keys of the query that an item must hold to be a candidate; the default is
 `1`. A posting list holds the `_id`s in ascending order, and `limit=n` returns the first `n`.
 A posting list of a frequent key in a large dataset can hold most of the items of the dataset,
 and it is sent in one response. There is no route that lists the keys of a keyword follower.
+
+The examples use the dataset `demo` of the [server tutorial](tutorial.qmd). It has three text
+items, with the keywords `gato`, `perro`, `section=casa`, `section=calle` and `year=2024`.
+`by_section` is a partition follower over `keyword_field:section`, and `kw` is a keyword
+follower over `keywords`.
 
 ```json
 POST /api/v1/datasets/demo/followers  [201]
 {"status":"created","name":"demo/kw","leader":"demo","kind":"KeywordFollower",
  "source":"Keywords()","policy":"OnIndex()","plugin":null,"position":3,
  "leader_indexed":3,"lag":0,"synchronized":true,"stale":false,"missing":false,"open":true,
- "stats":{"keys":2,"postings":4,"items_without_keys":0,"shortest":2,"median":2,"longest":2}}
+ "stats":{"keys":5,"postings":8,"items_without_keys":0,"shortest":1,"median":2,"longest":2}}
 
 POST .../followers/by_section=calle/ftsearch   {"text": "gato", "k": 5}
 {"status":"searched","id":"demo","insufficient_results":true,
@@ -603,26 +664,26 @@ POST .../followers/by_section=calle/ftsearch   {"text": "gato", "k": 5}
 
 POST .../followers/kw/search   {"keys": ["gato", "perro"], "k": 5}
 {"status":"searched","id":"demo","insufficient_results":true,
- "results":[{"doc_id":"d3","_id":3,"distance":0.0},{"doc_id":"d1","_id":1,"distance":0.5},
-            {"doc_id":"d2","_id":2,"distance":0.5}]}
+ "results":[{"doc_id":"d3","_id":3,"distance":0.33333334},{"doc_id":"d1","_id":1,"distance":0.6666667},
+            {"doc_id":"d2","_id":2,"distance":0.75}]}
 
 GET .../followers/kw/postings?key=gato   {"id":"demo","follower":"kw","key":"gato","ids":[1,3]}
 GET .../postings?key=calle&limit=10      {"id":"demo","key":"calle","ids":[2,3]}
 
 GET .../followers/by_section/partitions
 {"id":"demo","follower":"by_section",
- "partitions":[{"name":"calle","items":2,"graph":false},{"name":"casa","items":1,"graph":false}]}
+ "partitions":[{"name":"calle","items":2},{"name":"casa","items":1}]}
 
 POST .../followers/m/sync
 {"status":"synchronized","processed":1,"name":"demo/m","position":4,"lag":0, ...}
 ```
 
 A status has the fields of the engine's `FollowerStatus`. `kind`, `source` and `policy` are
-the text of the engine, such as `PartitionFollower`, `MetaValue("section")` and
+the text of the engine, such as `PartitionFollower`, `KeywordField("section")` and
 `Periodic(seconds=60.0, items=nothing)`. `stale` is `true` when the leader was rebuilt after
 the follower processed its items. `missing` is `true` when the leader lists the follower and its
 directory does not exist. `stats` holds the statistics of the kind: for a partition follower,
-`partitions`, `memberships`, `smallest`, `median`, `largest` and `graphs`. A follower whose
+`partitions`, `memberships`, `smallest`, `median` and `largest`. A follower whose
 last processing failed, or that `serve` could not open, has `error`, the message of its last
 failure.
 `GET /api/v1/datasets/{id}` has `followers`, the status of each follower.
@@ -642,47 +703,59 @@ The errors of a follower have kinds of their own:
 | `StaleFollower` | 409 | the leader was rebuilt after the follower processed its items; `rebuild` of the follower builds it again |
 | `HasFollowers` | 409 | a leader with followers cannot be deleted |
 
-A partition follower is an alternative to `partition_by`. The partitions of `partition_by` are
-in the project of the dataset, and an item has one partition per value. A partition follower is
-outside the project, a dataset can have several, and a non-disjoint one puts an item in each
-partition it names. `POST /api/v1/datasets/{id}/migrate-partitions` moves the partitions of
-`partition_by` to a partition follower over `meta:<field>`, with the same `partition_graph_min`.
-`disjoint` has no default. After the migration the dataset has no partition field, and a search
-with `partition` answers `400` with a message that names the followers.
+Until version 0.3.0, on 2026-12-09, a dataset could also have partitions of its own, declared
+with `partition_by` and searched with the field `partition` of a search. They were removed, with
+`GET /api/v1/datasets/{id}/partitions`, `POST /api/v1/datasets/{id}/migrate-partitions`, the
+calibration of a partition, and `minrecall` in the search of a partition. A search or a
+calibration with `partition`, and a search of a partition with `minrecall`, answer `400` with
+the kind `InvalidOption`. To have the partitions of a field, put its value in the keywords of
+each item, as `section=calle`, and create a partition follower with the source
+`keyword_field:section`.
 
 The command line `similarity-search` has the same operations on a working directory:
 
 ```bash
 similarity-search follower-create --dataset demo --name kw --kind keyword --source keywords
 similarity-search follower-create --dataset demo --name by_section --kind partition \
-      --source meta:section [--non-disjoint] [--graph-min N] [--policy manual]
+      --source keyword_field:section [--non-disjoint] [--policy manual]
 similarity-search follower-list --dataset demo
 similarity-search follower-sync --dataset demo --name kw
 similarity-search follower-rebuild --dataset demo --name kw
 similarity-search follower-delete --dataset demo --name kw
-similarity-search migrate-partitions --dataset vec --name group --disjoint true
 similarity-search postings --dataset demo --follower kw --key gato [--limit N]
 similarity-search searchbatch --dataset demo --queries q.jsonl --output out.jsonl --follower by_section=calle
 ```
 
 `searchbatch --follower name=value` searches one partition. `searchbatch --follower name` of a
-keyword follower reads `keys`, and optionally `t`, from each query line. `describe` lists the
+keyword follower reads `keys`, and optionally `t`, from each query line. A line of a queries
+file has the query of its target and no other field: `{"vector": [...]}` for a dense dataset,
+`{"text": "..."}` for a text dataset, and `{"keys": [...], "t": 1}` for a keyword follower. A
+line with another field, or without its query, stops `searchbatch` with exit code 2 and the
+number of the line. The queries file of `hsp` has `{"vector": [...]}` lines. A file of items is
+not a queries file, because its lines have `doc_id` and `keywords`. `describe` lists the
 followers. `follower-list`, `postings`, `describe` and `searchbatch` open the dataset read-only,
 so they run while a server holds it. The other commands write the dataset: when another process
 holds it, such as a running server, they exit with code 5 and say to use
 `similarity-search-ctl`. `similarity-search-ctl` has `followers` (the group view),
-`follower-create`, `follower-sync`, `follower-rebuild`, `follower-delete` and
-`migrate-partitions`, with the same arguments, and calls the routes above.
+`follower-create`, `follower-sync`, `follower-rebuild` and `follower-delete`, with the same
+arguments, and calls the routes above.
 
-`rebuild` creates a new project, so the `_id`s of the items can change. It attaches the
-followers to the new project and prints the state of each one. A follower of the new project is
-stale until it is rebuilt, and `--rebuild-followers` rebuilds every one in the same command:
+`similarity-search rebuild --dataset <id>` creates a dense or a sparse dataset again from its
+items that are not deleted. It reads their vectors from the project, so the deleted items are
+not in the new project, and the `_id`s of the items can change. It attaches the followers to
+the new project and prints the state of each one. A follower of the new project is stale until
+it is rebuilt, and `--rebuild-followers` rebuilds every one in the same command:
 
 ```text
-Rebuild completed for 'demo': 4 item(s) reindexed into ./workdir/datasets/demo
-  follower demo/by_section: stale; build it again with similarity-search follower-rebuild --dataset demo --name by_section
-  follower demo/kw: stale; build it again with similarity-search follower-rebuild --dataset demo --name kw
+Rebuild completed for 'vec': 99 item(s) reindexed into ./workdir/datasets/vec
+  follower vec/by_group: stale; build it again with similarity-search follower-rebuild --dataset vec --name by_group
+  follower vec/ids: stale; build it again with similarity-search follower-rebuild --dataset vec --name ids
 ```
+
+`rebuild` of a text dataset is refused with exit code 2: it is an unsupported operation. A
+text dataset keeps no text, so `rebuild` has no texts to index again. Create the dataset again
+with `build`, from the texts that the application keeps. Until version 0.3.0, `rebuild` of a
+text dataset read the stored texts and fitted a new vocabulary.
 
 `dump` copies the followers to `followers/` of the bundle, and `manifest.json` lists them. It
 copies them before the project. A server can append items during a `dump`, and this order
@@ -731,14 +804,14 @@ module Decades
 using SimilaritySearchEngine
 const SSE = SimilaritySearchEngine
 
-"The decade of an integer field of `meta`: 1987 is 1980s."
+"The decade of an integer value of a keyword field: `year=1987` gives the key `1980s`."
 struct Decade <: SSE.KeySource
     field::String
 end
 
 function SSE.keys_of(s::Decade, item::SSE.StoredItem)
-    year = get(item.meta, s.field, nothing)
-    year isa Integer ? string(10 * fld(year, 10), "s") : nothing
+    years = (tryparse(Int, v) for v in SSE.keys_of(SSE.KeywordField(s.field), item))
+    String[string(10 * fld(y, 10), "s") for y in years if y !== nothing]
 end
 
 # Optional: the settings of [plugins.Decades.settings].
@@ -752,7 +825,9 @@ end
 ```
 
 A key source is a subtype of `KeySource` with a method of `keys_of`, which returns `nothing`, a
-string or a list of strings for one item. A kind of follower is a subtype of `FollowerSpec` that
+string or a list of strings for one item. The item is a `StoredItem`, with `_id`, `doc_id`,
+`keywords` and `payload`. `payload` is `nothing` unless the module defines
+`SSE.needs_payload(::Decade) = true`. A kind of follower is a subtype of `FollowerSpec` that
 implements the functions of the engine listed in the docstring of `FollowerSpec`. The
 [architecture page](../architecture.qmd#leader-and-follower-datasets) describes both. The same
 module works in an application that uses the engine alone: it registers the module with
@@ -769,10 +844,10 @@ object with `name` and the options:
  "source": "keywords"}
 ```
 
-A source that starts with `meta:` is the engine's, even when the name of its field has a dot.
-A key source of a plugin works with the kinds of the engine, and `disjoint`, `graph_min`,
-`distance` and `policy` keep their meaning. A kind of a plugin takes the options in the object
-`kind`, and a request that adds `disjoint`, `graph_min` or `distance` to it answers `400`.
+A source that starts with `keyword_field:` is the engine's, even when the name of its field has
+a dot. A key source of a plugin works with the kinds of the engine, and `disjoint`, `distance`
+and `policy` keep their meaning. A kind of a plugin takes the options in the object `kind`, and
+a request that adds `disjoint` or `distance` to it answers `400`.
 
 | case | status | kind |
 | :--- | ---: | :--- |
@@ -787,8 +862,8 @@ of the engine, which do not know a kind of a plugin, so they answer `400` with t
 follower: its status has `open` false and the error, a search answers `404` with
 `PluginNotLoaded`, and the leader stays available.
 
-- `GET /api/v1/plugins` — the plugins of this process, with the permission `read` over `*`. It
-  lists the configuration of the server, not data.
+- `GET /api/v1/plugins` — the plugins of this process. It lists the configuration of the
+  server, not data.
 
 ```json
 GET /api/v1/plugins
@@ -818,7 +893,7 @@ A record can have several text fields, for example a title and an abstract. Each
 
 - Append each record to every field dataset with the same `doc_id`. Each search result carries that `doc_id`.
 - The client keeps the map from field name to dataset id. The server does not keep it.
-- The other metadata of the record can be stored in one of the datasets. A `fetch` to that dataset with the `doc_id`s of the results returns it.
+- The application keeps the texts and the other fields of the record in its own storage, and reads them with the `doc_id` of a result. A field dataset keeps the index of its texts, and not the texts. A `fetch` to a field dataset with the `doc_id`s of the results returns the `_id` and the `keywords` of the items of that field.
 
 The Python client sends one `ftsearch` per field and returns the results by field name:
 
@@ -830,19 +905,19 @@ fields = {"title": "papers_title", "abstract": "papers_abstract"}
 client = SimilaritySearchClient("http://127.0.0.1:8080")
 hits = ftsearch_fields(client, fields, "redes neuronales", k=5)
 # {"title": [{"doc_id": ..., "_id": ..., "distance": ...}, ...], "abstract": [...]}
-meta = client.fetch("papers_title", [r["doc_id"] for r in hits["abstract"]])
+doc_ids = [r["doc_id"] for r in hits["abstract"]]   # read the records of the application with them
 
 async with AsyncSimilaritySearchClient("http://127.0.0.1:8080") as aclient:
     hits = await ftsearch_fields_async(aclient, fields, "redes neuronales", k=5)
 ```
 
-`ftsearch_fields` sends the requests one after the other. `ftsearch_fields_async` sends them at the same time, so it takes the time of the slowest request.
+`ftsearch_fields` sends the requests one after the other. `ftsearch_fields_async` sends them at the same time, so it takes the time of the slowest request. Both take `filter`, which is sent to every dataset, and `follower`, one partition as `name=value`. With `follower`, the search runs in that partition of every dataset, so every field dataset needs a partition follower with that name. Until version 0.3.0 they took `partition`.
 
 Until 2026-11-10 the server grouped field datasets with the fields `join_group`, `key` and `holds_metadata`, and searched the group with `POST /api/v1/search/group`. That route and `GET /api/v1/datasets/{id}/join_group` were removed. A descriptor written before the removal loses the three fields when it is read, and `load` ignores them in a bundle.
 
 ### Vocabulary
 
-- `GET /api/v1/datasets/{id}/vocab?scan=&sample=` — what a text dataset's vocabulary covers.
+- `GET /api/v1/datasets/{id}/vocab` — what the vocabulary of a text dataset covers.
 
 ```json
 {"id":"txt", "vocsize":3, "trainsize":3, "numtokens":9, "avgdoclen":3,
@@ -850,23 +925,17 @@ Until 2026-11-10 the server grouped field datasets with the fields `join_group`,
  "queries":1, "query_tokens":1, "query_oov_tokens":0, "query_oov_rate":0}
 ```
 
-With `scan=true`, six more fields:
+A vocabulary is fitted once and does not grow. `query_oov_rate` is the fraction of the tokens
+of the queries that the vocabulary does not have. A high rate says that the words that are
+asked for are missing from the vocabulary. A new vocabulary has them only if the documents have
+them. To fit a new vocabulary, create a dataset and append the texts again.
 
-```json
-{"live_tokens":9, "live_oov_tokens":0, "live_oov_rate":0,
- "live_documents_scanned":3, "live_documents_total":3, "live_sampled":false}
-```
-
-A vocabulary is fitted once and does not grow. The rate over the queries says the words being
-asked for are missing, and the rate over the documents says the words the dataset already
-holds are missing; the second is what `rebuild` corrects, by refitting the vocabulary over
-the documents the dataset has now.
-
-The query counters cost nothing and are always reported. The reading over the documents is
-asked for with `scan=true`, and it is bounded: at most `sample` documents are read, spread
-evenly over the dataset, and `live_sampled` says whether it read all of them. The default
-sample takes about a second whatever the dataset's size; `sample=0` reads every document,
-which on a large dataset takes minutes and is better asked for offline with `describe`.
+The server measures the queries, and it measures no documents: a text dataset keeps the index
+of its texts and not the texts. Until version 0.3.0, on 2026-12-09, `scan=true` and `sample=n`
+read the stored documents, and the report had six fields `live_*`. A request with `scan` or
+`sample` answers `400` with the kind `InvalidOption`. The engine measures the texts that an
+application gives to it, with `vocabulary_report(h; texts=documents)`. The server has no route
+for that. `describe` of the command line reports the same fields as this route.
 `409` for a dataset that holds no text or was never indexed.
 
 ### Telemetry
@@ -877,20 +946,15 @@ which on a large dataset takes minutes and is better asked for offline with `des
 ```json
 {"status":"ok","total":4,"offset":0,"limit":1,
  "entries":[{"operation":"delete","timestamp":"2026-09-14T19:42:11.195",
-             "details":{"index_uuid":"ds","_id":1,
-                        "user":"alice","token_fingerprint":"703ffec26b6db7b1"}}]}
+             "details":{"index_uuid":"ds","_id":1}}]}
 ```
 
 A `search` entry carries more in `details`: `distance_name`, `dimension`,
 `distance_evaluations` and `elapsed_seconds`; an `append` entry carries `items_inserted`.
 
-`user` is the name on the token the request carried, and is present when that token was
-valid. `token_fingerprint` is the first eight bytes of the token's SHA-256: enough to tell
-two tokens of one user apart and to match an entry against a token someone holds, and not
-enough to present as one. Until 2026-09-14 this field was the token itself, which put live
-credentials in a column family of the dataset and in every `dump` of it. The endpoint still
-requires `admin`, because the log says who did what, which is an audit surface rather than a
-reading of the dataset.
+A record does not say who made the request. The server has no authentication, so it knows no
+caller. Until version 0.3.0, on 2026-12-09, a record had `user` and `token_fingerprint`. An
+application that needs to know who did what keeps its own log.
 
 The number of distance computations of a search is obtained from the engine, in a
 `SimilaritySearchEngine.SearchStats` instance that `_run_search` passes to `search` and to
@@ -902,7 +966,11 @@ insertion uses the engine's own context under an exclusive write lock.
 ### Asynchronous jobs
 
 - `POST /api/v1/jobs/{kind}` — enqueues a job (`allknn`, `fft`, `neardup`, `hsp`,
-  `searchbatch`, `closestpair`, `build`, `dump`, `load`). Answers `202`.
+  `searchbatch`, `closestpair`, `build`, `dump`, `load`). Answers `202`. The body has the
+  parameters of the kind and no other field: `dataset` and `k` for `allknn` and `fft`, `dataset`
+  and `epsilon` for `neardup`, `dataset`, `queries` and `k` for `hsp`, `dataset` for `dump`, and
+  `bundle` and `dataset` for `load`. The other kinds take `command`, the list of the arguments
+  of `similarity-search`, and no other field.
 - `GET /api/v1/jobs?offset=&limit=`, `GET /api/v1/jobs/{job_id}` and `/result` — the jobs,
   the state of one, and its output.
 - `POST /api/v1/jobs/{job_id}/block`, `/resume`, `/kill`, and `DELETE /api/v1/jobs/{job_id}`.
@@ -931,24 +999,26 @@ took 3.0 to 5.0 s on the same dataset. The precompilation of the package takes 4
 each installation or update.
 
 A **bundle** of `dump` is a directory with `project/`, a copy of the project, `followers/`,
-`manifest.json`, and `dataset.jsonl`. `dataset.jsonl` holds the metadata of each item as one
+`manifest.json`, and `dataset.jsonl`. `dataset.jsonl` holds the record of each item as one
 JSON line, in the order of `_id`:
 
 ```json
-{"_id":1,"schema_version":1,"doc_id":"d1","keywords":["gato"],"refs":[],"meta":{"year":2001},"deleted":false}
+{"_id":1,"doc_id":"d1","keywords":["gato","year=2001"],"deleted":false}
 ```
 
 A program in any language reads it with a JSON parser. It holds no vectors and no texts.
-`load` restores the dataset from `project/`. Then it writes the record and the `meta` of each
-line over the copy, so metadata edited in `dataset.jsonl` with a text editor or `jq` takes
-effect. `load` reads every line before it copies anything, and a line that is not a JSON
-object with `_id` stops it with exit code 2. A bundle without `dataset.jsonl` is loaded from
+`load` restores the dataset from `project/`. Then it writes the `doc_id` and the `keywords` of
+each line over the copy, so keywords edited in `dataset.jsonl` with a text editor or `jq` take
+effect. `load` reads every line before it copies anything. A line that is not a JSON object
+with `_id`, and a line with a field other than these four, stop it with exit code 2 and the
+number of the line. A bundle without `dataset.jsonl` is loaded from
 `project/` alone, and a dataset without items gives an empty `dataset.jsonl`.
 
-Until 2026-11-23 the file was `dataset.avro`, written with Avro. It held the same fields, with
-`meta` as a JSON string, and a reader needed a library of Avro. `load` ignores the
-`dataset.avro` of an older bundle and writes a warning, because `project/` holds the same
-metadata.
+A bundle holds a copy of the project, so version 0.3.0 loads the bundles that version 0.3.0
+wrote. The engine of 0.3.0 does not open a project written by an earlier version, and `load`
+of such a bundle fails with exit code 70 and the kind `CorruptedStorage`. Create the dataset
+again and append its items. Until version 0.3.0 a line also had `schema_version`, `refs` and
+`meta`, and `load` ignored the `dataset.avro` of a bundle written before 2026-11-23.
 
 The result of `allknn` has one line per item: `{"id", "neighbors", "dists"}`. The result of
 `fft` is one object with `centers`, `assign`, `dists`, `covering`, `separation`, `costdists`
@@ -963,63 +1033,29 @@ category of engine error (section 5), so `exit_code` tells a client why the job 
 message of the engine error is in the output of the process on the server, which the API
 does not return.
 
-### Tokens
+### Access
 
-- `POST /api/v1/admin/tokens` — creates one. Accepts `user`, `permissions` and an optional
-  `expires_at`.
-- `GET /api/v1/admin/tokens` — every token stored, expired or not.
-- `DELETE /api/v1/admin/tokens/{token}` — revokes one.
-- `POST /api/v1/admin/tokens/prune` — removes the expired ones.
+The server has no authentication and no permissions. Every route answers every request that
+reaches the port: the routes under `/api/v1`, among them `/api/v1/admin/...`, and `/healthz`,
+`/readyz` and `/metrics`. The server does not read the `Authorization` header. A job has no
+owner: any caller lists, blocks, resumes, kills and cancels any job, and reads its result.
 
-```json
-POST /api/v1/admin/tokens  [201]
-{"status":"created","token":"703ffec26b6db7b1...","permissions":["read:*"]}
+The server is meant to be reached through an application or a reverse proxy that does the
+authentication. So it listens on `127.0.0.1` by default, and a process on another machine does
+not reach it. The application, on the same machine, decides what each of its users can do and
+calls the server.
 
-GET /api/v1/admin/tokens
-{"status":"ok",
- "tokens":[{"token":"703ffec26b6db7b1...","user":"alice","permissions":["read:*"],
-            "created_at":"2026-09-14T19:42:20.595","expires_at":null}]}
+When `serve` starts with a host that is not a loopback address (`127.x.x.x`, `::1` or
+`localhost`), it writes one warning to its log. The warning says that the server has no
+authentication and that every route is open on that address.
 
-DELETE /api/v1/admin/tokens/{token}   {"status":"revoked"}
-POST /api/v1/admin/tokens/prune       {"status":"ok","pruned":0}
-```
-
-The token string is returned once, when it is created. `GET /api/v1/admin/tokens` is an audit
-listing and reports them in full, which is why it requires `admin`.
-
-### Authentication
-
-Every `/api/v1` endpoint requires a token when `[auth] enabled` is true in `config.toml`.
-`/healthz`, `/readyz` and `/metrics` answer without one, so a supervisor and a metrics
-collector work without credentials. The default is `false`, which is the behavior of a server
-that has never had authentication.
-
-The token travels in the `Authorization` header, as `Bearer <token>` or as the bare token.
-A permission is `operation:dataset`:
-
-| operation | grants | includes |
-| :--- | :--- | :--- |
-| `read` | the queries and the `GET` endpoints | — |
-| `write` | append, delete, calibrate, job submission | `read` |
-| `admin` | dataset creation and deletion, the token endpoints, job control, the operation log | `write` and `read` |
-
-`dataset` is a dataset id or `*`. A route that is not about one dataset — listing datasets,
-the job endpoints, the token endpoints — requires the operation over
-`*`, so a token restricted to one dataset uses that dataset and cannot enumerate the rest.
-`admin:*` grants everything. A request without a valid token is answered `401`; a valid token
-without the permission is answered `403`, and the body names the permission that was required.
-
-The first token is created against the working directory, because a server with
-authentication enabled refuses to start while no token exists, and the endpoint that creates
-tokens is itself behind authentication:
-
-```bash
-similarity-search add-token --user admin --permissions "admin:*" --workdir ./workdir
-```
-
-Later tokens are created with `POST /api/v1/admin/tokens` or with `similarity-search-ctl
-add-token`, which is the same endpoint. A token may carry an `expires_at`, an ISO 8601
-timestamp that is verified when the token is created and again on every request.
+Until version 0.3.0, on 2026-12-09, the server had tokens: a section `[auth]` in `config.toml`,
+the permissions `read`, `write` and `admin` per dataset, the routes under
+`/api/v1/admin/tokens`, the command `similarity-search add-token`, and the commands `add-token`,
+`del-token`, `prune-tokens` and `log-tokens` of `similarity-search-ctl`. Version 0.3.0 removed
+them. The tokens were in the directory `system_tokens` of the working directory. The server
+does not read that directory and does not delete it, and it can be deleted. A `config.toml` that
+has `[auth]` stops the server when it starts (section 6).
 
 ## 5. How failures are reported
 
@@ -1032,8 +1068,8 @@ The engine raises typed errors. This package maps them **by category**, never by
 | `InvalidRequest` (wrong payload, wrong dimension, bad option) | 400 | 2 |
 | `StorageFailure` | 500 | 70 |
 
-Two status codes come from this package rather than from the engine: `401` when a request
-carries no valid token, and `403` when its token lacks the permission the route requires.
+The server answers no `401` and no `403`, because it has no authentication. A client that
+receives one of them received it from the application or the proxy in front of the server.
 
 An error response contains two fields: `error`, the message, intended for a person, and `kind`,
 the concrete engine type, intended for a client that selects a behavior. Failures detected by a
@@ -1062,6 +1098,25 @@ max_concurrent_queries = 0
 [followers]
 check_seconds = 10
 ```
+
+**The server ignores no section and no key of the configuration file.** Since version 0.3.0,
+on 2026-12-09, a section or a key that the server does not read stops `serve`, the guided menus
+and `similarity-search --config` with a message that names it and lists the ones that exist, and
+the exit code 1. The sections are `[paths]` (`workdir`), `[server]` (`host`, `port`, `gzip`,
+`gzip_min_bytes`), `[resources]` (`query_threads_pct`, `batch_threads_pct`,
+`max_concurrent_queries`), `[followers]` (`check_seconds`) and `[plugins]`. Version 0.3.0 removed
+`[auth]`, because the server has no tokens. It also removed `[search]` and the keys `datasets`,
+`indices` and `spool` of `[paths]`, which the default configuration file had and no code read:
+the datasets and the jobs are under `workdir`. A file that has one of them stops the server, and
+the message says why.
+
+```
+Error: config.toml has the section [auth], which this version does not read: the server has no tokens and no authentication since version 0.3.0. ...
+```
+
+`host` is the address where `serve` listens. The default is `127.0.0.1`. With another address
+that is not a loopback address, `serve` writes a warning to its log: the server has no
+authentication, and every route is open on that address (see "Access").
 
 `gzip` and `gzip_min_bytes` say when a response is compressed (see "Size of a Response"). A
 `gzip_min_bytes` that is not a non-negative integer is replaced by the default, 1024.
@@ -1109,13 +1164,13 @@ The number of threads the server itself has is the one given to Julia when it st
 
 The suite has two levels. A run can also select some of its files.
 
-- **light** (365 assertions, approximately 37 s, measured on 2026-11-25): the interface with
+- **light** (434 assertions, approximately 23 s, measured on 2026-12-09): the interface with
   the engine. It verifies the mapping from the names used in requests to engine types, from
   engine errors to status codes and exit codes, and from the items of a request to engine
   items. It also verifies that the Julia client has every error type of the engine, and that
   the commands of the precompile workload end with exit code 0. No server is started and no
   subprocess is created. This level detects a change in the engine on the day it is made.
-- **full** (1,451 assertions, approximately 9 minutes with 8 threads, measured on 2026-11-25):
+- **full** (1,533 assertions, approximately 4.5 minutes with 8 threads, measured on 2026-12-09):
   the end-to-end suites for the API, the jobs, the command lines and the clients. They start a
   server and execute subprocesses. The tests of the command lines run most commands in the test
   process.
@@ -1140,8 +1195,9 @@ start slower. The light job of CI uses this file.
 
 Each test file has a name and a list of tags. The table `TEST_FILES` in
 `server/test/runtests.jl` lists them. The names are `config`, `boundary`, `dispatcher`, `precompile`, `e2e`, `api/01` to
-`api/21` and `cli/01` to `cli/08`. Examples of tags are `jobs`, `responses`, `client`,
-`partitions`, `followers`, `plugins`, `storage`, `auth` and `cli`. A run that receives names or tags includes only the files that
+`api/21` and `cli/01` to `cli/08`, without `api/14`, `api/15`, `api/16` and `cli/06`, which tested what
+version 0.3.0 removed. Examples of tags are `jobs`, `responses`, `client`,
+`partitions`, `followers`, `plugins`, `storage` and `cli`. A run that receives names or tags includes only the files that
 match one of them. The word `light` adds the files of the light level.
 
 ```bash
@@ -1153,14 +1209,13 @@ SSE_TEST_SELECT="api/13 api/17" julia --project=server -e 'using Pkg; Pkg.test()
 A name or tag that matches no file stops the run with an error, which lists the valid names and
 tags. Each file creates its own datasets, so a file can run without the files before it. The
 engine's suite uses the same selection: its files are `dense`, `text`, `persistence`,
-`text_partitions` and others, listed in `test/runtests.jl`.
+`partition_followers` and others, listed in `test/runtests.jl`.
 
 ## 8. Where to go next
 
-- The [server tutorial](tutorial.qmd): the same interface in use, in twelve steps. A dataset is
+- The [server tutorial](tutorial.qmd): the same interface in use, in eleven steps. A dataset is
   created, indexed and queried, and a job is executed. A dense dataset stores its vectors
-  quantized, the items are organized with followers and with a plugin, and the server requires
-  a token.
+  quantized, and the items are organized with followers and with a plugin.
 - The [architecture of the engine](../architecture.qmd): the storage layout, the engine
   hierarchy, the concurrency model, and the typed errors this package maps.
 - The [Julia client](julia-client.qmd): the engine's functions over the HTTP API of a remote

@@ -6,9 +6,9 @@
 # this API stays fully interoperable with the CLI and HTTP server -- this is a second way to
 # reach the same shared engine, not a separate one.
 #
-# Scope is deliberately bounded to project lifecycle + core CRUD + calibrate + one
-# representative heavy op (allknn). fft/neardup/hsp/rebuild!/dump_dataset/load_dataset are
-# not built here -- a documented follow-up (CHANGELOG.md §8.5), not an oversight.
+# The scope is the lifecycle of a project, its items, its searches, `calibrate!` and the
+# operations over a whole project (`allknn`, `fft`, `dnet`, `neardup`, `closestpairs`). `hsp`,
+# `rebuild`, `dump` and `load` are commands of the server package.
 
 """
     SearchResult
@@ -141,11 +141,11 @@ end
 
 How many of the tokens this project has been asked for were not in its vocabulary.
 
-A text project fits its vocabulary once, from the documents staged when `index!` first ran.
+A text project fits its vocabulary once, from the documents appended when `index!` first ran.
 Everything appended afterwards is encoded against that vocabulary, and a word it does not
 contain cannot be searched for: it is dropped, silently, at both ends. These counters make
-that visible, so that the decision to run a `rebuild` -- which refits the vocabulary over
-what the project holds now -- rests on a measurement.
+that visible, so that the decision to build the project again -- which fits a vocabulary over
+the texts the caller has now -- rests on a measurement.
 
 `queries` counts the queries that were resolved, `tokens` the tokens they contained, and
 `oov` the ones the vocabulary did not have as typed. Correction may still find a variant for
@@ -153,9 +153,8 @@ some of those (`ftexplain` reports which), so this is an upper bound on what a q
 
 The counts are kept in memory and written to the project when it is closed, or every
 `OOV_FLUSH_EVERY` queries. A process that is killed loses the queries since the last write;
-this is a signal about vocabulary drift, not accounting. `rebuild` starts them again, since
-after it the vocabulary is a different one and the old counts describe something that no
-longer exists.
+this is a signal about vocabulary drift, not accounting. A project built again starts them
+again, with its new vocabulary.
 """
 mutable struct OOVCounters
     queries::Int
@@ -168,21 +167,6 @@ OOVCounters() = OOVCounters(0, 0, 0, 0)
 
 "How many queries pass before the counters are written to the project."
 const OOV_FLUSH_EVERY = 256
-
-"""
-    DEFAULT_OOV_SCAN_SAMPLE
-
-How many documents [`vocabulary_report`](@ref) reads by default when asked to measure the
-out-of-vocabulary rate over the project's own documents.
-
-Reading every document costs time linear in the project: 11.6 s over 12.3 million tokens,
-measured 2026-09-14. That is an answer to a question an operator asks while waiting for it,
-so it is bounded instead: a rate measured over twenty thousand documents, spread over the
-whole project, decides whether to rebuild with room to spare, and costs about a second
-whatever the project's size. `sample=0` reads everything, for a caller that is offline and
-wants the exact figure.
-"""
-const DEFAULT_OOV_SCAN_SAMPLE = 20_000
 
 """
     EmbeddedEngine
@@ -202,23 +186,14 @@ mutable struct EmbeddedEngine
     project::Project.ProjectManager
     engine::IndexEngine.AbstractSearchEngine
     store::Persistence.EngineStore
-    schema_version::Int
-    # What this project declares about `meta` (CHANGELOG.md §4.5). Empty for a project that
-    # declares nothing, which is every project written before this existed and every one
-    # created without the keyword.
-    meta_schema::Schema.MetaSchema
     # How much of what this project is asked for, it has words for (CHANGELOG.md §5). See
     # [`OOVCounters`](@ref) and [`vocabulary_report`](@ref).
     oov::OOVCounters
     dense_vectors::Base.RefValue{Union{Nothing,MMapMatrixDatabase}}
     read_only::Bool
     wrote::Base.RefValue{Bool}
-    # The project's partitions (CHANGELOG.md §5.9), or `nothing` when it declares no partition
-    # field. The same reference is held by the text index's `Persistence.LazyPostings`, which
-    # writes the partition lists of every block it persists.
-    partitions::Base.RefValue{Union{Nothing,Persistence.PartitionStore}}
-    # `postings_cache_max` and `postings_cache_base`, kept for a partition store opened after
-    # the project (`declare_partition!`).
+    # `postings_cache_max` and `postings_cache_base`, kept for the partition store of a
+    # partition follower, which is opened after the project.
     postings_cache::Tuple{Int,Int}
     # What the project holds and how it is indexed (issue #2), as saved in `:spec`.
     spec::IndexEngine.ProjectSpec
@@ -237,6 +212,10 @@ mutable struct EmbeddedEngine
     observers::Vector{Any}
     reported::Base.RefValue{Int}
     events_lock::ReentrantLock
+    # The records of the items of a text project that were appended and are not indexed yet
+    # (PLAN.md §5.18). `index!` writes them in the batch of the block that indexes their texts.
+    # The posting lists of the project hold the same vector (see `_pending_writer`).
+    pending_records::Vector{Schema.MetadataRecord}
 end
 
 """
@@ -285,7 +264,7 @@ end
 """
     _invertedfile_on_change(obj_store::Persistence.InvertedFileObjectStore) -> Function
 
-The `on_change` callback for a `FullTextEngine`: on every
+The `on_change` callback for a sparse project (`SparseEngine`): on every
 `push_item!`/`append_items!` report for range `sp:ep`, saves *only* that range's raw
 indexed objects (bags-of-words or `SparseVector`s -- see `IndexEngine.invertedfile_objects`)
 as a new, never-again-rewritten block in `obj_store` (`Persistence.append_objects!`) --
@@ -312,16 +291,36 @@ The project's persisted inverted index (posting lists and per-document vectors).
 _invfile_store(project::Project.ProjectManager) = Persistence.open_inverted_index_store(project.db)
 
 """
-    _invfile_adj_factory(store, partitions; maxlists, baselists) -> Function
+    _invfile_adj_factory(store, with_block; maxlists, baselists) -> Function
 
 The `vocsize -> AbstractAdjList` an inverted file is built around when its posting lists live
 in `store` instead of in memory. `IndexEngine` calls it when it constructs the index and never
 looks inside the result -- see `IndexEngine._text_index`.
 """
-_invfile_adj_factory(store::Persistence.InvertedIndexStore,
-                     partitions::Base.RefValue{Union{Nothing,Persistence.PartitionStore}};
-                     maxlists::Int, baselists::Int) =
-    vocsize -> Persistence.LazyPostings(store, vocsize, maxlists, baselists, partitions)
+_invfile_adj_factory(store::Persistence.InvertedIndexStore, with_block::Function; maxlists::Int, baselists::Int) =
+    vocsize -> Persistence.LazyPostings(store, vocsize, maxlists, baselists, with_block)
+
+"""
+    _pending_writer(project, pending) -> Function
+
+The function that adds the records in `pending` to the batch of a block of a text index (see
+`Persistence.LazyPostings`). `index!` indexes every pending text as one block, so the block of
+`n` documents after `base` is the block of the `n` pending records, the first with `_id`
+`base + 1`. The records and the block are then written in one batch: a project holds no record
+without its index entry, and no index entry without its record.
+"""
+function _pending_writer(project::Project.ProjectManager, pending::Vector{Schema.MetadataRecord})
+    return (b, base, n) -> begin
+        (length(pending) == n && (n == 0 || pending[1]._id == base + 1)) ||
+            corrupted_storage("a block of ", n, " documents after document ", base, " is being indexed, and the project ",
+                              "holds ", length(pending), " pending records",
+                              isempty(pending) ? "" : " from _id $(pending[1]._id)")
+        for record in pending
+            Project.add_metadata!(b, project, record)
+        end
+        return nothing
+    end
+end
 
 """
     _assemble_text_index(profile, kind, distance, store, adj_factory, edit_correction) -> AbstractInvertedFile
@@ -360,50 +359,9 @@ function _assemble_text_index(profile::TextProfile, kind::Type, distance,
 end
 
 # Every column family this package adds to a project, opened on every open (see
-# `Project.open_project`). The partition ones exist in every project, partitioned or not.
+# `Project.open_project`).
 const _PROJECT_CFS = [Persistence.ENGINE_CF, Persistence.ADJACENCY_CF, Persistence.INVFILE_DB_CF,
-                      Persistence.STAGED_TEXT_CF, Persistence.INVFILE_POSTINGS_CF, Persistence.INVFILE_DOCVECS_CF,
-                      Persistence.PARTITION_TABLE_CF, Persistence.PARTITION_MEMBERS_CF,
-                      Persistence.PARTITION_POSTINGS_CF, Persistence.PARTITION_GRAPH_CF]
-
-"""
-    PartitionBy(field; graph_min=nothing)
-
-Partitions a text or a dense project by the `meta` field `field` (CHANGELOG.md §5.9, §5.10). Given to
-`create_project(...; partitions=PartitionBy("repo"))` or to [`declare_partition!`](@ref).
-
-The value of the field is a non-empty string or a list of them; a list puts the item in several
-partitions. An item without the field belongs to no partition. If the field is declared in
-`meta_schema`, it must be declared `:string`, which also restricts it to one value per item. A
-project has at most one partition field, and it cannot be changed. A sparse project cannot be
-partitioned yet.
-
-- On a text project, the engine keeps one set of posting lists per value of the field, next to
-  the global ones. `ftsearch(h, q, k; partition="unicach")` searches only the items whose
-  field is `"unicach"`, and returns the ids, order and scores of the global search restricted to
-  those items.
-- On a dense project, `search(h, v, k; partition="unicach")` searches only the items of that
-  partition. A partition shares the vectors of the project and copies none. A partition with
-  fewer than `graph_min` indexed members is searched with an exact scan of its members. A larger
-  one, on a [`Graph`](@ref) project, has its own graph, which `index!` builds and extends. On an
-  exact project every partition is scanned. `graph_min` is
-  [`DEFAULT_PARTITION_GRAPH_MIN`](@ref) when it is `nothing`, and it is saved with the project.
-
-`graph_min` is an error on a text project.
-"""
-struct PartitionBy
-    field::String
-    graph_min::Union{Nothing,Int}
-
-    function PartitionBy(field::AbstractString, graph_min::Union{Nothing,Integer})
-        isempty(field) && invalid_option(:partitions, "the partition field must be a non-empty name")
-        graph_min === nothing || graph_min >= 1 ||
-            invalid_option(:partitions, "graph_min must be at least 1; got $graph_min")
-        new(String(field), graph_min === nothing ? nothing : Int(graph_min))
-    end
-end
-
-PartitionBy(field::AbstractString; graph_min::Union{Nothing,Integer}=nothing) = PartitionBy(field, graph_min)
+                      Persistence.INVFILE_POSTINGS_CF, Persistence.INVFILE_DOCVECS_CF]
 
 """
     Runtime(; maxbatches=nothing, postings_cache_max=4096, postings_cache_base=2048, edit_correction=false)
@@ -444,8 +402,7 @@ Runtime(; maxbatches::Union{Nothing,Integer}=nothing, postings_cache_max::Intege
     Runtime(maxbatches, postings_cache_max, postings_cache_base, edit_correction)
 
 """
-    create_project(workdir, dataset, spec=DenseVectors(); meta_schema=nothing, partitions=nothing,
-                   runtime=Runtime(), schema_version=1) -> EmbeddedEngine
+    create_project(workdir, dataset, spec=DenseVectors(); runtime=Runtime()) -> EmbeddedEngine
 
 Creates a new project at `<workdir>/<dataset>`. The directory has the layout that
 `similarity-search build` produces, so the CLI can inspect, rebuild or dump a project created
@@ -466,15 +423,7 @@ create_project(w, "txt", TextDocuments(DefaultProfile(:es); index=BM25()))
 The spec is saved in the field `:spec`, and [`project_spec`](@ref) returns it. It fixes the item
 type [`append_items!`](@ref) accepts: `DenseItem`, `SparseItem` or `TextItem`.
 
-The keywords apply to every kind of project:
-
-- `meta_schema` declares the fields of `meta` (see [`declare_meta_schema!`](@ref)).
-- `partitions=PartitionBy("repo")` partitions the project by a field of `meta` (see
-  [`PartitionBy`](@ref) and [`partitions`](@ref)).
-- `runtime` holds the options that are not saved (see [`Runtime`](@ref)).
-- `schema_version` is written in every `Schema.MetadataRecord` that [`append_items!`](@ref)
-  writes. It is not saved, and it is not checked against `meta`: a caller that reopens the
-  project passes it again.
+`runtime` holds the options that are not saved (see [`Runtime`](@ref)).
 
 The index is saved as it grows. A `SearchGraph` saves the links of each block that
 [`index!`](@ref index!(::EmbeddedEngine)) builds (see [`_searchgraph_on_change`](@ref)). An
@@ -483,35 +432,21 @@ exact index of `Float32` vectors saves nothing besides its vectors, which
 [`append_items!`](@ref) writes to the dense-vector file of the project (issue #3).
 """
 function create_project(workdir::String, dataset::String, spec::ProjectSpec=DenseVectors();
-                        meta_schema=nothing, partitions::Union{Nothing,PartitionBy}=nothing,
-                        runtime::Runtime=Runtime(), schema_version::Int=1)
+                        runtime::Runtime=Runtime())
     # Everything checkable is checked before anything exists on disk: a call that fails after the
     # project directory is made and RocksDB's write lock is taken leaves both behind.
     kind = IndexEngine.spec_kind(spec)
     _check_edit_correction(kind, runtime)
-    schema = _as_meta_schema(meta_schema)
-    partition_by = partitions === nothing ? nothing : partitions.field
-    if partitions !== nothing
-        kind === :sparse &&
-            invalid_option(:partitions, "a text or a dense project can be partitioned; a sparse project cannot " *
-                  "be partitioned yet (CHANGELOG.md §5.10)")
-        _check_partition_field(schema, partition_by)
-    end
-    graph_min = _check_partition_graph_min(kind, partitions)
 
     dir = joinpath(workdir, dataset)
     mkpath(dir)
     project = Project.open_project(dir, dataset; extra_cf_names=_PROJECT_CFS)
     store = Persistence.open_engine_store(project.db)
     dense_vectors = Ref{Union{Nothing,MMapMatrixDatabase}}(nothing)
-    partitions_ref = Ref{Union{Nothing,Persistence.PartitionStore}}(nothing)
-    if partition_by !== nothing
-        partitions_ref[] = Persistence.open_partition_store(project.db, partition_by,
-                                                            runtime.postings_cache_max, runtime.postings_cache_base)
-    end
+    pending_records = Schema.MetadataRecord[]
     adj_factory = kind === :text ?
-        _invfile_adj_factory(_invfile_store(project), partitions_ref; maxlists=runtime.postings_cache_max,
-                             baselists=runtime.postings_cache_base) :
+        _invfile_adj_factory(_invfile_store(project), _pending_writer(project, pending_records);
+                             maxlists=runtime.postings_cache_max, baselists=runtime.postings_cache_base) :
         nothing
     eng = IndexEngine.create_engine(spec; on_change=_on_change(spec, store, project), log_io=nothing,
                                     maxbatches=runtime.maxbatches, adj_factory, edit_correction=runtime.edit_correction)
@@ -519,17 +454,10 @@ function create_project(workdir::String, dataset::String, spec::ProjectSpec=Dens
     # The numbering of the items, which a follower checks (CHANGELOG.md §5.11).
     Persistence.save_field!(store, :generation, Project.generate_id())
     Persistence.save_fields!(store, IndexEngine.snapshot_state(eng))
-    isempty(schema) || Persistence.save_field!(store, :meta_schema, schema)
-    partition_by === nothing || Persistence.save_field!(store, :partition_by, partition_by)
-    handle = EmbeddedEngine(workdir, dataset, dir, project, eng, store, schema_version,
-                            schema, OOVCounters(), dense_vectors, false, Ref(true), partitions_ref,
-                            (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
-                            Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(eng)), ReentrantLock())
-    if kind === :dense && partition_by !== nothing
-        Persistence.save_field!(store, :partition_graph_min, graph_min)
-        _enable_dense_partitions!(handle, graph_min, Dict{UInt32,Int}())
-    end
-    return handle
+    return EmbeddedEngine(workdir, dataset, dir, project, eng, store, OOVCounters(), dense_vectors, false, Ref(true),
+                          (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
+                          Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(eng)), ReentrantLock(),
+                          pending_records)
 end
 
 # What a project saves as its index grows, by what its index reports per insertion: a graph
@@ -560,19 +488,13 @@ The specification the project was created with (see [`create_project`](@ref)).
 project_spec(handle::EmbeddedEngine) = (_check_open(handle); handle.spec)
 
 """
-    _load_spec(store, read_only) -> Union{Nothing,ProjectSpec}
+    _load_spec(store) -> Union{Nothing,ProjectSpec}
 
-The spec a project saved in `:spec`, or `nothing` for a project that was never saved. A project
-saved before issue #2 has no `:spec`, and its spec is built from the fields it saved then
-(`:kind`, `:backend`, `:distance`, `:minrecall`, `:dimension`, or the exact index itself). A
-writable open saves the result in `:spec`.
+The spec a project saved in `:spec`, or `nothing` for a directory where no project was saved.
 """
-function _load_spec(store, read_only::Bool)
+function _load_spec(store)
     saved = Persistence.load_field(store, :spec, nothing)
-    saved === nothing || return IndexEngine.spec_from_dict(saved; textmodel=_saved_textmodel(store))
-    spec = _legacy_spec(store)
-    spec === nothing || read_only || Persistence.save_field!(store, :spec, IndexEngine.spec_to_dict(spec))
-    return spec
+    return saved === nothing ? nothing : IndexEngine.spec_from_dict(saved; textmodel=_saved_textmodel(store))
 end
 
 # The text model of a text project whose spec names a `BaseProfile` or a `FitFromCorpus`: the
@@ -584,128 +506,8 @@ function _saved_textmodel(store)
     return profile === nothing ? nothing : BaseProfile(profile)
 end
 
-function _legacy_spec(store)
-    kind = Persistence.load_field(store, :kind, nothing)
-    kind === nothing && return nothing
-    backend = Persistence.load_field(store, :backend, nothing)
-    if kind === :dense
-        Persistence.has_field(store, :quantizer) &&
-            corrupted_storage("this quantized project was saved before project specs existed (issue #2); create it again")
-        backend === :graph &&
-            return DenseVectors(Persistence.load_field(store, :distance, nothing),
-                                Graph(Persistence.load_field(store, :minrecall, nothing)), Float32Vectors())
-        backend in (:exhaustive, :parallel_exhaustive) ||
-            corrupted_storage("unknown dense backend $(repr(backend)); expected :graph, :exhaustive or :parallel_exhaustive")
-        index = Persistence.load_field(store, :index, nothing)
-        index === nothing && corrupted_storage("this exact dense project has no saved index")
-        return DenseVectors(SimilaritySearch.distance(index), Exhaustive(backend === :parallel_exhaustive), Float32Vectors())
-    elseif kind === :sparse
-        return SparseVectors(Persistence.load_field(store, :dimension, nothing), Persistence.load_field(store, :distance, nothing))
-    elseif kind === :text
-        model = _saved_textmodel(store)
-        model === nothing && corrupted_storage("this text project has neither a profile nor a deferred fit")
-        index = backend === :bm25 ? BM25() :
-                backend === :text_inverted_file ? VectorSpace(Persistence.load_field(store, :distance, nothing)) :
-                corrupted_storage("unknown text backend $(repr(backend)); expected :bm25 or :text_inverted_file")
-        return TextDocuments(model, index)
-    end
-    corrupted_storage("""
-        this project records kind $(repr(kind)), which this version does not know how to \
-        restore -- it reads :dense, :sparse and :text. A project written before the engine \
-        kinds were restructured stored a Julia type there instead of a symbol, and has to be \
-        rebuilt rather than reopened.""")
-end
-
 """
-    DEFAULT_PARTITION_GRAPH_MIN
-
-The number of indexed members from which a partition of a dense `SearchGraph` project has its
-own graph (CHANGELOG.md §5.10). A smaller partition is searched with an exact scan of its members.
-
-Measured on 2026-11-18 over 200,000 synthetic vectors of 128 dimensions, 16 threads: an exact
-scan took 0.12 ms for 2,000 members and 3.7 ms for 20,000, and a graph search 0.016 ms and
-0.039 ms. The value is to be set again with a measurement on real embeddings.
-"""
-const DEFAULT_PARTITION_GRAPH_MIN = 4096
-
-# The threshold of a dense partitioned project, or `nothing` for any other. Raises
-# `InvalidOption` when `graph_min` is given to a project that is not dense.
-function _check_partition_graph_min(kind::Symbol, partitions::Union{Nothing,PartitionBy})
-    partitions === nothing && return nothing
-    if partitions.graph_min !== nothing && kind !== :dense
-        invalid_option(:partitions, "`graph_min` only applies to a dense project; this one indexes $kind " *
-              "items, whose partitions are posting lists")
-    end
-    kind === :dense || return nothing
-    return something(partitions.graph_min, DEFAULT_PARTITION_GRAPH_MIN)
-end
-
-"""
-    _enable_dense_partitions!(handle, graph_min, graph_len) -> IndexEngine.DensePartitions
-
-Gives the dense engine of `handle` its partitions, with the observer that saves each range of a
-partition graph: the direct neighbors of the range in `PARTITION_GRAPH_CF`, then the number of
-members the graph holds, in the engine field `:partition_graph_len`. `graph_len` is that field
-as last saved.
-"""
-function _enable_dense_partitions!(handle::EmbeddedEngine, graph_min::Integer, graph_len::Dict{UInt32,Int})
-    parts = handle.partitions[]
-    store = handle.store
-    on_change = number -> (index, sp, ep) -> begin
-        Persistence.save_partition_neighbors!(parts, number, sp, [IndexEngine.direct_neighbors(index, i) for i in sp:ep])
-        graph_len[number] = ep
-        Persistence.save_field!(store, :partition_graph_len, graph_len)
-    end
-    return IndexEngine.enable_partitions!(handle.engine, graph_min, on_change)
-end
-
-"""
-    _restore_dense_partitions!(handle) -> Nothing
-
-Rebuilds the partitions of a dense project when it is opened (CHANGELOG.md §5.10). The members come
-from `PARTITION_MEMBERS_CF`, limited to the indexed items. Each partition graph is rebuilt from
-`PARTITION_GRAPH_CF` up to its saved length, with its saved `BeamSearch`, hints and calibrated
-levels.
-"""
-function _restore_dense_partitions!(handle::EmbeddedEngine)
-    parts = handle.partitions[]
-    store = handle.store
-    engine = handle.engine
-    graph_len = Persistence.load_field(store, :partition_graph_len, Dict{UInt32,Int}())
-    search_state = Persistence.load_field(store, :partition_search_state, Dict{UInt32,NamedTuple}())
-    opt = Persistence.load_field(store, :partition_opt_beamsearch, Dict{UInt32,IndexEngine.OptBeamSearch}())
-    _enable_dense_partitions!(handle, Persistence.load_field(store, :partition_graph_min, DEFAULT_PARTITION_GRAPH_MIN), graph_len)
-    membership = Persistence.load_partition_membership(parts, length(engine.backend.index))
-    for number in sort!(collect(keys(membership)))
-        st = get(search_state, number, nothing)
-        IndexEngine.restore_partition!(engine, number, membership[number];
-            load_neighbors=(i -> Persistence.load_partition_neighbors(parts, number, i)),
-            graph_len=get(graph_len, number, 0),
-            beamsearch=st === nothing ? nothing : st.beamsearch,
-            hints=st === nothing ? nothing : st.hints,
-            opt_beamsearch=get(opt, number, nothing))
-    end
-    return nothing
-end
-
-"""
-    _save_partition_state!(handle) -> Nothing
-
-Saves the `BeamSearch` and hints of each partition graph (`:partition_search_state`) and the
-calibrated levels of each partition (`:partition_opt_beamsearch`), as
-[`_save_search_state!`](@ref) does for the global graph. Does nothing for a project without
-dense partitions.
-"""
-function _save_partition_state!(handle::EmbeddedEngine)
-    engine = handle.engine
-    (engine isa IndexEngine.DenseEngine && engine.partitions !== nothing) || return nothing
-    Persistence.save_fields!(handle.store, (partition_search_state=IndexEngine.partition_search_state(engine),
-                                            partition_opt_beamsearch=IndexEngine.partition_opt_beamsearch(engine)))
-    return nothing
-end
-
-"""
-    open_project(workdir, dataset; read_only=false, runtime=Runtime(), schema_version=1) -> EmbeddedEngine
+    open_project(workdir, dataset; read_only=false, runtime=Runtime()) -> EmbeddedEngine
 
 Reopens a project created by [`create_project`](@ref). The engine is rebuilt from the
 [`ProjectSpec`](@ref) saved in `:spec` and from the state saved as the project grew: the
@@ -719,28 +521,21 @@ inverted file. A directory with no saved project gets the default project of
 lock error of RocksDB.
 
 `runtime` holds the options that are not saved with the project (see [`Runtime`](@ref)).
-`schema_version` is as in [`create_project`](@ref).
 """
-function open_project(workdir::String, dataset::String; read_only::Bool=false, schema_version::Int=1,
-                      runtime::Runtime=Runtime())
+function open_project(workdir::String, dataset::String; read_only::Bool=false, runtime::Runtime=Runtime())
     dir = joinpath(workdir, dataset)
     project = Project.open_project(dir, dataset; read_only, extra_cf_names=_PROJECT_CFS)
     store = Persistence.open_engine_store(project.db)
     dense_vectors = Ref{Union{Nothing,MMapMatrixDatabase}}(nothing)
-    partitions_ref = Ref{Union{Nothing,Persistence.PartitionStore}}(nothing)
+    pending_records = Schema.MetadataRecord[]
     maxbatches = runtime.maxbatches
     spec = try
-        s = _load_spec(store, read_only)
+        s = _load_spec(store)
         _check_edit_correction(s === nothing ? :dense : IndexEngine.spec_kind(s), runtime)
         s
     catch
         Project.close_project(project)
         rethrow()
-    end
-    partition_by = Persistence.load_field(store, :partition_by, nothing)
-    if partition_by !== nothing
-        partitions_ref[] = Persistence.open_partition_store(project.db, partition_by,
-                                                            runtime.postings_cache_max, runtime.postings_cache_base)
     end
 
     engine = if spec === nothing
@@ -771,13 +566,10 @@ function open_project(workdir::String, dataset::String; read_only::Bool=false, s
         )
         IndexEngine.restore_engine(state; on_change=_searchgraph_on_change(store, adj_store), log_io=nothing, maxbatches)
     elseif spec isa DenseVectors
-        dense_vectors[] = _open_exact_vectors(dir, store, read_only)
-        index = dense_vectors[] === nothing && Persistence.has_field(store, :index) ?
-            Persistence.load_field(store, :index, nothing) :
-            IndexEngine.build_exact_index(spec, Persistence.load_dense_vector_blocks(dense_vectors[]))
+        dense_vectors[] = Persistence.open_dense_vectors(dir; read_only)
         state = (
             kind=:dense, backend=IndexEngine.backend_symbol(spec),
-            index=index,
+            index=IndexEngine.build_exact_index(spec, Persistence.load_dense_vector_blocks(dense_vectors[])),
             deleted_ids=Persistence.load_field(store, :deleted_ids, nothing),
         )
         IndexEngine.restore_engine(state; on_change=_on_change(spec, store, project), log_io=nothing, maxbatches)
@@ -793,14 +585,13 @@ function open_project(workdir::String, dataset::String; read_only::Bool=false, s
         IndexEngine.restore_engine(state; on_change=_invertedfile_on_change(obj_store), log_io=nothing, maxbatches)
     else
         # One branch for both text indexes: which inverted file to assemble is the spec's to say.
-        staged_store = Persistence.open_staged_text_store(project.db)
         profile = Persistence.load_field(store, :profile, nothing)
         invfile_store = _invfile_store(project)
         distance = IndexEngine.text_distance(spec)
-        adj_factory = _invfile_adj_factory(invfile_store, partitions_ref; maxlists=runtime.postings_cache_max,
-                                           baselists=runtime.postings_cache_base)
+        adj_factory = _invfile_adj_factory(invfile_store, _pending_writer(project, pending_records);
+                                           maxlists=runtime.postings_cache_max, baselists=runtime.postings_cache_base)
         # No index on disk means no index: a text project is assembled from what was persisted or
-        # it has none, and `index!` is what builds one out of the staged text.
+        # it has none, and `index!` builds one from the texts appended to this handle.
         prebuilt = profile !== nothing && Persistence.has_inverted_index(invfile_store) ?
             _assemble_text_index(profile, IndexEngine.index_type(spec), distance, invfile_store, adj_factory,
                                  runtime.edit_correction) : nothing
@@ -812,49 +603,17 @@ function open_project(workdir::String, dataset::String; read_only::Bool=false, s
             prebuilt_index=prebuilt,
             adj_factory=adj_factory,
             edit_correction=runtime.edit_correction,
-            staged=vcat(String[], Persistence.load_staged_text_blocks(staged_store)...),
             deleted_ids=Persistence.load_field(store, :deleted_ids, nothing),
         )
         IndexEngine.restore_engine(state; on_change=nothing, log_io=nothing, maxbatches)
     end
-    handle = EmbeddedEngine(workdir, dataset, dir, project, engine, store, schema_version,
-                            Persistence.load_field(store, :meta_schema, Schema.MetaSchema()),
+    handle = EmbeddedEngine(workdir, dataset, dir, project, engine, store,
                             Persistence.load_field(store, :oov_counters, OOVCounters()),
-                            dense_vectors, read_only, Ref(false), partitions_ref,
+                            dense_vectors, read_only, Ref(false),
                             (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
-                            Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(engine)), ReentrantLock())
-    spec isa DenseVectors && partition_by !== nothing && _restore_dense_partitions!(handle)
+                            Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(engine)), ReentrantLock(),
+                            pending_records)
     return handle
-end
-
-"""
-    _open_exact_vectors(dir, store, read_only) -> Union{Nothing,MMapMatrixDatabase}
-
-Opens the dense-vector file of an exact project of `Float32` vectors. A project saved before
-2026-11-22 has no file, and its whole index is in the field `:index` (issue #3). A writable
-open moves those vectors to the file, and then removes `:index`. The file is written under a
-temporary name and renamed when it is complete, so an interrupted move leaves `:index` as the
-only copy. A read-only open returns `nothing` for such a project, and the caller reads `:index`.
-"""
-function _open_exact_vectors(dir::String, store, read_only::Bool)
-    raw = Persistence.open_dense_vectors(dir; read_only)
-    read_only && return raw
-    if raw === nothing && Persistence.has_field(store, :index)
-        db = SimilaritySearch.database(Persistence.load_field(store, :index, nothing))
-        if length(db) > 0
-            path = Persistence.dense_vectors_path(dir)
-            tmp = path * ".tmp"
-            rm(tmp; force=true)
-            out = MMapMatrixDatabase(tmp, length(db[1]), Float32)
-            SimilaritySearch.append_items!(out, [Vector{Float32}(db[i]) for i in 1:length(db)])
-            close(out)
-            mv(tmp, path)
-            raw = Persistence.open_dense_vectors(dir; read_only)
-        end
-    end
-    # The file is complete here, or the project holds no vectors: `:index` is not needed.
-    Persistence.delete_field!(store, :index)
-    return raw
 end
 
 """
@@ -928,11 +687,17 @@ Then, unless `compact=false`, it compacts the project's storage through
 is what keeps the *next* open fast (2.97s versus 0.28s on a 50k-vector project, measured
 2026-09-10); pass `compact=false` when closing is on a latency path and the next open is not.
 
+A text project keeps no text (PLAN.md §5.18): the items appended after the last
+[`index!`](@ref index!(::EmbeddedEngine)) are in memory only. Closing the project drops them,
+and writes a warning to the log with their number. Call `index!` before closing.
+
 After it, every other function that takes `handle` raises [`ProjectClosed`](@ref). A second
 `close_project!` on the same handle does nothing.
 """
 function close_project!(handle::EmbeddedEngine; compact::Bool=true)
     handle.closed[] && return nothing
+    isempty(handle.pending_records) ||
+        @warn "the text project $(handle.dataset) is closed with $(length(handle.pending_records)) item(s) appended and not indexed; they are not saved. Call index! before close_project!"
     # A follower reads the index of its leader, so it is closed first.
     for f in collect(values(handle.followers))
         close_follower!(f)
@@ -1009,18 +774,17 @@ the exact contract, shared verbatim by the text engines). Nothing staged via `ap
 visible to [`search`](@ref)/[`ftsearch`](@ref)/[`allknn`](@ref)/[`fft`](@ref)/
 [`closestpairs`](@ref)/[`bichromatic_kclosestpairs`](@ref) until this runs at least once.
 
-For a text project created with a `FitFromCorpus`, the first call additionally runs that fit
-(producing a `TextSearch.TextProfile`: vocabulary, weights and lineage) over every item staged
-so far and builds the real index against it -- there is no separate training entry point;
-whatever you've `append_items!`-ed before the first `index!` call *is* the training corpus,
-and tokens absent from it are out-of-vocabulary forever after. That one-time transition
-(`:profile`) is persisted immediately after it happens; every later call only ever touches
-the encoded posting-list blocks already covered by the engine's own incremental `on_change`,
-so this does not re-save `:deleted_ids` or anything else on every catch-up call.
+A text project keeps the items appended since the last call in memory, and this call makes
+them durable: it indexes their texts as one block, and writes the block and the records of the
+items in one batch (PLAN.md §5.18). The texts are then dropped: a text project keeps its index,
+and the caller keeps the texts. A process that stops before this call loses the items appended
+since the last one, and the project never holds a record without its index entry.
 
-A project created with a `BaseProfile` (see [`create_project`](@ref)) was already trained
-before its first item was staged, so there is no such transition and every call here is a
-pure catch-up.
+For a text project created with a `FitFromCorpus` or a `DefaultProfile`, the first call also
+fits the profile (vocabulary, weights and lineage) on the items appended before it, and saves
+it before it writes the first block. Those items are the training corpus: a token that is not
+in them is out of vocabulary afterwards. A project created with a `BaseProfile` (see
+[`create_project`](@ref)) was trained before its first item.
 
 A no-op for the backends that have no staging split -- a sparse project's `InvertedFile` and a
 dense project's `ExhaustiveSearch`/`ParallelExhaustiveSearch` both index on insertion, so there
@@ -1038,21 +802,17 @@ function index!(handle::EmbeddedEngine)
     if IndexEngine.isquantized(engine)
         _index_quantized!(handle, Random.default_rng())
     elseif engine isa IndexEngine.DenseEngine{IndexEngine.GraphBackend}
-        if engine.partitions === nothing
-            IndexEngine.index!(engine)
-        else
-            parts = handle.partitions[]
-            IndexEngine.index!(engine, ids -> Persistence._load_members(parts, ids))
-            _save_partition_state!(handle)
-        end
+        IndexEngine.index!(engine)
         _save_search_state!(handle)
     elseif IndexEngine.payload_kind(engine) === :text
-        # `:fitspec`/`:distance` were already written by create_project's full snapshot_state
-        # save, and neither ever changes afterwards -- only `:profile` can go from nothing to a
-        # fitted model, and only once, so that is the only field this has to write back.
-        just_fitted = IndexEngine.text_profile(engine) === nothing
+        # The profile is saved before the first block of the index is written: a project never
+        # holds an index without the profile that reads it.
+        IndexEngine.text_profile(engine) === nothing && !isempty(handle.pending_records) &&
+            IndexEngine.fit_text_profile!(engine) &&
+            Persistence.save_field!(handle.store, :profile, IndexEngine.text_profile(engine))
+        # The block and the pending records are written in one batch (`_pending_writer`).
         IndexEngine.index!(engine)
-        just_fitted && Persistence.save_field!(handle.store, :profile, IndexEngine.text_profile(engine))
+        empty!(handle.pending_records)
     else
         IndexEngine.index!(engine)   # sparse and exact: already indexed on append, a no-op
     end
@@ -1071,8 +831,8 @@ at a time in a quantized project. It bounds the `Float32` vectors held in memory
 const QUANT_ENCODE_BLOCK = 16_384
 
 # `index!` of a quantized project (issue #1): fit the encoder if there is none, encode the staged
-# vectors a block at a time, insert the codes, connect them on a graph, add the new ids to their
-# partitions, and remove the staged vectors that `keep_vectors=false` does not keep.
+# vectors a block at a time, insert the codes, connect them on a graph, and remove the staged
+# vectors that `keep_vectors=false` does not keep.
 function _index_quantized!(handle::EmbeddedEngine, rng::AbstractRNG)
     engine = handle.engine
     q = engine.quant
@@ -1081,28 +841,18 @@ function _index_quantized!(handle::EmbeddedEngine, rng::AbstractRNG)
     # staged until an `index!` has more of them (CHANGELOG.md §5.14).
     q.encoder === nothing && return handle
     raw = handle.dense_vectors[]
-    parts = handle.partitions[]
     is_graph = engine isa IndexEngine.DenseEngine{IndexEngine.GraphBackend}
     if raw !== nothing && q.npending > 0
         offset = Persistence.load_field(handle.store, :raw_offset, 0)
         first_row = IndexEngine.quantized_length(q) - offset + 1
         for rows in Iterators.partition(first_row:length(raw), QUANT_ENCODE_BLOCK)
             codes = IndexEngine.encode_vectors(q.encoder, [raw[i] for i in rows])
-            ids = IndexEngine.insert_codes!(engine, codes)
-            # A graph adds the members of a partition when it connects them, below.
-            if !is_graph && parts !== nothing
-                IndexEngine.add_partition_members!(engine, first(ids), Persistence._load_members(parts, ids))
-            end
+            IndexEngine.insert_codes!(engine, codes)
         end
         IndexEngine.flush_quantized!(engine)
     end
     if is_graph
-        if engine.partitions === nothing
-            IndexEngine.index!(engine)
-        else
-            IndexEngine.index!(engine, ids -> Persistence._load_members(parts, ids))
-            _save_partition_state!(handle)
-        end
+        IndexEngine.index!(engine)
         _save_search_state!(handle)
     end
     _drop_encoded_vectors!(handle)
@@ -1265,8 +1015,8 @@ end
     append_items!(handle::EmbeddedEngine, items) -> Int
 
 Appends a batch of typed items -- [`DenseItem`](@ref)s for a dense project,
-[`TextItem`](@ref)s for a text one, each already carrying its own `doc_id`,
-`keywords`, `refs` and `meta`. Returns the number inserted, which is always `length(items)`:
+[`TextItem`](@ref)s for a text one, each with its `doc_id` and its
+`keywords`. Returns the number inserted, which is always `length(items)`:
 every item in the batch is inserted, and an item of the wrong kind for this project raises
 rather than being skipped.
 
@@ -1276,30 +1026,21 @@ zero, because the item had no `"text"` key and the loop skipped it -- a typo in 
 produced a silent no-op and a count the caller had to think to check. There is no key to
 misspell now, and nothing is skipped.
 
-For a dense (`SearchGraph`) project or a text (`BM25InvertedFile`/`InvertedFile`) project
-alike, this only *stages* items -- durably (see "Performance" below) but without any
-graph-linking/encoding work -- so freshly appended items are *not* yet visible to
-[`search`](@ref)/[`ftsearch`](@ref)/[`allknn`](@ref)/etc. until an explicit
-[`index!`](@ref index!(::EmbeddedEngine)) call catches up the backlog (for a text
-project's very first `index!` call, that also trains its `Vocabulary` -- there's no
-separate training entry point or "must be trained first" error here anymore).
-The backends with no staging split -- the exact dense ones
-(`ExhaustiveSearch`/`ParallelExhaustiveSearch`) and a sparse project's `InvertedFile` -- index
-synchronously on every `add_item!` instead (see
-`IndexEngine.index!(engine::IndexEngine.DenseEngine{GraphBackend})`'s docstring for why
-`SimilaritySearch.jl`/`TextSearch.jl` support the split where they do).
+What the call does depends on the kind of project:
 
-Persistence: for a dense project, every batch's raw vectors are appended directly to the
-project's `MMapMatrixDatabase` (see [`index!`](@ref index!(::EmbeddedEngine))'s docstring
-and the "Performance" note below); for a text project, every batch's raw text is appended
-directly to its own `Persistence.StagedTextStore` -- both happen right here, at stage
-time, not via `on_change`, since an item is already durable-worthy the moment it's staged,
-long before any graph-linking/encoding happens. Once an [`index!`](@ref index!(::EmbeddedEngine))
-call actually encodes/indexes a text project's backlog, `SimilaritySearch.CallbackLog` persists
-each newly-encoded object incrementally (see [`_invertedfile_on_change`](@ref)).
-An exact dense project of `Float32` vectors indexes each vector at once, and it writes the
-vectors to the same file as a graph project. Its index is rebuilt from that file when the
-project is opened (issue #3).
+- A dense project with a `SearchGraph`, and a quantized or sketched project of any index,
+  **stage** the items: the vectors and the records are written and durable, and the items are
+  searchable after [`index!`](@ref index!(::EmbeddedEngine)).
+- An exact dense project of `Float32` vectors and a sparse project index each item here, and
+  write it.
+- A text project **holds the items in memory**: their texts and their records. `index!`
+  indexes them and writes the records and the block of the index in one batch (PLAN.md §5.18).
+  Until then [`fetch_items`](@ref) and [`exists`](@ref) find them in this handle, a search does
+  not return them, and a process that stops loses them. The project never keeps the text.
+
+A dense project writes the vectors of each batch to its `MMapMatrixDatabase` file. An exact
+dense project of `Float32` vectors rebuilds its index from that file when the project is opened
+(issue #3).
 
 # Performance: batch size matters a lot for a `SearchGraph` (dense) project
 
@@ -1324,51 +1065,26 @@ function append_items!(handle::EmbeddedEngine, items::AbstractVector{<:Schema.Ab
     engine = handle.engine
     project = handle.project
     is_text = IndexEngine.payload_kind(engine) === :text
-    is_dense_graph = engine isa IndexEngine.DenseEngine{IndexEngine.GraphBackend}
     # A graph project and a quantized project of any backend stage the vectors in the
     # dense-vector file, and `index!` indexes them. An exact project of `Float32` vectors indexes
     # them here, and it writes them to the same file, from which its index is rebuilt (issue #3).
-    stages_vectors = is_dense_graph || IndexEngine.isquantized(engine)
     writes_vectors = IndexEngine.payload_kind(engine) === :dense
     writes_vectors && _check_dense_dimensions(handle, items)
     staged_vectors = Vector{Float32}[]
-    staged_texts = String[]
-    text_sp = is_text ? _current_size(engine) + 1 : 0
-    # Checked for the whole batch before anything is written, so that a bad value in the last
-    # item does not leave the first ones stored without their partitions.
-    parts = handle.partitions[]
-    part_values = parts === nothing ? nothing :
-        [_partition_values(parts.field, item.meta) for item in items]
-
-    # A dense project records the partitions of the batch before its items: an interrupted call
-    # then leaves entries for ids the next append overwrites, never items without partitions.
     dense_sp = _current_size(engine) + 1
-    dense_members = parts !== nothing && IndexEngine.payload_kind(engine) === :dense ?
-        (foreach(item -> _check_item(engine, item), items); Persistence.assign_partitions!(parts, dense_sp, part_values)) :
-        nothing
 
+    # The whole batch is checked before any item is taken: an item of another kind in the middle
+    # of a batch leaves no item of the batch behind.
+    foreach(item -> _check_item(engine, item), items)
     for item in items
-        _check_item(engine, item)
         p = Schema.payload(item)
         IndexEngine.add_item!(engine, p)
-        if is_text
-            push!(staged_texts, p)
-        elseif writes_vectors
-            push!(staged_vectors, p)
-        end
+        writes_vectors && push!(staged_vectors, p)
 
         _id = Int32(_current_size(engine))
-        # An empty `meta` is stored as nothing rather than as an empty JSON object: there is
-        # no difference to read back (`get_meta` answers `nothing` either way) and one of them
-        # is a write that never had to happen.
-        meta = isempty(item.meta) ? nothing : Schema.coerce_meta(handle.meta_schema, item.meta)
-        put_metadata!(project, Schema.metadata_record(item, _id, handle.schema_version), meta)
-    end
-
-    # An exact project indexes on append, so its partitions grow here. A graph project adds the
-    # members of a partition when `index!` indexes them.
-    if dense_members !== nothing && !stages_vectors
-        IndexEngine.add_partition_members!(engine, dense_sp, dense_members)
+        record = Schema.metadata_record(item, _id)
+        # The record of a text item is written with the block that indexes its text.
+        is_text ? push!(handle.pending_records, record) : put_metadata!(project, record)
     end
 
     if writes_vectors && !isempty(staged_vectors)
@@ -1386,17 +1102,30 @@ function append_items!(handle::EmbeddedEngine, items::AbstractVector{<:Schema.Ab
         SimilaritySearch.flush(handle.dense_vectors[])
     end
 
-    if is_text && !isempty(staged_texts)
-        # Before the staged text, which is what makes the items exist on the next open: an
-        # interrupted call then leaves partition entries for ids the next append overwrites,
-        # never items without their partitions.
-        parts === nothing || Persistence.assign_partitions!(parts, text_sp, part_values)
-        Persistence.append_staged_texts!(Persistence.open_staged_text_store(project.db), text_sp, staged_texts)
-    end
-
     # An exact or sparse project indexed the items here (CHANGELOG.md §5.15).
     _report_indexed!(handle)
     return length(items)
+end
+
+"""
+    discard_pending!(handle::EmbeddedEngine) -> Int
+
+Drops the items of a text project that were appended and are not indexed, and returns how many
+they were. They are in memory only (PLAN.md §5.18), so nothing is written. The next item takes
+the `_id` after the last indexed one. A caller uses it when an `index!` failed and it does not
+want a later `index!` to store those items. Returns 0 for a project of another kind, whose
+appended items are stored.
+"""
+function discard_pending!(handle::EmbeddedEngine)
+    _check_open(handle)
+    engine = handle.engine
+    engine isa IndexEngine.FullTextEngine || return 0
+    IndexEngine.write_lock(engine.lock) do
+        n = length(handle.pending_records)
+        empty!(engine.pending)
+        empty!(handle.pending_records)
+        n
+    end
 end
 
 """
@@ -1413,7 +1142,7 @@ append_items!(handle::EmbeddedEngine, item::Schema.AbstractItem) = append_items!
 The count that determines the next item's `_id`, which has to be the *staged* count wherever
 staging and indexing are separate: for a `DenseEngine{GraphBackend}`, the number of staged vectors
 (`length(database(engine.backend.index))`, i.e. `engine.backend.index.db`'s own count), and for a
-`FullTextEngine`, the number of staged texts (`length(engine.staged)`). Since
+`FullTextEngine`, the indexed texts plus the pending ones. Since
 [`append_items!`](@ref) only stages on those two, `length(engine.backend.index)` (the
 encoded/indexed count) would lag behind and hand out `_id`s already taken.
 
@@ -1425,18 +1154,18 @@ _current_size(engine::IndexEngine.DenseEngine{IndexEngine.GraphBackend}) =
     length(SimilaritySearch.database(engine.backend.index)) + _quant_pending(engine)
 _current_size(engine::IndexEngine.DenseEngine) = length(engine.backend.index) + _quant_pending(engine)
 _quant_pending(engine::IndexEngine.DenseEngine) = IndexEngine.isquantized(engine) ? engine.quant.npending : 0
-_current_size(engine::IndexEngine.FullTextEngine) = length(engine.staged)
+_current_size(engine::IndexEngine.FullTextEngine) = IndexEngine.indexed_length(engine) + length(engine.pending)
 _current_size(engine::IndexEngine.AbstractSearchEngine) = length(engine.backend.index)
 
 """
     _search_with_filter(engine, project, query, k, predicate; minrecall, candidates)
 
-Top-`k` under a metadata `predicate`: asks the index for `candidates` hits, keeps the ones
+Top-`k` under a `predicate` over the record of each hit: asks the index for `candidates` hits, keeps the ones
 the predicate accepts, stops at `k`.
 
 One pass, not a widening loop. The candidate budget is what the caller pays for and what
-the caller therefore names: every candidate costs two RocksDB reads and two decodes (the
-record and its `meta`), so a budget that grows itself until `k` is satisfied would let a
+the caller therefore names: every candidate costs one RocksDB read and one decode (its
+record), so a budget that grows itself until `k` is satisfied would let a
 selective predicate turn one query into a full scan without anybody asking for it. See
 [`search`](@ref) for what to set it to.
 """
@@ -1448,7 +1177,7 @@ end
 """
     _filter_hits(project, raw, k, predicate) -> (id=..., dist=..., deleted=..., distance_evaluations=..., candidates=...)
 
-The first `k` hits of `raw`, in the order of `raw`, whose record and `meta` satisfy
+The first `k` hits of `raw`, in the order of `raw`, whose record satisfies
 `predicate`. A deleted hit never satisfies it. `candidates` is the length of `raw`. Shared by
 [`search`](@ref) and [`ftsearch`](@ref).
 """
@@ -1456,13 +1185,11 @@ function _filter_hits(project::Project.ProjectManager, raw, k::Int, predicate)
     ids = Int32[]
     dists = Float32[]
     for (_id, dist, deleted) in zip(raw.id, raw.dist, raw.deleted)
-        # A soft-deleted id has no metadata a caller is allowed to see, so it can never
-        # satisfy a metadata predicate -- skip it without even attempting the lookup.
+        # A deleted id has no record that a caller can see, so it never satisfies a predicate.
         deleted && continue
         record = get_metadata(project, _id)
         record === nothing && continue
-        meta = get_meta(project, _id)
-        predicate(record, meta) || continue
+        predicate(record) || continue
         push!(ids, _id)
         push!(dists, dist)
         length(ids) == k && break
@@ -1503,30 +1230,35 @@ function _hydrate_results(project::Project.ProjectManager, res_knn)
 end
 
 """
-    _resolve_records(project, raw_id) -> Vector{Schema.MetadataRecord}
+    _resolve_records(handle, raw_id) -> Vector{Schema.MetadataRecord}
 
-The records `raw_id` names, whether it is an internal `_id` or a caller-supplied `doc_id`.
+The records `raw_id` names, whether it is an internal `_id` or a `doc_id` of the caller.
 
-Tries the numeric reading first, because it is a direct key lookup, and it can only ever
-name one record. A numeric-looking `doc_id` therefore resolves as an `_id` if one exists
-with that value -- an ambiguity inherent to accepting both in one argument, and the reason
-[`fetch_items`](@ref) and [`exists`](@ref) share this function rather than each inventing its
-own precedence.
+The numeric reading is tried first: it is a direct key lookup, and it names one record. A
+`doc_id` that looks like a number therefore resolves as an `_id` when a record has that `_id`.
+[`fetch_items`](@ref) and [`exists`](@ref) share this function, so that they have one
+precedence.
 
-Everything else is a `doc_id` lookup through `Project.find_all_by_doc_id`, which returns
-however many records carry exactly that `doc_id` -- zero, one, or several. A vector, not a
-record, because `doc_id` is a caller-chosen external id that nothing here requires to be
-unique: appending two items under the same one is allowed, and the scan this replaced
-answered such a lookup with whichever of them it reached first.
+Everything else is a `doc_id` lookup through `Project.find_all_by_doc_id`, which returns every
+record with that `doc_id`: zero, one or several, because a `doc_id` does not have to be unique.
+
+The items of a text project that were appended and are not indexed yet have their records in
+the handle (PLAN.md §5.18), and they are found there, by `_id` and by `doc_id`.
 """
-function _resolve_records(project::Project.ProjectManager, raw_id)
+function _resolve_records(handle::EmbeddedEngine, raw_id)
+    project = handle.project
+    pending = handle.pending_records
     id_str = string(raw_id)
     maybe_int = tryparse(Int, id_str)
     if maybe_int !== nothing
         record = get_metadata(project, maybe_int)
         record === nothing || return [record]
+        i = findfirst(r -> r._id == maybe_int, pending)
+        i === nothing || return [pending[i]]
     end
-    find_all_by_doc_id(project, id_str)
+    records = find_all_by_doc_id(project, id_str)
+    isempty(pending) || append!(records, (r for r in pending if r.doc_id == id_str))
+    return records
 end
 
 """
@@ -1578,24 +1310,20 @@ function _search_query(engine::IndexEngine.AbstractSearchEngine, vector)
 end
 
 """
-    search(handle::EmbeddedEngine, vector, k::Int=10; filter=nothing) -> Vector{SearchResult}
+    search(handle::EmbeddedEngine, vector, k::Int=10; filter=nothing, minrecall=nothing, candidates=2k,
+           stats=nothing) -> Vector{SearchResult}
 
 Dense vector search, hydrated with each hit's original id (mirrors `Server.handle_search`
 minus the HTTP/telemetry/pagination machinery). `filter`, if given, is a
-`(record::Schema.MetadataRecord, meta) -> Bool` predicate function called on each
-candidate's record and (lazily decoded, see `Schema.decode_meta`) `meta` -- e.g.
-`(record, meta) -> meta !== nothing && meta["year"] >= 2020`. A caller here already has real
-Julia functions to work with, not a JSON wire format to encode a filter into, so `filter`
-is just that function, not a name-keyed spec for some interpreter to replay. `meta` is
-fetched (one extra `Project.get_meta` read per candidate) even if `record` alone would've
-been enough for a given predicate -- the common case (filtering on a `meta` field) needs it,
-and there's no way to know a predicate won't from here.
+`record::Schema.MetadataRecord -> Bool` function, called on the record of each candidate: for
+example `record -> "lang=es" in record.keywords`. The values that a filter needs go in the
+`keywords` of the items.
 
 `candidates` is how many hits the index is asked for before filtering, and it matters
 whenever `filter` is given: **the search returns fewer than `k` results when fewer than `k`
 of those candidates satisfy the predicate**, quietly, because the alternative -- growing the
 budget until `k` is met -- turns a selective predicate into a full scan of the collection at
-two RocksDB reads per item. The default of `2k` suits a predicate that most items pass (a
+one RocksDB read per item. The default of `2k` suits a predicate that most items pass (a
 language, a type, a recent date). Match it to how selective yours is: a predicate that
 roughly one item in `n` satisfies needs about `n * k` candidates to fill a page of `k`, so
 `search(h, q, 10; filter=f, candidates=8192)` is the shape of a query filtering on something
@@ -1622,13 +1350,8 @@ tuple this replaced.
 the only way to get it, since the context that counted them goes back to the engine's pool
 when the call returns.
 
-`partition`, on a partitioned dense project, searches only the items of that partition
-(CHANGELOG.md §5.10). A partition without its own graph is scanned, and the result is exact. A
-partition with a graph is searched with the `BeamSearch` its construction tuned. With
-`minrecall`, it uses the levels of [`calibrate!`](@ref)`(handle; partition)`, and it raises
-`NotTrained` if the partition was never calibrated: a search does not calibrate a partition.
-`filter` and `candidates` apply to the results of the partition. A name the project does not
-hold raises `UnknownPartition`.
+To search the items that have one value of a key, create a [`PartitionFollower`](@ref) and
+search `open_follower(handle, "name=value")`.
 
 A project with [`Sketched`](@ref) storage (CHANGELOG.md §5.14) answers with the distance between
 sketches, which orders the results and is not the distance of the project. With `rerank > 0`,
@@ -1637,10 +1360,9 @@ and its `Float32` vectors, so the results have the distance of the project. Befo
 exists, a sketched project raises `NotTrained`.
 """
 function search(handle::EmbeddedEngine, vector, k::Int=10; filter=nothing, minrecall=nothing, candidates::Int=2k,
-                stats::Union{Nothing,SearchStats}=nothing, partition::Union{Nothing,AbstractString}=nothing)
+                stats::Union{Nothing,SearchStats}=nothing)
     _check_open(handle)
     query = _search_query(handle.engine, vector)
-    partition === nothing || return _search_partition(handle, query, k, partition; filter, minrecall, candidates, stats, vector)
     needs_save = minrecall !== nothing && handle.engine isa IndexEngine.DenseEngine{IndexEngine.GraphBackend} && isempty(handle.engine.backend.opt_beamsearch)
     # A sketched project with a second evaluation asks the sketches for `rerank * k`
     # candidates, and scores them again with its own distance (CHANGELOG.md §5.14).
@@ -1654,31 +1376,6 @@ function search(handle::EmbeddedEngine, vector, k::Int=10; filter=nothing, minre
         Persistence.save_field!(handle.store, :opt_beamsearch, handle.engine.backend.opt_beamsearch)
         _save_search_state!(handle)
     end
-    _record_stats!(stats, res_knn)
-    return _hydrate_results(handle.project, res_knn)
-end
-
-"""
-    _search_partition(handle, query, k, partition; filter, minrecall, candidates, stats, vector) -> Vector{SearchResult}
-
-[`search`](@ref) in one partition of a dense project (CHANGELOG.md §5.10). `filter` and
-`candidates` apply to the results of the partition.
-"""
-function _search_partition(handle::EmbeddedEngine, query, k::Int, partition::AbstractString; filter, minrecall,
-                           candidates::Int, stats::Union{Nothing,SearchStats}, vector)
-    engine = handle.engine
-    engine isa IndexEngine.DenseEngine ||
-        invalid_option(:partition, "search with a partition needs a dense project; this one holds " *
-              "$(IndexEngine.payload_kind(engine)) items")
-    number = _partition_number(handle, partition)
-    # `vector` is the query as the caller gave it, for the second evaluation of a sketched
-    # project; `query` is its sketch.
-    r = _rerank_factor(engine)
-    kk = r == 0 ? k : r * k
-    n = filter === nothing ? kk : max(candidates, kk)
-    raw = IndexEngine.search_partition_live(engine, number, query, n, minrecall)
-    res_knn = filter === nothing ? raw : _filter_hits(handle.project, raw, kk, filter)
-    r == 0 || (res_knn = _rerank(handle, vector, res_knn, k))
     _record_stats!(stats, res_knn)
     return _hydrate_results(handle.project, res_knn)
 end
@@ -1841,8 +1538,8 @@ function search(handle::EmbeddedEngine, queries::AbstractVector{<:AbstractVector
 end
 
 """
-    ftsearch(handle::EmbeddedEngine, text, k::Int=10; policy=QueryPolicy(), partition=nothing,
-             filter=nothing, candidates=2k, stats=nothing) -> Vector{SearchResult}
+    ftsearch(handle::EmbeddedEngine, text, k::Int=10; policy=QueryPolicy(), filter=nothing, candidates=2k,
+             stats=nothing) -> Vector{SearchResult}
     ftsearch(handle::EmbeddedEngine, tokens::AbstractVector{<:AbstractString}, k::Int=10; ...)
 
 Text search against a bm25/weighted-inverted-file project (mirrors `Server.handle_ftsearch`).
@@ -1862,19 +1559,16 @@ was actually searched as.
 
 `stats` behaves exactly as in [`search`](@ref).
 
-`partition` searches one partition of a project created with `partition_by` (see
-[`create_project`](@ref) and [`declare_partition!`](@ref)): only the items of that partition are
-evaluated, and each gets the score the global search gives it. A name the project's partition
-table does not hold raises [`UnknownPartition`](@ref), whose message lists the closest names. A
-partition that exists but has no indexed item yet returns no results. `partition` on a project
-without a partition field raises `InvalidOption`.
+To search the items that have one value of a key, create a [`PartitionFollower`](@ref) and
+search `open_follower(handle, "name=value")`: only the items of that partition are evaluated,
+and each gets the score the global search gives it.
 
-`filter` and `candidates` work as in [`search`](@ref): `filter` is a `(record, meta) -> Bool`
+`filter` and `candidates` work as in [`search`](@ref): `filter` is a `record -> Bool`
 predicate, and the search examines the best `candidates` results in order of score and returns
 the first `k` that satisfy it. It returns fewer than `k` results when fewer than `k` of those
 candidates satisfy it. `stats.candidates` then tells whether a larger budget can find more (see
-[`SearchStats`](@ref)). With `partition`, the candidates are those of the partition. The
-predicate reads the record and the `meta` of each candidate it examines, two RocksDB reads per
+[`SearchStats`](@ref)). The
+predicate reads the record of each candidate it examines, one RocksDB read per
 candidate. Without `filter`, `candidates` is unused.
 
 A query given as a list of tokens is searched with those tokens, without tokenizing them again.
@@ -1887,264 +1581,14 @@ replaces digits turns `A2` into `A0`.
 """
 function ftsearch(handle::EmbeddedEngine, query::Union{AbstractString,AbstractVector{<:AbstractString}}, k::Int=10;
                   minrecall=nothing, policy::QueryPolicy=QueryPolicy(),
-                  stats::Union{Nothing,SearchStats}=nothing, partition::Union{Nothing,AbstractString}=nothing,
-                  filter=nothing, candidates::Int=2k)
+                  stats::Union{Nothing,SearchStats}=nothing, filter=nothing, candidates::Int=2k)
     _check_open(handle)
     n = filter === nothing ? k : max(candidates, k)
-    raw = partition === nothing ?
-        IndexEngine.search_live(handle.engine, query, n; bs_override=nothing, minrecall, policy) :
-        IndexEngine.search_partition_live(handle.engine, _partition_adj(handle, partition), query, n; policy)
+    raw = IndexEngine.search_live(handle.engine, query, n; bs_override=nothing, minrecall, policy)
     res_knn = filter === nothing ? raw : _filter_hits(handle.project, raw, k, filter)
     _count_oov!(handle, query)
     _record_stats!(stats, res_knn)
     return _hydrate_results(handle.project, res_knn)
-end
-
-"""
-    partition_field(handle::EmbeddedEngine) -> Union{Nothing,String}
-
-The `meta` field this project is partitioned by, or `nothing` when it declares none (CHANGELOG.md
-§5.9). See [`create_project`](@ref)'s `partition_by` and [`declare_partition!`](@ref).
-"""
-function partition_field(handle::EmbeddedEngine)
-    _check_open(handle)
-    parts = handle.partitions[]
-    parts === nothing ? nothing : parts.field
-end
-
-"""
-    partition_graph_min(handle::EmbeddedEngine) -> Union{Nothing,Int}
-
-The number of indexed members from which a partition of this dense project has its own graph
-(CHANGELOG.md §5.10), or `nothing` for a project that is not a partitioned dense project. See
-`graph_min` of [`PartitionBy`](@ref).
-"""
-function partition_graph_min(handle::EmbeddedEngine)
-    _check_open(handle)
-    (handle.engine isa IndexEngine.DenseEngine && handle.partitions[] !== nothing) || return nothing
-    return Persistence.load_field(handle.store, :partition_graph_min, DEFAULT_PARTITION_GRAPH_MIN)
-end
-
-"""
-    partitions(handle::EmbeddedEngine) -> Vector{@NamedTuple{name::String, items::Int, graph::Bool}}
-
-The partitions of this project, sorted by name, each with the number of items appended to it.
-That number counts items that are not indexed yet and items deleted since, because both are
-still members of the partition. An item in several partitions is counted in each. Raises
-`InvalidOption` on a project without a partition field.
-
-`graph` says whether the partition has its own graph (CHANGELOG.md §5.10). It is `true` only for a
-partition of a dense `SearchGraph` project with at least `graph_min` indexed members (see
-[`PartitionBy`](@ref)).
-A text partition has posting lists, and `graph` is `false`.
-"""
-function partitions(handle::EmbeddedEngine)
-    _check_open(handle)
-    parts = _partition_store(handle, :partitions)
-    names = Persistence.partition_names(parts)
-    counts = Persistence.partition_counts(parts)
-    engine = handle.engine
-    graphs = engine isa IndexEngine.DenseEngine ? IndexEngine.partition_graphs(engine) : Dict{UInt32,Bool}()
-    sort!([(name=n, items=c, graph=get(graphs, UInt32(i), false)) for (i, (n, c)) in enumerate(zip(names, counts))];
-          by=p -> p.name)
-end
-
-"""
-    declare_partition!(handle::EmbeddedEngine, partitions::PartitionBy)
-    declare_partition!(handle::EmbeddedEngine, field::AbstractString)
-        -> Vector{@NamedTuple{name::String, items::Int, graph::Bool}}
-
-Partitions an existing text or dense project by a `meta` field, as `create_project`'s
-`partitions` does for a new one (CHANGELOG.md §5.9 and §5.10), and returns [`partitions`](@ref).
-A field name is `PartitionBy(field)`.
-
-On a text project, it reads the `meta` of every item once, and builds the partition lists by
-splitting the global lists already on disk. It does not read or tokenize any text. Items
-appended but not indexed yet get their partition lists from the next
-[`index!`](@ref index!(::EmbeddedEngine)) call. It holds the engine's write lock while it runs,
-so searches wait for it.
-
-On a dense project, it reads the `meta` of every item once, and builds the graph of each
-partition with at least `graph_min` indexed members (by default
-[`DEFAULT_PARTITION_GRAPH_MIN`](@ref)). Building a graph inserts its members again, so this
-costs about as much as indexing those members once. Items appended but not indexed yet join
-their partitions in the next `index!`.
-
-Every value of the field is checked as [`append_items!`](@ref) checks it, and the first bad one
-raises `PayloadMismatch` before the declaration is recorded. The declaration is recorded last,
-so an interrupted call leaves the project unpartitioned, and calling it again starts over.
-
-Raises `InvalidOption` on a sparse project, on a project that already has a partition field,
-and for a `graph_min` on a project that is not dense. Raises `UnsupportedOperation` on a read-only
-handle.
-"""
-declare_partition!(handle::EmbeddedEngine, field::AbstractString) = declare_partition!(handle, PartitionBy(field))
-
-function declare_partition!(handle::EmbeddedEngine, by::PartitionBy)
-    _check_open(handle)
-    field = by.field
-    handle.read_only && unsupported_operation(:declare_partition!, "this project is open read-only")
-    engine = handle.engine
-    kind = IndexEngine.payload_kind(engine)
-    kind === :sparse &&
-        invalid_option(:partitions, "a text or a dense project can be partitioned; a sparse project cannot " *
-              "be partitioned yet (CHANGELOG.md §5.10)")
-    current = partition_field(handle)
-    current === nothing ||
-        invalid_option(:partitions, "this project is already partitioned by $(repr(current)); a project has " *
-              "one partition field, and it cannot be changed")
-    _check_partition_field(handle.meta_schema, field)
-    graph_min = _check_partition_graph_min(kind, by)
-    handle.wrote[] = true
-    parts = Persistence.open_partition_store(handle.project.db, String(field), handle.postings_cache...)
-    kind === :dense && return _declare_dense_partition!(handle, parts, String(field), graph_min)
-    IndexEngine.write_lock(engine.lock) do
-        n = length(engine.staged)
-        values = Vector{Vector{String}}(undef, n)
-        for _id in 1:n
-            meta = get_meta(handle.project, _id; lazy=false)
-            values[_id] = meta === nothing ? String[] : _partition_values(String(field), meta)
-        end
-        Persistence.clear_partitions!(parts)
-        members = Persistence.assign_partitions!(parts, 1, values)
-        if engine.backend.index !== nothing && length(engine.backend.index) > 0
-            Persistence.split_partition_postings!(parts, _invfile_store(handle.project), members,
-                                                  DECLARE_PARTITION_FLUSH_IDS)
-        end
-        Persistence.save_field!(handle.store, :partition_by, String(field))
-        handle.partitions[] = parts
-    end
-    return partitions(handle)
-end
-
-"""
-    DECLARE_PARTITION_FLUSH_IDS
-
-How many posting ids [`declare_partition!`](@ref) accumulates in one `WriteBatch` before writing
-it. Bounds the memory of the batch; the value only changes how many writes the split takes.
-"""
-const DECLARE_PARTITION_FLUSH_IDS = 4_000_000
-
-"""
-    _declare_dense_partition!(handle, parts, field, graph_min) -> Vector{NamedTuple}
-
-The dense branch of [`declare_partition!`](@ref): records the partitions of every item, adds
-the indexed ones to their partitions, and builds the graphs of the partitions that reach
-`graph_min`. The field is recorded last, so an interrupted call leaves the project
-unpartitioned on the next open.
-"""
-function _declare_dense_partition!(handle::EmbeddedEngine, parts::Persistence.PartitionStore, field::String, graph_min::Int)
-    engine = handle.engine
-    n = _current_size(engine)
-    values = Vector{Vector{String}}(undef, n)
-    for _id in 1:n
-        meta = get_meta(handle.project, _id; lazy=false)
-        values[_id] = meta === nothing ? String[] : _partition_values(field, meta)
-    end
-    Persistence.clear_partitions!(parts)
-    Persistence.save_fields!(handle.store, (partition_graph_len=Dict{UInt32,Int}(),
-                                            partition_search_state=Dict{UInt32,NamedTuple}(),
-                                            partition_opt_beamsearch=Dict{UInt32,IndexEngine.OptBeamSearch}(),
-                                            partition_graph_min=graph_min))
-    members = Persistence.assign_partitions!(parts, 1, values)
-    handle.partitions[] = parts
-    _enable_dense_partitions!(handle, graph_min, Dict{UInt32,Int}())
-    IndexEngine.add_partition_members!(engine, 1, members[1:length(engine.backend.index)])
-    if engine isa IndexEngine.DenseEngine{IndexEngine.GraphBackend}
-        IndexEngine.index_partition_graphs!(engine)
-        _save_partition_state!(handle)
-    end
-    Persistence.save_field!(handle.store, :partition_by, field)
-    return partitions(handle)
-end
-
-"""
-    _partition_store(handle, operation::Symbol) -> Persistence.PartitionStore
-
-The project's partitions, or `InvalidOption` naming `operation` when it declares no partition
-field.
-"""
-function _partition_store(handle::EmbeddedEngine, operation::Symbol)
-    parts = handle.partitions[]
-    if parts === nothing
-        names = _listed_followers(handle)
-        invalid_option(operation === :partitions ? :partition_by : :partition,
-              "this project has no partition field, so `$operation` does not apply. ",
-              isempty(names) ?
-                  "Partition it with a follower: create_follower(handle, name, PartitionFollower(MetaValue(field))), " *
-                  "then search open_follower(handle, \"name=value\")." :
-                  "Its followers are $(join(repr.(names), ", ")); a partition follower is searched with " *
-                  "open_follower(handle, \"name=value\").")
-    end
-    parts
-end
-
-"""
-    _partition_adj(handle, name) -> Function
-
-The `vocsize -> PartitionPostings` that [`IndexEngine.search_partition_live`](@ref) builds the
-partition's index around. Raises `UnknownPartition` for a name the table does not hold.
-"""
-function _partition_adj(handle::EmbeddedEngine, name::AbstractString)
-    parts = _partition_store(handle, :partition)
-    number = _partition_number(handle, name)
-    return vocsize -> Persistence.PartitionPostings(parts, number, vocsize)
-end
-
-"""
-    _partition_number(handle, name) -> UInt32
-
-The number of partition `name`. Raises `UnknownPartition` for a name the table does not hold,
-with the closest names, and `InvalidOption` on a project without a partition field.
-"""
-function _partition_number(handle::EmbeddedEngine, name::AbstractString)
-    parts = _partition_store(handle, :partition)
-    number = Persistence.partition_number(parts, name)
-    if number === nothing
-        names = Persistence.partition_names(parts)
-        nearest = _closest_names(names, String(name), 5)
-        unknown_partition(name, "this project has no partition $(repr(String(name))) in its field " *
-              "$(repr(parts.field)) ($(length(names)) partitions)" *
-              (isempty(nearest) ? "" : "; the closest names are $(join(repr.(nearest), ", "))"))
-    end
-    return number
-end
-
-"""
-    _check_partition_field(schema::Schema.MetaSchema, field)
-
-Refuses an empty field name, and a field the schema declares with a type other than
-`:string`, with `InvalidOption`.
-"""
-function _check_partition_field(schema::Schema.MetaSchema, field::AbstractString)
-    isempty(field) && invalid_option(:partition_by, "the partition field needs a name")
-    t = Schema.declared_type(schema, String(field))
-    t === nothing || t === :string ||
-        invalid_option(:partition_by, "the meta field $(repr(String(field))) is declared $(repr(t)); a partition " *
-              "field holds partition names, so it must be undeclared or declared :string")
-    return nothing
-end
-
-"""
-    _partition_values(field::String, meta) -> Vector{String}
-
-The partition names an item's `meta` gives it: none when `field` is absent or `nothing`, one for
-a string, and each distinct one for a list of strings. Anything else, and an empty string,
-raises `PayloadMismatch`: an item whose partition cannot be read is refused, not stored in no
-partition.
-"""
-function _partition_values(field::String, meta)
-    value = get(meta, field, nothing)
-    value === nothing && return String[]
-    value isa AbstractString && return [_partition_name(field, value)]
-    value isa AbstractVector && return unique!(String[_partition_name(field, v) for v in value])
-    _partition_name(field, value)
-end
-
-function _partition_name(field::String, value)
-    value isa AbstractString && !isempty(value) && return String(value)
-    payload_mismatch("meta field $(repr(field)) is this project's partition field: its value is a " *
-                     "non-empty string or a list of them; got $(repr(value))::$(typeof(value))")
 end
 
 """
@@ -2174,82 +1618,10 @@ function _edit_distance(a::AbstractString, b::AbstractString)
 end
 
 """
-    _as_meta_schema(spec) -> Schema.MetaSchema
-
-The declaration a caller wrote, as the type the project stores. A `MetaSchema` passes
-through; `nothing` is the empty declaration; anything else is read as a list of fields, each
-one a `name => type` pair or a `(name, type)` tuple:
-
-```julia
-create_project(w, ds; meta_schema = ["year" => :int64, "lang" => :string])
-```
-"""
-_as_meta_schema(schema::Schema.MetaSchema) = schema
-_as_meta_schema(::Nothing) = Schema.MetaSchema()
-
-function _as_meta_schema(fields)
-    parsed = Schema.MetaField[]
-    for f in fields
-        if f isa Schema.MetaField
-            push!(parsed, f)
-        elseif f isa Pair
-            push!(parsed, Schema.MetaField(String(first(f)), Symbol(last(f))))
-        elseif f isa Tuple && length(f) == 2
-            push!(parsed, Schema.MetaField(String(f[1]), Symbol(f[2])))
-        else
-            invalid_option(:meta_schema, "a declared field is `name => type` or `(name, type)`; got $(repr(f))")
-        end
-    end
-    names = [f.name for f in parsed]
-    length(unique(names)) == length(names) ||
-        invalid_option(:meta_schema, "a field is declared more than once: $(join(unique([n for n in names if count(==(n), names) > 1]), ", "))")
-    return Schema.MetaSchema(parsed)
-end
-
-"""
-    meta_schema(handle::EmbeddedEngine) -> Schema.MetaSchema
-
-What this project declares about the `meta` of its items (CHANGELOG.md §4.5). Empty for a project
-that declares nothing, which is the default and the behavior every project had before this
-existed: `meta` is stored as it arrives.
-
-A declared field is checked and converted when an item is appended, so its value is the type
-it claims. Declaring is additive: an undeclared field is still accepted and stored as it
-arrives. See [`declare_meta_schema!`](@ref) to declare on a project that already exists, and
-[`Schema.MetaSchema`](@ref) for what a declaration is.
-"""
-meta_schema(handle::EmbeddedEngine) = (_check_open(handle); handle.meta_schema)
-
-"""
-    declare_meta_schema!(handle::EmbeddedEngine, fields) -> Schema.MetaSchema
-
-Declares what `meta` holds from now on, on a project that already exists, and returns the
-declaration. `fields` takes the same forms as `create_project`'s `meta_schema` keyword.
-
-**Records already written are not read and not checked.** The declaration governs what is
-appended after it, which is what makes declaring cheap on a project of any size. A field
-declared now may therefore hold values of another type in older records; a `rebuild` is what
-rewrites them.
-
-The version of the declaration increases with each call, so `MetadataRecord.schema_version`
-of a record says which declaration was in force when it was written.
-"""
-function declare_meta_schema!(handle::EmbeddedEngine, fields)
-    _check_open(handle)
-    handle.read_only && unsupported_operation(:declare_meta_schema!, "this project is open read-only")
-    declared = _as_meta_schema(fields)
-    schema = Schema.MetaSchema(handle.meta_schema.version + 1, declared.fields)
-    Persistence.save_field!(handle.store, :meta_schema, schema)
-    handle.meta_schema = schema
-    handle.wrote[] = true
-    return schema
-end
-
-"""
     text_profile(handle::EmbeddedEngine) -> Union{Nothing, TextSearch.TextProfile}
 
 The text model this project searches with: the one handed to [`create_project`](@ref), or the
-one its first [`index!`](@ref index!(::EmbeddedEngine)) call fitted from the staged corpus.
+one its first [`index!`](@ref index!(::EmbeddedEngine)) call fitted from the items appended before it.
 `nothing` for a dense project, and for a text project that has not been indexed yet.
 
 Worth reaching for after a `FitFromCorpus`: `save_profile(dir, text_profile(h))` writes the
@@ -2312,43 +1684,31 @@ function _count_oov!(handle::EmbeddedEngine, text::Union{AbstractString,Abstract
 end
 
 """
-    vocabulary_report(handle::EmbeddedEngine; scan::Bool=false) -> Union{Nothing, Dict{String,Any}}
+    vocabulary_report(handle::EmbeddedEngine; texts=nothing) -> Union{Nothing, Dict{String,Any}}
 
-What this project's vocabulary covers, and what it does not (CHANGELOG.md §5).
+What the vocabulary of this project covers, and what it does not (CHANGELOG.md §5).
 
 Reports the size of the vocabulary, how many documents it was fitted from, its ten most
-frequent tokens, and the running counters of [`OOVCounters`](@ref): how many queries were
-resolved against it, how many tokens they carried, and what fraction of those the vocabulary
-did not have.
+frequent tokens, and the counters of [`OOVCounters`](@ref): how many queries were resolved
+against it, how many tokens they had, and what fraction of those the vocabulary did not have.
 
-That fraction is the drift signal. A vocabulary is fitted once, from the documents staged
-when `index!` first ran, and a project whose subject matter moves ends up unable to search
-for words it now holds. `rebuild` refits the vocabulary over the documents that are there
-now, and these counters are what say whether that is worth doing.
+That fraction says whether the vocabulary still covers what is asked. A vocabulary is fitted
+once, from the documents appended when `index!` first ran. To fit another one, the caller
+creates a project and appends its texts again.
 
-`scan=true` adds `live_oov_rate`, the same fraction measured over the stored documents
-instead of over the queries: a document is read and tokenized again, and its tokens are
-looked up. The two answer different questions. The query rate says the words being asked for
-are missing, which a rebuild fixes only if those words are in the documents; the document
-rate says the words already stored are missing from the vocabulary, which is exactly what a
-rebuild fixes.
-
-`sample` bounds that pass. The cost of reading every document is linear in the size of the
-project -- 11.6 s over 12.3 million tokens, measured 2026-09-14 -- and unbounded, so at most
-`sample` documents are read, spread evenly over the project by taking every nth one. Both
-ends of the project are therefore represented, which matters because drift accumulates at the
-end: the documents appended after the vocabulary was fitted are the ones it does not cover.
-The report says how many documents were read (`live_documents_scanned`) out of how many exist
-(`live_documents_total`) and whether it read all of them (`live_sampled`). `sample <= 0`
-reads every document, which is what an offline command such as `describe` asks for.
-
-Runs under the project's read lock, like a search: the documents it reads are the ones an
-append is writing.
+`texts`, a collection of strings, adds the same fraction measured over those texts: each one is
+tokenized, and its tokens are looked up in the vocabulary. The project keeps no text (PLAN.md
+§5.18), so the caller gives the documents to measure, all of them or a sample. The two
+fractions answer different questions. The fraction of the queries says that the words that are
+asked for are missing, and a new vocabulary has them only if the documents have them. The
+fraction of the texts says that words of the documents are missing from the vocabulary, which
+a new vocabulary fitted on them fixes. The report then has `texts_measured`, `texts_tokens`,
+`texts_oov_tokens` and `texts_oov_rate`. Reading 12.3 million tokens took 11.6 s (2026-09-14).
 
 Returns `nothing` for a project that does not hold text, and for one whose vocabulary has
 not been fitted yet.
 """
-function vocabulary_report(handle::EmbeddedEngine; scan::Bool=false, sample::Int=DEFAULT_OOV_SCAN_SAMPLE)
+function vocabulary_report(handle::EmbeddedEngine; texts=nothing)
     _check_open(handle)
     engine = handle.engine
     IndexEngine.payload_kind(engine) === :text || return nothing
@@ -2371,32 +1731,22 @@ function vocabulary_report(handle::EmbeddedEngine; scan::Bool=false, sample::Int
         "query_oov_tokens" => counters.oov,
         "query_oov_rate" => counters.tokens == 0 ? 0.0 : counters.oov / counters.tokens,
     )
-    scan || return report
+    texts === nothing && return report
 
     oov = 0
     total = 0
-    scanned = 0
-    live = 0
-    IndexEngine.read_lock(engine.lock) do
-        ids = [id for id in 1:length(engine.staged) if !(id in engine.deleted_ids)]
-        live = length(ids)
-        step = sample > 0 && live > sample ? cld(live, sample) : 1
-        for id in ids[1:step:end]
-            text = IndexEngine.stored_payload(engine, id)
-            text === nothing && continue
-            scanned += 1
-            for tok in TextSearch.tokenize(voc.textconfig, text)
-                total += 1
-                TextSearch.token2id(voc, tok) == 0 && (oov += 1)
-            end
+    measured = 0
+    for text in texts
+        measured += 1
+        for tok in TextSearch.tokenize(voc.textconfig, text)
+            total += 1
+            TextSearch.token2id(voc, tok) == 0 && (oov += 1)
         end
     end
-    report["live_tokens"] = total
-    report["live_oov_tokens"] = oov
-    report["live_oov_rate"] = total == 0 ? 0.0 : oov / total
-    report["live_documents_scanned"] = scanned
-    report["live_documents_total"] = live
-    report["live_sampled"] = scanned < live
+    report["texts_measured"] = measured
+    report["texts_tokens"] = total
+    report["texts_oov_tokens"] = oov
+    report["texts_oov_rate"] = total == 0 ? 0.0 : oov / total
     return report
 end
 
@@ -2426,11 +1776,17 @@ end
 """
     delete_item!(handle::EmbeddedEngine, _id::Integer)
 
-Soft-deletes `_id` (future searches exclude it, the underlying index is untouched) and
-immediately persists just the `deleted_ids` field -- mirrors `Server.handle_delete_item`.
+Marks `_id` as deleted and saves the field `deleted_ids`. The index is not changed: a search
+returns the item with `deleted=true` and without its `doc_id`, and a filter never accepts it.
+
+An item of a text project that was appended and is not indexed yet raises `PendingBacklog`: it
+is not saved, and a deleted mark for it would be saved. Call `index!` first.
 """
 function delete_item!(handle::EmbeddedEngine, _id::Integer)
     _check_open(handle)
+    any(r -> r._id == _id, handle.pending_records) &&
+        pending_backlog(:delete_item!, _current_size(handle.engine), IndexEngine.indexed_length(handle.engine),
+                        "item $_id was appended and is not indexed yet; call index!(handle) before deleting it")
     handle.wrote[] = true
     IndexEngine.mark_deleted!(handle.engine, _id)
     Persistence.save_field!(handle.store, :deleted_ids, handle.engine.deleted_ids)
@@ -2446,24 +1802,18 @@ by several items brings back all of them, so the result can be shorter *or longe
 `ids`: it is a flat vector of whatever matched, in the order `ids` gave, ties broken by
 ascending `_id`.
 
-Each item comes back whole: the record's fixed fields, its `meta` as a plain
-`Dict{String,Any}`, and `payload` -- the very text or vector that was indexed, read from the
-engine via [`IndexEngine.stored_payload`](@ref).
-
-Both halves of that are changes from what this used to return. It used to hand back a
-`Dict{String,Any}` per item with the record's fields merged into the decoded `meta`, which
-meant a `meta` key called `"doc_id"` silently overwrote the record's own, and it could not
-return the payload at all: `"text"` was a reserved key stripped on the way in, so a text
-project's fetch answered with everything about a paragraph except the paragraph.
+Each item has the fields of its record and its `payload`, the vector that was indexed, read
+from the engine via [`IndexEngine.stored_payload`](@ref). The `payload` of an item of a text
+project is `nothing`: the project keeps the index of the text, and the caller keeps the text
+(see [`Schema.StoredItem`](@ref)).
 """
 function fetch_items(handle::EmbeddedEngine, ids)
     _check_open(handle)
     project = handle.project
     results = Schema.StoredItem[]
     for raw_id in ids
-        for record in _resolve_records(project, raw_id)
-            meta = something(get_meta(project, record._id; lazy=false), Dict{String,Any}())
-            push!(results, Schema.StoredItem(record, _stored_payload(handle, record._id), meta))
+        for record in _resolve_records(handle, raw_id)
+            push!(results, Schema.StoredItem(record, _stored_payload(handle, record._id)))
         end
     end
     return results
@@ -2498,7 +1848,7 @@ function exists(handle::EmbeddedEngine, ids)
     engine = handle.engine
     results = ExistsResult[]
     for raw_id in ids
-        records = _resolve_records(project, raw_id)
+        records = _resolve_records(handle, raw_id)
         found = !isempty(records)
         deleted = found && all(r -> r._id in engine.deleted_ids, records)
         push!(results, ExistsResult(string(raw_id), found, deleted))
@@ -2509,7 +1859,7 @@ end
 """
     calibrate!(handle::EmbeddedEngine; levels=IndexEngine.DEFAULT_MINRECALL_LEVELS, numqueries=64,
                ksearch=10, queries=nothing, tradeoff=1.5, transition=(-1, 1), nboot=1000,
-               confidence=0.95, rng=Random.default_rng(), partition=nothing) -> Vector{CalibrationLevel}
+               confidence=0.95, rng=Random.default_rng()) -> Vector{CalibrationLevel}
 
 Tunes the project's `BeamSearch` for each recall level in `levels`, and measures the recall
 each chosen configuration reaches, with an interval (see `IndexEngine.calibrate!` for the goal,
@@ -2534,30 +1884,15 @@ recall from 0.951 to 0.993. None of the 7 builds ended below its target.
 The table of configurations, one per level, is persisted at once, so that `search`'s
 `minrecall` keyword finds it after a `close_project!` and `open_project`. The measurements are
 returned and not persisted.
-
-`partition="name"` calibrates the graph of one partition of a dense project (CHANGELOG.md §5.10),
-and keeps its levels apart from the global ones. A partition is calibrated only by this call:
-a search with `minrecall` on an uncalibrated partition raises `NotTrained`. A partition without
-its own graph raises `InvalidOption`, because an exact scan has nothing to calibrate.
 """
 function calibrate!(handle::EmbeddedEngine; levels=IndexEngine.DEFAULT_MINRECALL_LEVELS, numqueries::Int=64,
                     ksearch::Int=10, queries=nothing, tradeoff::Real=1.5, transition=(-1, 1),
-                    nboot::Int=1000, confidence::Real=0.95, rng::AbstractRNG=Random.default_rng(),
-                    partition::Union{Nothing,AbstractString}=nothing)
+                    nboot::Int=1000, confidence::Real=0.95, rng::AbstractRNG=Random.default_rng())
     _check_open(handle)
     handle.wrote[] = true
     # The queries of a quantized project are evaluated against codes, as in `search`.
     if queries !== nothing && IndexEngine.isquantized(handle.engine)
         queries = [_search_query(handle.engine, q) for q in queries]
-    end
-    if partition !== nothing
-        handle.engine isa IndexEngine.DenseEngine{IndexEngine.GraphBackend} ||
-            invalid_option(:partition, "calibrate! with a partition needs a dense project on a SearchGraph backend")
-        number = _partition_number(handle, partition)
-        report = IndexEngine.calibrate!(handle.engine; levels, numqueries, ksearch, queries, tradeoff,
-                                        transition, nboot, confidence, rng, partition=number)
-        _save_partition_state!(handle)
-        return report
     end
     report = IndexEngine.calibrate!(handle.engine; levels, numqueries, ksearch, queries, tradeoff,
                                     transition, nboot, confidence, rng)

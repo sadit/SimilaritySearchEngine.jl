@@ -138,7 +138,7 @@ end
                 @test ids[1, 1] == 7 && ids[1, 2] == 31 && dists[1, 1] == 0
                 # A partition search of a sketched project is evaluated again too: there is none
                 # here, and a filter keeps the second evaluation.
-                fres = search(h, X[7], 5; filter=(r, m) -> isodd(r._id))
+                fres = search(h, X[7], 5; filter=r -> isodd(r._id))
                 @test all(r -> isodd(r._id), fres) && issorted([r.distance for r in fres])
             end
             close_project!(h)
@@ -149,20 +149,20 @@ end
     @test report["8 bits"] > 0.3
 end
 
-@testset "sketched project: partitions and partition followers" begin
+@testset "sketched project: partition followers" begin
     items = sketch_items(300)
     for (i, it) in enumerate(items)
-        it.meta["half"] = isodd(i) ? "odd" : "even"
+        push!(it.keywords, "half=" * (isodd(i) ? "odd" : "even"))
     end
     mktempworkdir() do workdir
         storage = small_sketch(; bits=8, rerank=4, keep_vectors=true)
-        h = create_project(workdir, "s", DenseVectors(Dist.L2(); index=Exhaustive(), storage); partitions=PartitionBy("half"))
+        h = create_project(workdir, "s", DenseVectors(Dist.L2(); index=Exhaustive(), storage))
         append_items!(h, items)
         index!(h)
-        res = search(h, items[9].vector, 5; partition="odd")
+        f = create_follower(h, "half", PartitionFollower(KeywordField("half")))
+        res = search(open_follower(h, "half=odd"), items[9].vector, 5)
         @test res[1]._id == 9 && all(r -> isodd(r._id), res) && issorted([r.distance for r in res])
         @test res[2].distance ≈ SimilaritySearch.evaluate(Dist.L2(), items[9].vector, items[res[2]._id].vector)
-        f = create_follower(h, "half", PartitionFollower(MetaValue("half")))
         vres = search(open_follower(h, "half=even"), items[10].vector, 5)
         @test vres[1]._id == 10 && all(r -> iseven(r._id), vres)
         @test vres[2].distance ≈ SimilaritySearch.evaluate(Dist.L2(), items[10].vector, items[vres[2]._id].vector)

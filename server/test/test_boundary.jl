@@ -6,12 +6,11 @@
 using SimilaritySearchEngine
 import SimilaritySearchEngine as SSE
 using SimilaritySearchServer.Server: parse_index_kind, parse_distance, dataset_spec,
-                                     engine_error_response, _typed_item, AppState, _guard,
-                                     json_response, parse_meta_schema, serialize_meta_schema,
+                                     engine_error_response, _typed_item, AppState, _route,
+                                     json_response, check_fields, read_body, read_query, wire_stored_item,
                                      _filter_predicate, query_slot_count, _with_query_slot,
-                                     token_fingerprint, inprocess_batch_cap
+                                     inprocess_batch_cap
 using SimilaritySearchServer: cli_exit_code, wire_kind
-import SimilaritySearchServer.Tokens as Tokens
 import SimilaritySearchServer.Executors as Executors
 import SimilaritySearchServer.Telemetry as Telemetry
 import SimilaritySearchServer.Server as Server
@@ -112,160 +111,183 @@ end
 @testset "engine errors become exit codes by the same categories" begin
     @test cli_exit_code(SSE.ProfileNotInstalled("es", "x")) == 4
     @test cli_exit_code(SSE.PendingBacklog(:fft, 3, 1, "x")) == 5
-    @test cli_exit_code(SSE.NoIndex("x")) == 5
+    @test cli_exit_code(SSE.NotTrained("x")) == 5
     @test cli_exit_code(SSE.PayloadMismatch("x")) == 2
     @test cli_exit_code(SSE.UnsupportedOperation(:calibrate!, "x")) == 2
     @test cli_exit_code(SSE.CorruptedStorage("x")) == 70
 end
 
+@testset "rebuild is refused for a dataset that does not keep what it indexed" begin
+    refusal = SimilaritySearchServer._rebuild_refusal
+    text = refusal("t", SSE.TextDocuments(SSE.FitFromCorpus(SSE.TextConfig())))
+    @test text isa SSE.UnsupportedOperation && text.operation === :rebuild && cli_exit_code(text) == 2
+    @test occursin("`build`", text.msg) && engine_error_response(text).status == 400
+    codes = refusal("q", SSE.DenseVectors(SSE.Dist.SqL2(); storage=SSE.Quantized(SSE.SQ(8))))
+    @test codes isa SSE.UnsupportedOperation && occursin("keep_vectors=false", codes.msg)
+    @test refusal("k", SSE.DenseVectors(SSE.Dist.SqL2(); storage=SSE.Quantized(SSE.SQ(8); keep_vectors=true))) === nothing
+    @test refusal("d", SSE.DenseVectors()) === nothing
+    @test refusal("s", SSE.SparseVectors(8, SSE.Dist.NormCosine())) === nothing
+end
+
 @testset "a wire item becomes the engine's own item type" begin
-    dense = _typed_item(:dense, Dict{String, Any}("vector" => [1.0, 2.0], "doc_id" => "d1",
-                                                  "keywords" => ["a"], "year" => 2020))
+    # An item is its `doc_id`, its `keywords` and what is indexed.
+    dense = _typed_item(:dense, Dict{String, Any}("vector" => [1.0, 2.0], "doc_id" => "d1", "keywords" => ["a", "year=2020"]))
     @test dense isa DenseItem
     @test dense.doc_id == "d1"
-    @test dense.keywords == ["a"]
-    # Anything that is not a reserved field is free-form metadata
-    @test dense.meta["year"] == 2020
+    @test dense.keywords == ["a", "year=2020"]
+    @test fieldnames(DenseItem) == (:vector, :doc_id, :keywords)
 
-    text = _typed_item(:text, Dict{String, Any}("text" => "hola", "meta" => Dict("lang" => "es")))
+    text = _typed_item(:text, Dict{String, Any}("text" => "hola", "keywords" => ["lang=es"]))
     @test text isa TextItem
-    @test text.meta["lang"] == "es"
+    @test text.keywords == ["lang=es"]
     @test text.doc_id === nothing
 
-    sparse = _typed_item(:sparse, Dict{String, Any}("indices" => [1, 5], "values" => [0.5, 0.25],
-                                                    "dimension" => 8))
-    @test sparse isa SparseItem
+    sparse = _typed_item(:sparse, Dict{String, Any}("indices" => [1, 5], "values" => [0.5, 0.25], "dimension" => 8))
+    @test sparse isa SparseItem && length(sparse.vector) == 8
 
-    # An item carrying no payload for this kind of project is skipped, not an error
-    @test _typed_item(:dense, Dict{String, Any}("text" => "no vector here")) === nothing
-    @test _typed_item(:text, Dict{String, Any}("vector" => [1.0])) === nothing
+    thrown(f) = try f(); nothing catch e; e end
+    # An item takes the payload fields of its kind of dataset only. The payload field of another
+    # kind is refused by name, and the message says what the dataset indexes.
+    both = Dict{String, Any}("doc_id" => "d2", "keywords" => String[], "text" => "hola", "vector" => [1.0, 2.0])
+    for (kind, field) in ((:dense, "text"), (:text, "vector"), (:sparse, "text"))
+        e = thrown(() -> _typed_item(kind, both))
+        @test e isa SSE.InvalidOption && e.option === Symbol(field)
+        @test occursin("an item of a $kind dataset has no field '$field'", e.msg) && occursin("this dataset indexes", e.msg)
+    end
+    e = thrown(() -> _typed_item(:dense, Dict{String, Any}("vector" => [1.0], "dimension" => 1)))
+    @test e isa SSE.InvalidOption && e.option === :dimension
+    @test Server.item_fields(:dense) == ("doc_id", "keywords", "vector")
+    @test Server.item_fields(:text) == ("doc_id", "keywords", "text")
+    @test Server.item_fields(:sparse) == ("doc_id", "keywords", "indices", "values", "dimension")
+    # No field of an item is ignored: a field that an item does not have is refused by name.
+    for field in ("year", "_id", "word_count", "payload")
+        e = thrown(() -> _typed_item(:text, Dict{String, Any}("text" => "hola", field => 1)))
+        @test e isa SSE.InvalidOption && e.option === Symbol(field) && occursin("an item has no field '$field'", e.msg)
+        @test occursin("\"$field=value\"", e.msg)
+    end
+    # The fields that 0.3.0 removed say what replaces them (PLAN.md §5.18).
+    for (field, value) in (("meta", Dict("lang" => "es")), ("refs", ["d2"]), ("ref", String[]), ("schema_version", 1))
+        e = thrown(() -> _typed_item(:text, Dict{String, Any}("text" => "hola", field => value)))
+        @test e isa SSE.InvalidOption && e.option === Symbol(field) && occursin("'$field' was removed in version 0.3.0", e.msg)
+    end
+    # An item without what its dataset indexes is refused, not skipped.
+    for (kind, item) in ((:dense, Dict("keywords" => ["a"])), (:text, Dict("doc_id" => "d1")),
+                         (:sparse, Dict("indices" => [1])), (:dense, Dict("doc_id" => "d1")))
+        e = thrown(() -> _typed_item(kind, Dict{String, Any}(item)))
+        @test e isa SSE.InvalidOption && e.option === :item && occursin("an item of a $kind dataset needs", e.msg)
+    end
+    @test_throws SSE.InvalidOption _typed_item(:text, Dict{String, Any}("text" => "hola", "keywords" => "lang=es"))
+    @test_throws SSE.InvalidOption _typed_item(:text, Dict{String, Any}("text" => "hola", "keywords" => ["a", 1]))
+    @test_throws SSE.InvalidOption _typed_item(:text, Dict{String, Any}("text" => ["hola"]))
+end
+
+@testset "a stored item crosses the wire in the shape of an appended item" begin
+    d = wire_stored_item(SSE.StoredItem(Int32(3), "d3", ["lang=es"], Float32[1, 2]))
+    @test d == Dict{String,Any}("_id" => 3, "doc_id" => "d3", "keywords" => ["lang=es"], "vector" => Float32[1, 2])
+    # Without `_id`, which the engine assigns, a fetched item is an item of `append`.
+    @test _typed_item(:dense, delete!(copy(d), "_id")).vector == Float32[1, 2]
+    @test_throws SSE.InvalidOption _typed_item(:dense, d)
+    sp = wire_stored_item(SSE.StoredItem(Int32(2), "s", String[], SSE.SparseArrays.sparsevec(Int32[2, 5], Float32[1, 0.5], 9)))
+    @test sp["indices"] == [2, 5] && sp["values"] == Float32[1, 0.5] && sp["dimension"] == 9
+    @test _typed_item(:sparse, delete!(copy(sp), "_id")).vector == SSE.SparseArrays.sparsevec(Int32[2, 5], Float32[1, 0.5], 9)
+    # A project that does not keep the payload returns the record alone: a text project, which
+    # keeps the index of a text and not the text, and a quantized one without `keep_vectors`.
+    none = wire_stored_item(SSE.StoredItem(Int32(4), nothing, ["lang=es"], nothing))
+    @test none == Dict{String,Any}("_id" => 4, "doc_id" => nothing, "keywords" => ["lang=es"])
+end
+
+@testset "no field of a request is ignored" begin
+    answer(resp) = (resp.status, JSON.parse(String(copy(resp.body))))
+    @test check_fields(Dict{String,Any}("k" => 3, "vector" => [1]), "a search", "vector", "k") === nothing
+    status, body = answer(check_fields(Dict{String,Any}("k" => 3, "kk" => 4), "a search", "vector", "k"))
+    @test status == 400 && body.kind == "InvalidOption" && body.error == "a search has no field 'kk'; it takes vector, k"
+    # A field that 0.3.0 removed says what replaces it.
+    for field in ("meta_schema", "partition_by", "partition_graph_min", "partition")
+        status, body = answer(check_fields(Dict{String,Any}(field => "x"), "a dataset", "id";
+                                           removed=("meta_schema", "partition_by", "partition_graph_min", "partition")))
+        @test status == 400 && body.kind == "InvalidOption"
+        @test occursin("'$field' was removed in version 0.3.0", body.error)
+    end
+    # The first unknown field in alphabetical order is the one named.
+    status, body = answer(check_fields(Dict{String,Any}("z" => 1, "b" => 2), "a fetch", "ids"))
+    @test occursin("no field 'b'", body.error)
+
+    post(body) = HTTP.Request("POST", "/api/v1/x", [], body)
+    @test read_body(post(""), "a reload", "max_k") == Dict{String,Any}()
+    @test read_body(post("{\"max_k\": 5}"), "a reload", "max_k") == Dict{String,Any}("max_k" => 5)
+    status, body = answer(read_body(post("{\"max\": 5}"), "a reload", "max_k"))
+    @test status == 400 && occursin("a reload has no field 'max'", body.error)
+    # A route that reads no body refuses a body with a field.
+    status, body = answer(read_body(post("{\"force\": true}"), "an unload"))
+    @test status == 400 && body.error == "an unload has no field 'force'; it takes no field"
+    @test read_body(post("{}"), "an unload") == Dict{String,Any}()
+    # A body that is not a JSON object.
+    for bad in ("[1, 2]", "{not json", "7")
+        status, body = answer(read_body(post(bad), "a search", "k"))
+        @test status == 400 && body.kind == "InvalidOption"
+    end
+    get_(target) = HTTP.Request("GET", target, [], "")
+    @test read_query(get_("/api/v1/datasets?offset=2&limit=5"), "the list of datasets", "offset", "limit") ==
+          Dict("offset" => "2", "limit" => "5")
+    status, body = answer(read_query(get_("/api/v1/datasets?ofset=2"), "the list of datasets", "offset", "limit"))
+    @test status == 400 && occursin("has no query parameter 'ofset'", body.error)
+    status, body = answer(read_query(get_("/api/v1/datasets/d/vocab?scan=true"), "the vocabulary report"; removed=("scan", "sample")))
+    @test status == 400 && occursin("'scan' was removed in version 0.3.0", body.error)
 end
 
 
 # ---------------------------------------------------------------------------------------
-# Authorization (CHANGELOG.md §4.1). No server and no socket: the decision is a pure function of
-# the token record and the permission a route asks for, and `_guard` is where it is taken.
+# The server has no authentication (PLAN.md §5.18): no tokens, no permissions, and every route
+# answers whoever reaches the port.
 # ---------------------------------------------------------------------------------------
-
-@testset "a permission string is an operation and a dataset" begin
-    @test Tokens.parse_permission("write:corpus_es") == (:write, "corpus_es")
-    @test Tokens.parse_permission("admin:*") == (:admin, "*")
-    # A permission that names no dataset applies to every dataset
-    @test Tokens.parse_permission("read") == (:read, "*")
-    @test Tokens.parse_permission("read:") == (:read, "*")
-    # Anything else grants nothing rather than granting something unintended
-    @test Tokens.parse_permission("superuser") === nothing
-    @test Tokens.parse_permission("") === nothing
-    @test Tokens.normalize_permissions(["read", "admin:ds", "nonsense"]) == ["read:*", "admin:ds"]
-end
-
-@testset "an operation includes the ones before it, within its own dataset" begin
-    rec(perms) = Tokens.TokenRecord("tok", "user", perms, "2026-01-01T00:00:00", nothing)
-
-    reader = rec(["read:*"])
-    @test Tokens.has_permission(reader, :read, "anything")
-    @test !Tokens.has_permission(reader, :write, "anything")
-    @test !Tokens.has_permission(reader, :admin, "anything")
-
-    writer = rec(["write:corpus_es"])
-    @test Tokens.has_permission(writer, :write, "corpus_es")
-    @test Tokens.has_permission(writer, :read, "corpus_es")   # write includes read
-    @test !Tokens.has_permission(writer, :read, "corpus_en")  # ... in its own dataset only
-    @test !Tokens.has_permission(writer, :admin, "corpus_es")
-
-    admin = rec(["admin:*"])
-    @test all(op -> Tokens.has_permission(admin, op, "whatever"), (:read, :write, :admin))
-
-    # A route that is not about one dataset asks for "*", and only a "*" permission matches
-    @test Tokens.has_permission(reader, :read, "*")
-    @test !Tokens.has_permission(writer, :read, "*")
-
-    @test !Tokens.has_permission(rec(String[]), :read, "*")
-    @test !Tokens.has_permission(rec(["bogus:*"]), :read, "*")
-end
-
-@testset "a token expires, and an unreadable expiry counts as expired" begin
-    rec(exp) = Tokens.TokenRecord("tok", "user", ["read:*"], "2026-01-01T00:00:00", exp)
-    @test !Tokens.is_expired(rec(nothing))
-    @test Tokens.is_expired(rec("2000-01-01T00:00:00"))
-    @test !Tokens.is_expired(rec("2999-01-01T00:00:00"))
-    @test Tokens.is_expired(rec("last tuesday"))
-end
 
 @testset "a request body is parsed as JSON, never opened as a path" begin
     # JSON3, which the server used before, asked `isfile` of a `String` shorter than 255 bytes
     # and parsed the file when one existed. `JSON.parse` never reads a file, and this test keeps
     # that property verified. A body that names a JSON file in the working directory would then
-    # be answered with that file's contents: here, a permission decided by a file instead of by
-    # the request, and a dataset created from a file.
+    # be answered with that file's contents: here, a dataset created from a file.
     workdir = mktempdir()
-    app = AppState(workdir, nothing, nothing, Tokens.open_token_manager(workdir),
-                   Dict{String, SSE.EmbeddedEngine}(), ReentrantLock(), false)
+    app = AppState(workdir, nothing, nothing, Dict{String, SSE.EmbeddedEngine}(), ReentrantLock())
     cd(mktempdir()) do
         write("req.json", JSON.json(Dict("dataset" => "corpus_es", "id" => "from_file",
                                            "index_type" => "searchgraph")))
         req = HTTP.Request("POST", "/api/v1/datasets", [], "req.json")
-        # Not JSON, so no dataset is named, and the permission required is the one over all.
-        @test Server._body_dataset(req, "dataset") == "*"
-        @test_throws ArgumentError Server.handle_create_dataset(req, app)
+        # A body that is not JSON is an invalid request, and no dataset is created.
+        resp = Server.handle_create_dataset(req, app)
+        @test resp.status == 400 && JSON.parse(String(copy(resp.body))).kind == "InvalidOption"
         @test !isdir(joinpath(workdir, "datasets", "from_file"))
     end
 end
 
-@testset "_guard answers 401, 403, or the handler" begin
-    workdir = mktempdir()
-    mgr = Tokens.open_token_manager(workdir)
-    ok = () -> json_response(200, Dict("status" => "ok"))
-    app = AppState(workdir, nothing, nothing, mgr,
-                   Dict{String, SSE.EmbeddedEngine}(), ReentrantLock(), true)
-    request(token) = token === nothing ? HTTP.Request("GET", "/api/v1/datasets") :
-                                         HTTP.Request("GET", "/api/v1/datasets", ["Authorization" => "Bearer $token"])
-
-    reader = Tokens.create_token!(mgr, "reader", ["read:*"])
-    writer = Tokens.create_token!(mgr, "writer", ["write:corpus_es"])
-    expired = Tokens.create_token!(mgr, "past", ["admin:*"]; expires_at="2000-01-01T00:00:00")
-
-    # No token, an unknown token, and an expired token are all 401: a caller without a valid
-    # token learns nothing from the difference between them.
-    @test _guard(ok, request(nothing), app, :read, "*").status == 401
-    @test _guard(ok, request("not-a-token"), app, :read, "*").status == 401
-    @test _guard(ok, request(expired), app, :read, "*").status == 401
-
-    # A valid token without the permission is 403, and the response names what was required,
-    # because its holder is a legitimate caller.
-    resp = _guard(ok, request(reader), app, :write, "corpus_es")
-    @test resp.status == 403
-    @test JSON.parse(String(resp.body)).required == "write:corpus_es"
-
-    @test _guard(ok, request(reader), app, :read, "corpus_es").status == 200
-    @test _guard(ok, request(writer), app, :write, "corpus_es").status == 200
-    @test _guard(ok, request(writer), app, :read, "*").status == 403
-
-    # A token presented without the "Bearer " prefix is accepted, as the header parser allows
-    @test _guard(ok, HTTP.Request("GET", "/x", ["Authorization" => reader]), app, :read, "*").status == 200
-
-    # With authentication disabled the handler runs and no token is consulted
-    app.auth_enabled[] = false
-    @test _guard(ok, request(nothing), app, :read, "*").status == 200
-
-    Tokens.close_token_manager(mgr)
-    rm(workdir; recursive=true, force=true)
-end
-
-@testset "every /api/v1 route is registered through _guard" begin
-    # The authorization table is the route block of `run_server`, so the invariant that matters
-    # is structural: a route added without a guard is a route that answers without a token.
+@testset "every /api/v1 route runs through _route, and none asks for a token" begin
+    # `_route` runs the handler in the newest world, so that a route sees the methods of a plugin
+    # loaded after the server started. A route registered without it would not.
     src = read(joinpath(@__DIR__, "..", "src", "server.jl"), String)
     routes = [m.match for m in eachmatch(r"@(get|post|delete|put) \"[^\"]+\"[^\n]*", src)]
     api = filter(r -> occursin("\"/api/v1", r), routes)
     open_routes = filter(r -> !occursin("\"/api/v1", r), routes)
 
-    @test length(api) == 45
-    @test all(r -> occursin("_guard(", r), api)
-    # Health and metrics stay open on purpose: a supervisor and a metrics collector have no
-    # token, and refusing them would report a healthy server as down.
+    @test length(api) == 38
+    @test all(r -> occursin("_route(", r), api)
+    @test _route(() -> :ran) === :ran
     @test sort([match(r"\"([^\"]+)\"", r).captures[1] for r in open_routes]) ==
           ["/healthz", "/metrics", "/readyz"]
+    # The server has no tokens: no route of them, no module, and no state of them.
+    @test !any(r -> occursin("tokens", r), api)
+    @test !isdefined(SimilaritySearchServer, :Tokens)
+    @test !(:token_mgr in fieldnames(AppState)) && !(:auth_enabled in fieldnames(AppState))
+    @test !isfile(joinpath(@__DIR__, "..", "src", "tokens.jl"))
+end
+
+@testset "serve warns when it listens outside the loopback interface" begin
+    loopback = SimilaritySearchServer.is_loopback_host
+    @test all(loopback, ("127.0.0.1", "127.8.9.10", "localhost", "LOCALHOST", "::1", "[::1]"))
+    @test !any(loopback, ("0.0.0.0", "192.168.1.20", "10.0.0.5", "::", "example.org", "1127.0.0.1", ""))
+    # The warning itself: one record, which says that every route is open on that address.
+    warn = SimilaritySearchServer.warn_open_host
+    @test @test_logs((:warn, r"no authentication.*0\.0\.0\.0.*every route is open to whoever can reach 0\.0\.0\.0:8080"),
+                     warn("0.0.0.0", 8080))
+    @test @test_logs(warn("127.0.0.1", 8080)) == false
 end
 
 
@@ -381,52 +403,39 @@ end
 
 
 # ---------------------------------------------------------------------------------------
-# The declared meta schema (CHANGELOG.md §4.5) crossing the wire: the engine owns the type, this
-# package only translates the request into it and reports it back.
+# The filter of a request (CHANGELOG.md §5.4, PLAN.md §5.18): a JSON object over the fields of a
+# record, as the function `record -> Bool` that the engine takes.
 # ---------------------------------------------------------------------------------------
 
-@testset "a meta schema crosses the wire as the engine's own declaration" begin
-    declared = parse_meta_schema(Dict{String,Any}("meta_schema" => [
-        Dict("name" => "year", "type" => "int64"),
-        Dict("name" => "lang", "type" => "string"),
-        Dict("name" => "when", "type" => "timestamp"),
-    ]))
-    @test declared isa SSE.MetaSchema
-    @test [f.name for f in declared.fields] == ["year", "lang", "when"]
-    @test [f.type for f in declared.fields] == [:int64, :string, :timestamp]
+@testset "a filter of a request compares the fields of a record" begin
+    record = SSE.Schema.MetadataRecord(Int32(7), "d7", ["lang=es", "year=2020"])
+    @test _filter_predicate(nothing) === nothing
+    @test _filter_predicate(Dict("doc_id" => "d7"))(record)
+    @test !_filter_predicate(Dict("doc_id" => Dict("neq" => "d7")))(record)
+    @test _filter_predicate(Dict("_id" => Dict("gte" => 5, "lt" => 8)))(record)
+    @test _filter_predicate(Dict("keywords" => "lang=es"))(record)
+    @test _filter_predicate(Dict("keywords" => ["lang=es", "year=2020"]))(record)
+    @test !_filter_predicate(Dict("keywords" => ["lang=es", "year=2021"]))(record)
+    @test _filter_predicate(Dict("keywords" => Dict("any" => ["lang=en", "lang=es"])))(record)
+    @test !_filter_predicate(Dict("keywords" => Dict("all" => ["lang=en", "lang=es"])))(record)
+    @test _filter_predicate(Dict("keywords" => Dict("all" => ["lang=es"]), "doc_id" => Dict("in" => ["d7", "d8"])))(record)
 
-    # A dataset that declares nothing gets the empty declaration, which is what every one
-    # of them had before this existed
-    @test isempty(parse_meta_schema(Dict{String,Any}()))
-
-    # Malformed declarations are invalid requests, which the handler answers as 400
-    @test_throws SSE.InvalidOption parse_meta_schema(Dict{String,Any}("meta_schema" => "year:int64"))
-    @test_throws SSE.InvalidOption parse_meta_schema(Dict{String,Any}("meta_schema" => [Dict("name" => "year")]))
-    @test_throws SSE.InvalidOption parse_meta_schema(Dict{String,Any}("meta_schema" => [Dict("name" => "year", "type" => "int32")]))
-    @test engine_error_response(SSE.InvalidOption(:meta_schema, "x")).status == 400
-
-    # And it reports back in the shape it arrived in
-    @test serialize_meta_schema(declared) == [
-        Dict("name" => "year", "type" => "int64"),
-        Dict("name" => "lang", "type" => "string"),
-        Dict("name" => "when", "type" => "timestamp"),
-    ]
-    @test serialize_meta_schema(SSE.MetaSchema()) == []
-end
-
-@testset "a filter compares in the declared type" begin
-    record = SSE.Schema.MetadataRecord(Int32(1), 1, "d1", String[], String[])
-    meta = Dict("when" => "2026-01-02T00:00:00")
-    declared = parse_meta_schema(Dict{String,Any}("meta_schema" => [Dict("name" => "when", "type" => "timestamp")]))
-
-    # One instant, two spellings: equal as instants, different as text
-    typed = _filter_predicate(Dict("when" => "2026-01-02T00:00"), declared)
-    untyped = _filter_predicate(Dict("when" => "2026-01-02T00:00"), SSE.MetaSchema())
-    @test typed(record, meta)
-    @test !untyped(record, meta)
-
-    ranged = _filter_predicate(Dict("when" => Dict("gte" => "2026-01-01T00:00:00")), declared)
-    @test ranged(record, meta)
+    # A record has no other field, so a condition on one is an invalid request, not an empty result.
+    e = try _filter_predicate(Dict("year" => Dict("gte" => 2020))) catch e; e end
+    @test e isa SSE.InvalidOption && e.option === :filter && occursin("\"year\"", e.msg)
+    @test_throws SSE.InvalidOption _filter_predicate("lang=es")
+    # A comparison that the engine does not read, and a value that it cannot compare, are
+    # invalid requests too: the first one would match every item, and the second one would
+    # raise a `MethodError` inside the search.
+    for bad in (Dict("_id" => Dict("ge" => 5)), Dict("_id" => "7"), Dict("_id" => Dict("gte" => "7")),
+                Dict("_id" => true), Dict("doc_id" => 7), Dict("doc_id" => Dict("in" => "d7")),
+                Dict("doc_id" => Dict("in" => ["d7", 8])), Dict("keywords" => 7), Dict("keywords" => ["a", 1]),
+                Dict("keywords" => Dict("all" => "a")), Dict("keywords" => Dict("none" => ["a"])))
+        @test_throws SSE.InvalidOption _filter_predicate(bad)
+    end
+    @test _filter_predicate(Dict("doc_id" => Dict("gte" => "d5", "nin" => ["d9"])))(record)
+    @test !_filter_predicate(Dict{String,Any}("keywords" => Dict{String,Any}("all" => Any[], "any" => Any[])))(record)
+    @test engine_error_response(e).status == 400
 end
 
 
@@ -463,9 +472,7 @@ end
 
 @testset "a search waits for a slot instead of joining an unbounded crowd" begin
     workdir = mktempdir()
-    mgr = Tokens.open_token_manager(workdir)
-    app = AppState(workdir, nothing, nothing, mgr,
-                   Dict{String, SSE.EmbeddedEngine}(), ReentrantLock(), false, 3)
+    app = AppState(workdir, nothing, nothing, Dict{String, SSE.EmbeddedEngine}(), ReentrantLock(), 3)
 
     running = Threads.Atomic{Int}(0)
     peak = Threads.Atomic{Int}(0)
@@ -493,7 +500,6 @@ end
     @test app.queries_running[] == 0
     @test _with_query_slot(() -> :ok, app) === :ok
 
-    Tokens.close_token_manager(mgr)
     rm(workdir; recursive=true, force=true)
 end
 
@@ -513,6 +519,9 @@ import SimilaritySearchClient as Client
         engine_category = nameof(supertype(T))
         @test nameof(supertype(Client.ERROR_KINDS[name])) == engine_category
     end
+    # And no other: an error that the engine removed, or one of the server's own, is not a `kind`.
+    @test Set(keys(Client.ERROR_KINDS)) == Set(string(nameof(T)) for T in engine_types)
+    @test !any(n -> isdefined(Client, n), (:NoIndex, :AccessDenied, :Unauthenticated, :Forbidden))
 end
 
 
@@ -550,17 +559,17 @@ end
 
 @testset "the wire's follower requests map onto the engine's specs" begin
     parse(d) = Server.parse_follower_request(Dict{String,Any}(d))
-    p = parse(Dict("name" => "by_repo", "kind" => "partition", "source" => "meta:repo", "disjoint" => false))
+    p = parse(Dict("name" => "by_repo", "kind" => "partition", "source" => "keyword_field:repo", "disjoint" => false))
     @test p.name == "by_repo"
-    @test p.spec == SSE.PartitionFollower(SSE.MetaValue("repo"); disjoint=false)
+    @test p.spec == SSE.PartitionFollower(SSE.KeywordField("repo"); disjoint=false)
     @test p.policy == SSE.OnIndex()
-    @test parse(Dict("name" => "g", "kind" => "partition", "source" => "doc_id", "graph_min" => 50)).spec ==
-          SSE.PartitionFollower(SSE.DocId(); graph_min=50)
+    @test parse(Dict("name" => "g", "kind" => "partition", "source" => "doc_id")).spec == SSE.PartitionFollower(SSE.DocId())
+    @test parse(Dict("name" => "f", "kind" => "keyword", "source" => "keyword_field:tags")).spec ==
+          SSE.KeywordFollower(SSE.KeywordField("tags"))
     k = parse(Dict("name" => "kw", "kind" => "keyword", "source" => "keywords", "distance" => "dice", "policy" => "manual"))
     @test k.spec == SSE.KeywordFollower(SSE.Keywords(); distance=SSE.Dist.Sets.Dice())
     @test k.policy == SSE.Manual()
-    @test parse(Dict("name" => "kw", "kind" => "keyword", "source" => "refs")).spec == SSE.KeywordFollower(SSE.Refs())
-    @test parse(Dict("name" => "w", "kind" => "keyword", "source" => "keywords", "policy" => "on_write")).policy == SSE.OnWrite()
+    @test parse(Dict("name" => "w", "kind" => "keyword", "source" => "keywords", "policy" => "on_index")).policy == SSE.OnIndex()
     @test parse(Dict("name" => "p", "kind" => "keyword", "source" => "keywords",
                      "policy" => Dict("periodic" => Dict("seconds" => 60)))).policy == SSE.Periodic(seconds=60)
 
@@ -568,9 +577,16 @@ end
     for bad in (Dict("kind" => "partition", "source" => "keywords"),
                 Dict("name" => "x", "kind" => "tree", "source" => "keywords"),
                 Dict("name" => "x", "kind" => "partition", "source" => "title"),
-                Dict("name" => "x", "kind" => "partition", "source" => "meta:"),
+                Dict("name" => "x", "kind" => "partition", "source" => "keyword_field:"),
+                Dict("name" => "x", "kind" => "partition", "source" => "keyword_field:a=b"),
                 Dict("name" => "x", "kind" => "partition", "source" => "keywords", "distance" => "dice"),
-                Dict("name" => "x", "kind" => "keyword", "source" => "keywords", "graph_min" => 3),
+                Dict("name" => "x", "kind" => "keyword", "source" => "keywords", "disjoint" => false),
+                # Removed in 0.3.0 (PLAN.md §5.18): the sources `refs` and `meta:<field>`, the
+                # policy `on_write`, and `graph_min`.
+                Dict("name" => "x", "kind" => "keyword", "source" => "refs"),
+                Dict("name" => "x", "kind" => "partition", "source" => "meta:repo"),
+                Dict("name" => "x", "kind" => "keyword", "source" => "keywords", "policy" => "on_write"),
+                Dict("name" => "x", "kind" => "partition", "source" => "keywords", "graph_min" => 3),
                 Dict("name" => "x", "kind" => "keyword", "source" => "keywords", "distance" => "l2"),
                 Dict("name" => "x", "kind" => "partition", "source" => "keywords", "disjoint" => "no"),
                 Dict("name" => "x", "kind" => "partition", "source" => "keywords", "policy" => "hourly"),
@@ -642,7 +658,7 @@ end
                    "source" => "keywords", "policy" => "manual"))
     @test nameof(typeof(k.spec)) == :KeyCounts && k.spec.min_count == 3 && k.policy == SSE.Manual()
     @test SSE.key_source(k.spec) isa SSE.Keywords
-    @test nameof(typeof(parse(Dict("name" => "c", "kind" => "SSETestPlugin.key_counts", "source" => "refs")).spec)) == :KeyCounts
+    @test nameof(typeof(parse(Dict("name" => "c", "kind" => "SSETestPlugin.key_counts", "source" => "doc_id")).spec)) == :KeyCounts
     # A plugin that is not loaded is not found; a name that the plugin lacks, or an option that its
     # constructor refuses, is a bad request.
     @test_throws SSE.PluginNotLoaded parse(Dict("name" => "d", "kind" => "keyword", "source" => "Nope.decade"))
@@ -658,6 +674,6 @@ end
     msg = parse(Dict("name" => "d", "kind" => "keyword", "source" => Dict("name" => "keywords", "x" => 1)))
     @test msg isa String && occursin("only a key source of a plugin", msg)
     @test parse(Dict("name" => "d", "kind" => "keyword", "source" => Dict("name" => "keywords"))).spec isa SSE.KeywordFollower
-    # A field of meta with a dot is the engine's.
-    @test SSE.key_source(parse(Dict("name" => "d", "kind" => "keyword", "source" => "meta:a.b")).spec) == SSE.MetaValue("a.b")
+    # A keyword field with a dot is the engine's.
+    @test SSE.key_source(parse(Dict("name" => "d", "kind" => "keyword", "source" => "keyword_field:a.b")).spec) == SSE.KeywordField("a.b")
 end

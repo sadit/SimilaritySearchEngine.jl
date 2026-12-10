@@ -9,15 +9,18 @@ const SSE = SimilaritySearchEngine
 const SETTINGS = Dict{String,Any}()
 setup(settings::Dict{String,Any}) = (empty!(SETTINGS); merge!(SETTINGS, settings); nothing)
 
-"The decade of an integer field of `meta`: 1987 is 1980s. An item without it has no key."
+"""
+The decade of an integer value of a keyword field: with the field `year`, the keyword
+`year=1987` gives the key `1980s`. An item without a keyword of that field has no key.
+"""
 struct Decade <: SSE.KeySource
     field::String
 end
 Base.show(io::IO, s::Decade) = print(io, "Decade(", repr(s.field), ")")
 
 function SSE.keys_of(s::Decade, item::SSE.StoredItem)
-    year = get(item.meta, s.field, nothing)
-    year isa Integer ? string(10 * fld(year, 10), "s") : nothing
+    years = (tryparse(Int, v) for v in SSE.keys_of(SSE.KeywordField(s.field), item))
+    String[string(10 * fld(y, 10), "s") for y in years if y !== nothing]
 end
 
 """

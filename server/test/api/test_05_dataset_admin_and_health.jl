@@ -22,7 +22,7 @@ using JSON
 
         data_path = joinpath(@__DIR__, "..", "..", "..", "test", "data", "frankenstein.jsonl")
         docs = [JSON.parse(line) for line in readlines(data_path)[1:5]]
-        resp = HTTP.post("$base_url/datasets/admin_test_ds/append", [], JSON.json(Dict("items" => docs)))
+        resp = HTTP.post("$base_url/datasets/admin_test_ds/append", [], JSON.json(Dict("items" => _items(docs, "vector"))))
         @test resp.status == 200
 
         resp = HTTP.post("$base_url/datasets/admin_test_ds/delete", [], JSON.json(Dict("_id" => 1)))
@@ -71,7 +71,7 @@ using JSON
         end
         @test resp.status == 400
 
-        # 6. /exists reports existence + tombstone status without a full metadata fetch.
+        # 6. /exists reports existence + tombstone status without the payload that a fetch reads.
         resp = HTTP.get("$base_url/datasets/admin_test_ds/exists?ids=1,2,999,frankenstein_2")
         @test resp.status == 200
         results = JSON.parse(String(resp.body)).results
@@ -84,7 +84,7 @@ using JSON
         # 7. GET .../log (CHANGELOG.md §1's admin `log` command, backs `similarity-search-ctl
         # log`): Telemetry.log_operation is now wired into search/append/ftsearch/delete,
         # so this dataset's append+delete above (plus a search here) already left real
-        # op_log entries -- newest first, real distance-evaluation/timing/token fields.
+        # op_log entries -- newest first, with the distance evaluations and the time of each one.
         resp = HTTP.post("$base_url/datasets/admin_test_ds/search", ["Authorization" => "Bearer admin-log-test-token"], JSON.json(Dict("vector" => docs[1].vector, "k" => 3)))
         @test resp.status == 200
 
@@ -96,12 +96,10 @@ using JSON
 
         search_entry = log_body.entries[1]
         @test search_entry.details.index_uuid == "admin_test_ds"
-        # The log identifies the caller without carrying what they presented: the token of
-        # that request appears as its fingerprint, and never as itself.
-        @test search_entry.details.token_fingerprint == "484fe328e19dd3b7"
-        @test !occursin("admin-log-test-token", String(resp.body))
-        # Authentication is disabled in this suite, so the token resolves to no user
-        @test search_entry.details.user === nothing
+        # The server has no tokens (PLAN.md §5.18): it does not read the `Authorization` header
+        # of that request, and a record does not say who made the request.
+        @test !haskey(search_entry.details, :token_fingerprint) && !haskey(search_entry.details, :user)
+        @test !occursin("admin-log-test-token", String(copy(resp.body)))
         @test search_entry.details.distance_name !== nothing
         @test search_entry.details.dimension == length(docs[1].vector)
         @test search_entry.details.distance_evaluations > 0
@@ -109,8 +107,11 @@ using JSON
 
         append_entry = log_body.entries[3]
         @test append_entry.details.items_inserted == 5
-        @test append_entry.details.token_fingerprint === nothing # no Authorization header on that request
-        @test append_entry.details.user === nothing
+        @test sort!(collect(String.(keys(append_entry.details)))) ==
+              ["dimension", "distance_evaluations", "distance_name", "elapsed_seconds", "index_uuid", "items_inserted"]
+        # The routes of the tokens do not exist.
+        @test HTTP.get("$base_url/admin/tokens"; status_exception=false).status in (404, 405)
+        @test HTTP.post("$base_url/admin/tokens", [], "{}"; status_exception=false).status in (404, 405)
 
         # The same search is in /metrics, with the distance computations it performed: the
         # figure §5.8 asked for, which the engine reports through SearchStats.

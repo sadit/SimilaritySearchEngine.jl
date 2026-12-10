@@ -9,6 +9,10 @@ The functions have the names, the arguments and the result types of the engine's
 
 ## 1. Installation
 
+The version of the package is 0.2.0 since 2026-12-09. It follows the server 0.3.0, and its
+functions and types changed with it: this page says "until version 0.3.0" of the server for
+each change. The version before it, 0.1.0, is the client of the server 0.2.
+
 The package is not registered. Add it from a copy of this repository, or from the repository URL with its subdirectory:
 
 ```julia
@@ -23,26 +27,27 @@ Pkg.add(url="https://github.com/sadit/SimilaritySearchEngine.jl", subdir="server
 ```julia
 using SimilaritySearchClient
 
-conn = Connection("http://127.0.0.1:8080")             # token="..." if the server requires one
-h = create_project(conn, "papers"; index_type="searchgraph", partition_by="repo")
-append_items!(h, [DenseItem(v; doc_id="p$i", meta=Dict("repo" => r))
+conn = Connection("http://127.0.0.1:8080")             # the server has no authentication
+h = create_project(conn, "papers"; index_type="searchgraph")
+append_items!(h, [DenseItem(v; doc_id="p$i", keywords=["repo=$r"])
                   for (i, (v, r)) in enumerate(zip(vectors, repos))])
 
 search(h, q, 10)                                       # Vector{SearchResult}
-search(h, q, 10; partition="repo-a")                   # one partition
-search(h, q, 10; filter=Dict("year" => Dict("gte" => 2020)))
+search(h, q, 10; filter=Dict("keywords" => "repo=repo-a"))
 search(h, queries, 10)                                 # one inner vector per query
-fetch_items(h, ["p1", "p2"])                           # Vector{StoredItem}
+fetch_items(h, ["p1", "p2"])                           # Vector{StoredItem}, with the vectors
 exists(h, ["p1", 3])                                   # Vector{ExistsResult}
 delete_item!(h, 3)
 calibrate!(h; levels=0.9)                              # Vector{CalibrationLevel}, one element
-partitions(h)                                          # (name, items, graph) per partition
 
 t = create_project(conn, "papers_text"; index_type="bm25_invfile")
 append_items!(t, [TextItem(s; doc_id="p$i") for (i, s) in enumerate(texts)])
-ftsearch(t, "redes neuronales", 5)
+hits = ftsearch(t, "redes neuronales", 5)
+[texts[parse(Int, r.doc_id[2:end])] for r in hits]     # the application keeps the texts
 hybrid_search(h, t; vector=q, text="redes neuronales", k=5)
 ```
+
+An item has what is indexed, a `doc_id` and `keywords`, as in the engine. The client sends these fields and no other. The server ignores no field of a request: `submit_job(conn, kind; params...)` sends the parameters that it receives, and a parameter that the kind of job does not take raises `InvalidOption`. The application keeps the other fields of a document in its own storage, and it reads them with the `doc_id` of a result. A value that a filter or a partition needs goes in `keywords`, as `repo=repo-a`. Section 7 shows how to search the items of one value with a partition follower. A text dataset keeps the index of its texts, and not the texts: the application keeps them, and reads them with the `doc_id` of a result, as the last line of the text dataset above does. Until version 0.3.0, on 2026-12-09, an item had `meta` and `refs`, and a dataset had `meta_schema` and `partition_by`. The functions `meta_schema`, `partition_field`, `partition_graph_min`, `partitions` of a dataset and `migrate_partitions!` were removed with them.
 
 `open_project(conn, "papers")` returns the handle of a dataset that already exists. `list_projects(conn)` returns the ids of the datasets of the server. `project_info(h)` returns the descriptor of a dataset. `delete_project!(h)` deletes a dataset.
 
@@ -64,20 +69,24 @@ The client sends each call to the server. The server does not accept every argum
 | function | in the engine | in the client |
 | :--- | :--- | :--- |
 | `append_items!` | appends; `index!` indexes | appends and indexes; `index!` does nothing |
-| `search`, `ftsearch` | `filter` is a `(record, meta) -> Bool` function | `filter` is a filter object of the server, such as `Dict("year" => Dict("gte" => 2020))` |
+| `search`, `ftsearch` | `filter` is a `record -> Bool` function | `filter` is a filter object of the server over `_id`, `doc_id` and `keywords`, such as `Dict("keywords" => "repo=repo-a")` |
 | `search`, `ftsearch` | `minrecall`, `candidates`, `stats` | not accepted |
 | `search`, `ftsearch` | a deleted item is returned with `deleted=true` | the server does not return deleted items |
 | `search` with several queries | one parallel pass under the write lock | one request per query, at most `ntasks` at a time |
 | `search` | | `beamsearch_overrides`, for example `(bsize=64,)`, as in the HTTP API |
 | `ftsearch` | a string or a list of tokens | a string |
-| `fetch_items` | `payload` is the vector or the text | `payload` is `nothing` |
+| `vocabulary_report` | `texts` measures the texts that the caller gives | no keyword; the report has the counters of the queries |
 | `calibrate!` | several `levels` in one call | one level per call |
 | `create_project` | a `ProjectSpec`, such as `DenseVectors(Dist.NormCosine(); storage=Quantized(SQ(4)))` | the fields of the server: `index_type`, `distance`, `storage` |
 | `close_project!` | closes the RocksDB database | does nothing |
 | `allknn`, `fft`, `neardup` | run in the calling process | run as a job on the server (section 5) |
 | `fft` | `start` and `verbose` keywords | not accepted |
 
-A filtered search on the server reads `max(5k, k+20)` candidates before it applies the filter, so a result can have fewer than `k` items.
+A filtered search on the server reads `max(5k, k+20)` candidates before it applies the filter, so a result can have fewer than `k` items. "Filters" in the [server manual](manual.qmd#filters) lists the conditions of a filter object. A condition on a field that an item does not have raises `InvalidOption`.
+
+`fetch_items` returns `StoredItem`s with the fields of the engine: `_id`, `doc_id`, `keywords` and `payload`. `payload` is the vector that was indexed. It is `nothing` for a dataset that does not keep it: a text dataset, and a quantized or sketched dataset without `keep_vectors`. Until version 0.3.0 the server did not send it.
+
+`vocabulary_report(t)` takes no keywords. Until version 0.3.0 it took `scan` and `sample`, which read the documents that a text dataset stored. The engine's keyword `texts` does not exist in the client, because the server has no route that takes texts.
 
 ## 4. Errors
 
@@ -85,7 +94,7 @@ The client raises the error types of the engine, with the same names and the sam
 
 ```julia
 try
-    search(h, q, 10; partition="repo-x")
+    search(open_follower(h, "by_repo=repo-x"), q, 10)
 catch e
     e isa UnknownPartition || rethrow()
     println(e.msg)                # the message lists the closest partition names
@@ -99,9 +108,10 @@ The server sends the name of the engine's type in the `kind` field of its error 
 | 400 | `RequestRejected` | `InvalidRequest` |
 | 404 | `ResourceNotFound`, for example a dataset that does not exist | `NotFound` |
 | 409 | `StateConflict` | `ConflictingState` |
-| 401, 403 | `Unauthenticated`, `Forbidden` | `AccessDenied` |
 | 500 | `ServerFailure` | none |
 | other | `UnexpectedResponse` | none |
+
+The server has no authentication, so it answers no `401` and no `403`. Such a status comes from an application or a proxy in front of the server, and it raises `UnexpectedResponse`. Until version 0.2.0 of the client, `Connection` took a `token`, and the client had the types `AccessDenied`, `Unauthenticated` and `Forbidden`.
 
 All of them are subtypes of `RemoteError`. A connection that fails, for example because no server listens on the address, raises the exception of HTTP.jl.
 
@@ -124,7 +134,7 @@ rows1, rows2 = fetch(t1), fetch(t2)
 
 A job that fails raises `JobFailed`. Its `exit_code` is the exit status of the job's process, and its `category` is the engine error category that this status names: `2` is `InvalidRequest`, `4` is `NotFound`, `5` is `ConflictingState` and `70` is `StorageFailure`. Other statuses have no category; `1` is a dataset directory that does not exist. For example, `fft` on a text dataset fails with `exit_code == 2` and `category === InvalidRequest`. The message of the engine error stays in the output of the process on the server.
 
-`dump_project(h)` writes a copy of the dataset to a bundle directory on the server, and `load_project(conn, bundle_dir, "copy")` creates a dataset from it and loads it. The bundle is not sent over HTTP: `bundle_dir` is a path on the server's file system. `load_project` needs the `admin` permission.
+`dump_project(h)` writes a copy of the dataset to a bundle directory on the server, and `load_project(conn, bundle_dir, "copy")` creates a dataset from it and loads it. The bundle is not sent over HTTP: `bundle_dir` is a path on the server's file system.
 
 The functions that work with any job are these:
 
@@ -135,7 +145,7 @@ The functions that work with any job are these:
 | `job_info(conn, id)` | the state of the job (`:queued`, `:running`, `:blocked`, `:completed`, `:failed`) and its record |
 | `job_result(conn, id)` | the result of a completed job, as the text the server sends |
 | `list_jobs(conn; status, kind)` | the jobs of the server |
-| `cancel_job!`, `kill_job!`, `block_job!`, `resume_job!` | the control routes; they need the `admin` permission |
+| `cancel_job!`, `kill_job!`, `block_job!`, `resume_job!` | the control routes; a job has no owner, so any caller controls any job |
 
 ## 6. Size of a Search
 
@@ -148,14 +158,13 @@ The server compresses a large response with gzip, and HTTP.jl decompresses it. T
 A follower of a dataset reads the items of the dataset and organizes them by keys. A partition follower restricts a search to the items of one key. A keyword follower indexes the keys of each item in an inverted file. The [architecture page](../architecture.qmd#leader-and-follower-datasets) describes both kinds. The client has the functions of the engine for them:
 
 ```julia
-f = create_follower(h, "by_repo"; kind="partition", source="meta:repo", disjoint=false)
+f = create_follower(h, "by_repo"; kind="partition", source="keyword_field:repo", disjoint=false)
 kw = create_follower(t, "kw"; kind="keyword", source="keywords", policy="manual")
 
 v = open_follower(h, "by_repo=unicach")          # RemoteFollowerView
-search(v, q, 10)                                 # one partition of a dense dataset
+search(v, q, 10)                                 # one partition of a dense dataset, an exact scan
 ftsearch(open_follower(t, "by_repo=unicach"), "redes neuronales", 10)  # a text dataset
-calibrate!(v; levels=0.9)                        # the graph of the partition
-partitions(f)                                    # (name, items, graph) per partition
+partitions(f)                                    # (name, items) per partition
 
 search(kw, ["Elizabeth", "Geneva"], 10; t=1)     # items ranked by their keys
 posting_list(kw, "Elizabeth"; limit=100)         # Vector{Int32}, in ascending order
@@ -166,10 +175,9 @@ follower_status(kw).lag                          # items not processed yet
 sync!(kw)                                        # processes them; returns their number
 rebuild_follower!(t, "kw")
 delete_follower!(t, "kw")
-migrate_partitions!(h, "repo"; disjoint=true)    # the partitions of partition_by, to a follower
 ```
 
-`create_follower`, `rebuild_follower!`, `delete_follower!` and `migrate_partitions!` need the `admin` permission. `sync!` and `calibrate!` need the `write` permission.
+The source `keyword_field:repo` is the engine's `KeywordField("repo")`: the keys of an item are the values `v` of its keywords `repo=v`. The other sources are `keywords` and `doc_id`. A partition has no graph: the server searches it with an exact scan of its members, so `calibrate!` of a view and the keyword `minrecall` of its `search` were removed in version 0.3.0.
 
 `posting_list` of a frequent key in a large dataset can return most of the items of the dataset in one response. Pass `limit` when only some of them are needed.
 
@@ -177,9 +185,9 @@ The differences with the engine are these:
 
 | function | in the engine | in the client |
 | :--- | :--- | :--- |
-| `create_follower` | a spec, such as `PartitionFollower(MetaValue("repo"); disjoint=false)` | the names of the HTTP API: `kind="partition", source="meta:repo", disjoint=false` |
+| `create_follower` | a spec, such as `PartitionFollower(KeywordField("repo"); disjoint=false)` | the names of the HTTP API: `kind="partition", source="keyword_field:repo", disjoint=false` |
 | `open_follower(h, "name=value")` | raises `UnknownPartition` for a value that is not a partition | does not check the value; the first search with it raises `UnknownPartition` |
-| `search` of a view | a filter function, `minrecall`, `candidates`, `stats` | a filter object and `minrecall` |
+| `search` of a view | a filter function, `candidates`, `stats` | a filter object |
 | `FollowerStatus` | `error` is the last failure of `sync!` | `error` also reports a follower that the server could not open |
 | `close_follower!` | closes the database of the follower | does nothing |
 | `attach_follower!` | exists | not available; the commands `rebuild` and `load` of `similarity-search` use it |
@@ -199,12 +207,12 @@ A plugin that the server has not loaded raises `PluginNotLoaded`. The [server ma
 
 ## 8. What the Client Does Not Cover Yet
 
-- The administration routes: tokens, unloading and reloading a dataset, and the operation log. The Python client in `server/python/` covers them.
+- The administration routes: unloading and reloading a dataset, and the operation log. The Python client in `server/python/` covers them.
 - The jobs `searchbatch`, `closestpair` and `build` have no function of their own. The server accepts them with an explicit command line, which `submit_job(conn, kind; command=[...])` sends.
 
 ## 9. Tests
 
-The package's own tests need no server: they check the error mapping, the shape of the items sent, and the options checked before a request. The tests against a server are part of the full level of the server's suite (`server/test/api/test_17_julia_client.jl`), which starts one.
+The package's own tests need no server: they check the error mapping, the shape of the items sent and of the items fetched, and the options checked before a request. The tests against a server are part of the full level of the server's suite (`server/test/api/test_17_julia_client.jl`), which starts one.
 
 ```bash
 julia --project=server/julia -e 'using Pkg; Pkg.test()'

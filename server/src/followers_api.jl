@@ -1,8 +1,8 @@
 # Followers over HTTP (CHANGELOG.md §5.12, issue #5, phase 5a). Included in `module Server`.
 #
 # A follower is processed in this process, because a job is a read-only subprocess. `OnIndex`
-# and `OnWrite` run inside the request that writes the leader (`append` calls `index!`), and
-# `Periodic` runs in the task that `start_follower_task!` starts.
+# runs inside the request that writes the leader (`append` calls `index!`), and `Periodic` runs
+# in the task that `start_follower_task!` starts.
 
 "The default of `[followers] check_seconds`: how often `serve` looks for periodic followers to process."
 const DEFAULT_FOLLOWER_CHECK_SECONDS = 10.0
@@ -36,7 +36,13 @@ end
 
 # --- Wire format -----------------------------------------------------------------------
 
-const _FOLLOWER_FIELDS = ("name", "kind", "source", "disjoint", "graph_min", "distance", "policy")
+const _FOLLOWER_FIELDS = ("name", "kind", "source", "disjoint", "distance", "policy")
+
+"The fields of a periodic policy: `{\"periodic\": {\"seconds\": 60, \"items\": 1000}}`."
+const _PERIODIC_FIELDS = ("seconds", "items")
+
+"The prefix of the wire name of the key source `SSE.KeywordField`: `keyword_field:<field>`."
+const KEYWORD_FIELD_PREFIX = "keyword_field:"
 
 const _SET_DISTANCES = Dict(
     "jaccard" => () -> SimilaritySearch.Dist.Sets.Jaccard(),
@@ -47,10 +53,11 @@ const _SET_DISTANCES = Dict(
 """
     parse_key_source(source) -> Union{SSE.KeySource, String}
 
-The key source that a wire name selects: `keywords`, `refs`, `doc_id`, `meta:<field>`, or
-`Plugin.name` of a plugin (CHANGELOG.md §5.13). A key source of a plugin with options is an object,
-`{"name": "Plugin.name", ...}`. A `String` result is the message of a `400`. A plugin that is not
-loaded raises `PluginNotLoaded`.
+The key source that a wire name selects: `keywords`, `doc_id`, `keyword_field:<field>`, or
+`Plugin.name` of a plugin (CHANGELOG.md §5.13). `keyword_field:lang` is `SSE.KeywordField("lang")`:
+the keys of an item are the values `v` of its keywords `lang=v` (PLAN.md §5.18). A key source of a
+plugin with options is an object, `{"name": "Plugin.name", ...}`. A `String` result is the
+message of a `400`. A plugin that is not loaded raises `PluginNotLoaded`.
 """
 function parse_key_source(source)
     if source isa AbstractDict
@@ -61,33 +68,34 @@ function parse_key_source(source)
         isempty(options) || return "only a key source of a plugin (Plugin.name) takes options; got $(repr(name)) with options"
         return parse_key_source(String(name))
     end
-    source isa AbstractString || return "'source' must be a string (keywords, refs, doc_id, meta:<field>, or Plugin.name) " *
+    source isa AbstractString || return "'source' must be a string (keywords, doc_id, keyword_field:<field>, or Plugin.name) " *
         "or an object with 'name' and the options of a key source of a plugin"
     source == "keywords" && return SSE.Keywords()
-    source == "refs" && return SSE.Refs()
     source == "doc_id" && return SSE.DocId()
-    if startswith(source, "meta:")
-        field = source[6:end]
-        isempty(field) && return "'source' meta:<field> needs the name of a field of meta"
-        return SSE.MetaValue(field)
+    if startswith(source, KEYWORD_FIELD_PREFIX)
+        field = source[(ncodeunits(KEYWORD_FIELD_PREFIX) + 1):end]
+        (isempty(field) || occursin('=', field)) &&
+            return "'source' keyword_field:<field> needs the name of a field of the keywords, a non-empty string without '='"
+        return SSE.KeywordField(field)
     end
     is_plugin_name(source) && return plugin_key_source(source, Dict{String,Any}())
-    return "unknown 'source' $(repr(source)); use keywords, refs, doc_id, meta:<field>, or Plugin.name of a plugin"
+    return "unknown 'source' $(repr(source)); use keywords, doc_id, keyword_field:<field>, or Plugin.name of a plugin"
 end
 
 """
     parse_sync_policy(policy) -> Union{SSE.SyncPolicy, String}
 
-`on_index`, `on_write`, `manual`, or `{"periodic": {"seconds": 60, "items": 1000}}`. A `String`
-result is the message of a `400`.
+`on_index`, `manual`, or `{"periodic": {"seconds": 60, "items": 1000}}`. A `String` result is
+the message of a `400`.
 """
 function parse_sync_policy(policy)
     policy === nothing && return SSE.OnIndex()
     policy == "on_index" && return SSE.OnIndex()
-    policy == "on_write" && return SSE.OnWrite()
     policy == "manual" && return SSE.Manual()
     if policy isa AbstractDict && length(policy) == 1 && haskey(policy, "periodic") && policy["periodic"] isa AbstractDict
         p = policy["periodic"]
+        unknown = sort!([string(k) for k in keys(p) if !(k in _PERIODIC_FIELDS)])
+        isempty(unknown) || return "unknown field(s) $(join(repr.(unknown), ", ")) of 'periodic'; it takes $(join(_PERIODIC_FIELDS, ", "))"
         seconds, items = get(p, "seconds", nothing), get(p, "items", nothing)
         seconds === nothing || seconds isa Real || return "'periodic.seconds' must be a number"
         items === nothing || items isa Integer || return "'periodic.items' must be an integer"
@@ -98,15 +106,15 @@ function parse_sync_policy(policy)
             sprint(showerror, e)
         end
     end
-    return "unknown 'policy' $(repr(policy)); use on_index, on_write, manual, or {\"periodic\": {\"seconds\": ..., \"items\": ...}}"
+    return "unknown 'policy' $(repr(policy)); use on_index, manual, or {\"periodic\": {\"seconds\": ..., \"items\": ...}}"
 end
 
 """
     parse_follower_request(data) -> Union{NamedTuple, String}
 
 The name, the spec and the policy of `POST /api/v1/datasets/{id}/followers` (CHANGELOG.md §5.12):
-`(name, spec, policy)`, or the message of a `400`. `kind` is `partition` (with `disjoint` and
-`graph_min`), `keyword` (with `distance`), or a kind of a plugin (CHANGELOG.md §5.13): `Plugin.name`,
+`(name, spec, policy)`, or the message of a `400`. `kind` is `partition` (with `disjoint`),
+`keyword` (with `distance`), or a kind of a plugin (CHANGELOG.md §5.13): `Plugin.name`,
 or `{"name": "Plugin.name", ...}` with its options. A plugin that is not loaded raises
 `PluginNotLoaded`.
 """
@@ -122,7 +130,7 @@ function parse_follower_request(data::AbstractDict)
     kind = get(data, "kind", nothing)
     kind_name = kind isa AbstractDict ? get(kind, "name", nothing) : kind
     if kind_name isa AbstractString && is_plugin_name(kind_name)
-        for field in ("disjoint", "graph_min", "distance")
+        for field in ("disjoint", "distance")
             haskey(data, field) && return "'$field' applies to a partition or a keyword follower; the options of a " *
                 "kind of a plugin go in the object 'kind'"
         end
@@ -137,12 +145,9 @@ function parse_follower_request(data::AbstractDict)
         haskey(data, "distance") && return "'distance' applies to a keyword follower"
         disjoint = get(data, "disjoint", true)
         disjoint isa Bool || return "'disjoint' must be true or false"
-        graph_min = get(data, "graph_min", nothing)
-        graph_min === nothing || graph_min isa Integer || return "'graph_min' must be an integer"
-        return (name=String(name), spec=SSE.PartitionFollower(source; disjoint, graph_min), policy)
+        return (name=String(name), spec=SSE.PartitionFollower(source; disjoint), policy)
     elseif kind == "keyword"
-        (haskey(data, "disjoint") || haskey(data, "graph_min")) &&
-            return "'disjoint' and 'graph_min' apply to a partition follower"
+        haskey(data, "disjoint") && return "'disjoint' applies to a partition follower"
         dname = get(data, "distance", "jaccard")
         dist = get(_SET_DISTANCES, dname isa AbstractString ? lowercase(dname) : "", nothing)
         dist === nothing && return "unknown 'distance' $(repr(dname)); use $(join(sort(collect(keys(_SET_DISTANCES))), ", "))"
@@ -202,15 +207,16 @@ function _engine_call(f::Function)
     end
 end
 
-_body(req::HTTP.Request) = (b = String(req.body); isempty(b) ? Dict{String,Any}() : JSON.parse(codeunits(b); dicttype=Dict{String,Any}))
-
 "`POST /api/v1/datasets/{id}/followers`: creates a follower (CHANGELOG.md §5.12)."
 function handle_create_follower(req::HTTP.Request, app, id::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
+    # A field that a follower does not take is refused as in every route (`check_fields`).
+    data = read_body(req, "a follower", _FOLLOWER_FIELDS...; removed=("graph_min",))
+    data isa HTTP.Response && return data
     _engine_call() do
         # A name of a plugin that is not loaded raises `PluginNotLoaded` here.
-        parsed = parse_follower_request(_body(req))
+        parsed = parse_follower_request(data)
         parsed isa String && return json_response(400, Dict("error" => parsed))
         f = lock(app.lock) do
             SSE.create_follower(handle, parsed.name, parsed.spec; policy=parsed.policy)
@@ -259,6 +265,8 @@ function handle_sync_follower(req::HTTP.Request, app, id::String, f::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
     name = _follower_base(_follower_param(f))
+    bad = read_body(req, "a synchronization of a follower")
+    bad isa HTTP.Response && return bad
     _engine_call() do
         fo = lock(() -> SSE.open_follower(handle, name), app.lock)
         n = SSE.sync!(fo)
@@ -273,6 +281,8 @@ function handle_rebuild_follower(req::HTTP.Request, app, id::String, f::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
     name = _follower_base(_follower_param(f))
+    bad = read_body(req, "a rebuild of a follower")
+    bad isa HTTP.Response && return bad
     _engine_call() do
         fo = lock(() -> SSE.rebuild_follower!(handle, name), app.lock)
         _clear_follower_error!(app, "$id/$name")
@@ -280,7 +290,7 @@ function handle_rebuild_follower(req::HTTP.Request, app, id::String, f::String)
     end
 end
 
-"`GET /api/v1/datasets/{id}/followers/{f}/partitions`: the partitions of a partition follower."
+"`GET /api/v1/datasets/{id}/followers/{f}/partitions`: the partitions of a partition follower, each with its name and its number of items."
 function handle_follower_partitions(req::HTTP.Request, app, id::String, f::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
@@ -288,8 +298,7 @@ function handle_follower_partitions(req::HTTP.Request, app, id::String, f::Strin
     _engine_call() do
         fo = lock(() -> SSE.open_follower(handle, name), app.lock)
         json_response(200, Dict("id" => id, "follower" => name,
-                                "partitions" => [Dict("name" => p.name, "items" => p.items, "graph" => p.graph)
-                                                 for p in SSE.partitions(fo)]))
+                                "partitions" => [Dict("name" => p.name, "items" => p.items) for p in SSE.partitions(fo)]))
     end
 end
 
@@ -299,7 +308,7 @@ function _follower_search(app, req::HTTP.Request, id::String, handle, k::Int, ru
     t0 = time()
     hits = _with_query_slot(() -> run(stats), app)
     Telemetry.log_request!(handle.project, nothing, "search", id, t0, nothing;
-        identity=_request_identity(app, req), distance_name=_engine_distance_name(handle.engine),
+        distance_name=_engine_distance_name(handle.engine),
         dimension=_engine_dimension(handle.engine), distance_evaluations=stats.distance_evaluations, metrics=app.metrics)
     results, insufficient = _format_results(hits, k)
     body = Dict{String,Any}("status" => "searched", "id" => id, "results" => results)
@@ -309,28 +318,32 @@ end
 
 """
 `POST /api/v1/datasets/{id}/followers/{f}/search`: with `{f} = name=value`, `search` in a
-partition of a dense leader (`vector`, `k`, `filter`, `minrecall`); with a keyword follower, a
-search by keys (`keys`, `k`, `t`, `filter`). `k` is limited by the `max_k` of the leader
-(CHANGELOG.md §5.16).
+partition of a dense leader (`vector`, `k`, `filter`), which is an exact scan of the members of
+the partition; with a keyword follower, a search by keys (`keys`, `k`, `t`, `filter`). `k` is
+limited by the `max_k` of the leader (CHANGELOG.md §5.16).
 """
 function handle_follower_search(req::HTTP.Request, app, id::String, f::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
-    data = _body(req)
+    data = read_object(req, "a search of a follower")
+    data isa HTTP.Response && return data
     bad_k = check_search_k(app, (id,), data)
     bad_k === nothing || return bad_k
     k = Int(get(data, "k", 10))
-    filter_spec = get(data, "filter", nothing)
-    filter = filter_spec === nothing ? nothing : _filter_predicate(filter_spec, SSE.meta_schema(handle))
     fname = _follower_param(f)
     response = _engine_call() do
         fo = lock(() -> SSE.open_follower(handle, fname), app.lock)
+        # The fields depend on the follower: a partition takes a vector, a keyword follower keys.
+        bad = fo isa SSE.FollowerView ?
+            check_fields(data, "a search of a partition", "vector", "k", "filter"; removed=("minrecall",)) :
+            check_fields(data, "a search of a keyword follower", "keys", "k", "t", "filter")
+        bad === nothing || return bad
+        filter = _filter_predicate(get(data, "filter", nothing))
         if fo isa SSE.FollowerView
             haskey(data, "vector") || return json_response(400, Dict("error" => "a partition search requires a 'vector' field"))
             vector = convert(Vector{Float32}, data["vector"])
-            minrecall = get(data, "minrecall", nothing)
             _follower_search(app, req, id, handle, k,
-                stats -> SSE.search(fo, vector, k; filter, candidates=FILTER_CANDIDATES(k), minrecall, stats))
+                stats -> SSE.search(fo, vector, k; filter, candidates=FILTER_CANDIDATES(k), stats))
         else
             keys_ = get(data, "keys", nothing)
             keys_ isa AbstractVector && all(x -> x isa AbstractString, keys_) ||
@@ -347,15 +360,17 @@ end
 function handle_follower_ftsearch(req::HTTP.Request, app, id::String, f::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
-    data = _body(req)
-    text = get(data, "text", nothing)
-    text isa AbstractString || return json_response(400, Dict("error" => "ftsearch requires 'text', a string"))
+    data = read_object(req, "a text search of a partition")
+    data isa HTTP.Response && return data
     bad_k = check_search_k(app, (id,), data)
     bad_k === nothing || return bad_k
+    bad = check_fields(data, "a text search of a partition", "text", "k", "filter")
+    bad === nothing || return bad
+    text = get(data, "text", nothing)
+    text isa AbstractString || return json_response(400, Dict("error" => "ftsearch requires 'text', a string"))
     k = Int(get(data, "k", 10))
-    filter_spec = get(data, "filter", nothing)
-    filter = filter_spec === nothing ? nothing : _filter_predicate(filter_spec, SSE.meta_schema(handle))
     response = _engine_call() do
+        filter = _filter_predicate(get(data, "filter", nothing))
         view = lock(() -> SSE.open_follower(handle, _follower_param(f)), app.lock)
         view isa SSE.FollowerView ||
             return json_response(400, Dict("error" => "ftsearch on a follower needs a partition: followers/{name}={value}/ftsearch"))
@@ -365,26 +380,9 @@ function handle_follower_ftsearch(req::HTTP.Request, app, id::String, f::String)
     response isa HTTP.Response ? response : json_response(200, response)
 end
 
-"`POST /api/v1/datasets/{id}/followers/{name=value}/calibrate`: calibrates the graph of a partition."
-function handle_follower_calibrate(req::HTTP.Request, app, id::String, f::String)
-    handle = _leader_or_404(app, id)
-    handle isa HTTP.Response && return handle
-    data = _body(req)
-    minrecall = Float64(get(data, "minrecall", 0.9))
-    numqueries = Int(get(data, "numqueries", 64))
-    ksearch = Int(get(data, "ksearch", 10))
-    _engine_call() do
-        view = lock(() -> SSE.open_follower(handle, _follower_param(f)), app.lock)
-        view isa SSE.FollowerView ||
-            return json_response(400, Dict("error" => "calibrate on a follower needs a partition: followers/{name}={value}/calibrate"))
-        baseline, calibration = _calibration_response(only(SSE.calibrate!(view; levels=minrecall, numqueries, ksearch)))
-        json_response(200, Dict("status" => "calibrated", "id" => id, "follower" => _follower_param(f),
-                                "baseline" => baseline, "calibration" => calibration))
-    end
-end
-
 function _postings_params(req::HTTP.Request)
-    params = HTTP.queryparams(HTTP.URI(req.target))
+    params = read_query(req, "a posting list", "key", "limit")
+    params isa HTTP.Response && return params
     key = get(params, "key", nothing)
     key === nothing && return "postings requires the query parameter 'key'"
     limit = get(params, "limit", nothing)
@@ -400,6 +398,7 @@ function handle_follower_postings(req::HTTP.Request, app, id::String, f::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
     p = _postings_params(req)
+    p isa HTTP.Response && return p
     p isa String && return json_response(400, Dict("error" => p))
     _engine_call() do
         fo = lock(() -> SSE.open_follower(handle, _follower_base(_follower_param(f))), app.lock)
@@ -416,26 +415,11 @@ function handle_postings(req::HTTP.Request, app, id::String)
     handle = _leader_or_404(app, id)
     handle isa HTTP.Response && return handle
     p = _postings_params(req)
+    p isa HTTP.Response && return p
     p isa String && return json_response(400, Dict("error" => p))
     key = SSE.payload_kind(handle.engine) === :sparse ? tryparse(Int, p.key) : p.key
     key === nothing && return json_response(400, Dict("error" => "the key of a sparse dataset is a dimension (an integer)"))
     _engine_call(() -> json_response(200, Dict("id" => id, "key" => p.key, "ids" => SSE.posting_list(handle, key; limit=p.limit))))
-end
-
-"`POST /api/v1/datasets/{id}/migrate-partitions`: moves the partitions inside a dataset to a follower."
-function handle_migrate_partitions(req::HTTP.Request, app, id::String)
-    handle = _leader_or_404(app, id)
-    handle isa HTTP.Response && return handle
-    data = _body(req)
-    name = get(data, "name", nothing)
-    name isa AbstractString || return json_response(400, Dict("error" => "'name' must be the name of the new follower"))
-    disjoint = get(data, "disjoint", nothing)
-    disjoint isa Bool || return json_response(400, Dict("error" =>
-        "'disjoint' is required, true or false: a migration does not choose the kind of partition"))
-    _engine_call() do
-        f = lock(() -> SSE.migrate_partitions!(handle, name; disjoint), app.lock)
-        json_response(200, merge(Dict{String,Any}("status" => "migrated"), follower_status_dict(app, SSE.follower_status(f))))
-    end
 end
 
 "`GET /api/v1/datasets/{id}/group`: the leader and the status of all its followers."

@@ -32,7 +32,7 @@ kw_has(i, key) = i % 13 != 0 && key in kw_keys(i)
         delete_item!(h, 30)
         r30 = [r for r in search(f, ["ten"], 10) if r._id == 30]
         @test only(r30).deleted
-        @test all(r -> r._id > 30, search(f, ["ten"], 10; filter=(rec, meta) -> rec._id > 30, candidates=10))
+        @test all(r -> r._id > 30, search(f, ["ten"], 10; filter=rec -> rec._id > 30, candidates=10))
         @test_throws UnsupportedOperation open_follower(h, "kw=three")
 
         # New items reach the follower when they become searchable (OnIndex): an exact leader
@@ -64,14 +64,14 @@ end
     mktempworkdir() do workdir
         rows = [JSON.parse(l) for l in readlines(FRANKENSTEIN_PATH)[1:50]]
         h = create_project(workdir, "txt", TextDocuments(FitFromCorpus()))
-        append_items!(h, [TextItem(r["text"]; doc_id=r["doc_id"], keywords=r["keywords"],
-                                   meta=Dict{String,Any}("tags" => ["t$(i % 4)", "u$(i % 5)"])) for (i, r) in enumerate(rows)])
+        append_items!(h, [TextItem(r["text"]; doc_id=r["doc_id"],
+                                   keywords=vcat(r["keywords"], ["tags=t$(i % 4)", "tags=u$(i % 5)"])) for (i, r) in enumerate(rows)])
         index!(h)
         k = create_follower(h, "kw", KeywordFollower())
         names = unique(vcat([r["keywords"] for r in rows]...))
         name = first(n for n in names if count(r -> n in r["keywords"], rows) >= 2)
         @test posting_list(k, name) == Int32[i for (i, r) in enumerate(rows) if name in r["keywords"]]
-        tags = create_follower(h, "tags", KeywordFollower(MetaValue("tags"); distance=Dist.Sets.Dice()))
+        tags = create_follower(h, "tags", KeywordFollower(KeywordField("tags"); distance=Dist.Sets.Dice()))
         @test posting_list(tags, "t1") == Int32[i for i in 1:50 if i % 4 == 1]
         @test sort([r._id for r in search(tags, ["t1", "u2"], 50; t=2)]) == [i for i in 1:50 if i % 4 == 1 && i % 5 == 2]
         @test_throws UnsupportedOperation search(open_follower(h, "kw"), Float32[1, 2], 3)

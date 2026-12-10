@@ -14,16 +14,15 @@ _RAW_TEXT_PATHS = {"/metrics"}  # Prometheus text, not JSON -- everything else i
 
 
 class SimilaritySearchClient:
-    """A thin `httpx.Client` wrapper. ``token``, if given, is sent as `Authorization:
-    Bearer {token}` on every request -- recorded by the server's `op_log` telemetry, but
-    NOT validated anywhere server-side yet (no request-auth enforcement exists in this
-    codebase as of this writing). Use as a context manager to close the underlying
-    connection pool, or call `.close()` directly.
+    """A thin `httpx.Client` wrapper. The server has no authentication, and the client sends
+    no credentials: the server listens on 127.0.0.1, and an application or a reverse proxy in
+    front of it decides who can call it. Until version 0.3.0 the client took a ``token``.
+    Use as a context manager to close the underlying connection pool, or call `.close()`
+    directly.
     """
 
-    def __init__(self, base_url="http://127.0.0.1:8080", token=None, timeout=30.0):
-        headers = {"Authorization": f"Bearer {token}"} if token else {}
-        self._client = httpx.Client(base_url=base_url.rstrip("/"), headers=headers, timeout=timeout)
+    def __init__(self, base_url="http://127.0.0.1:8080", timeout=30.0):
+        self._client = httpx.Client(base_url=base_url.rstrip("/"), timeout=timeout)
 
     def close(self):
         self._client.close()
@@ -59,10 +58,8 @@ class SimilaritySearchClient:
 
     # --- datasets ---------------------------------------------------------------------
 
-    def create_dataset(self, id=None, index_type="searchgraph", distance="L2", meta_schema=None,
-                        partition_by=None, partition_graph_min=None, storage=None, max_k=None):
-        return self._call(*p.create_dataset(id, index_type, distance, meta_schema, partition_by,
-                                                partition_graph_min, storage, max_k))
+    def create_dataset(self, id=None, index_type="searchgraph", distance="L2", storage=None, max_k=None):
+        return self._call(*p.create_dataset(id, index_type, distance, storage, max_k))
 
     def list_datasets(self, offset=0, limit=None):
         return self._call(*p.list_datasets(offset, limit))
@@ -81,17 +78,14 @@ class SimilaritySearchClient:
     def append(self, index, items):
         return self._call(*p.append(index, items))
 
-    def search(self, index, vector, k=10, filter=None, beamsearch_overrides=None, partition=None):
-        return self._call(*p.search(index, vector, k, filter, beamsearch_overrides, partition))
+    def search(self, index, vector, k=10, filter=None, beamsearch_overrides=None):
+        return self._call(*p.search(index, vector, k, filter, beamsearch_overrides))
 
-    def ftsearch(self, index, text, k=10, partition=None, filter=None):
-        return self._call(*p.ftsearch(index, text, k, partition, filter))
+    def ftsearch(self, index, text, k=10, filter=None):
+        return self._call(*p.ftsearch(index, text, k, filter))
 
-    def get_partitions(self, id):
-        return self._call(*p.get_partitions(id))
-
-    def hybrid_search(self, dense_index, lexical_index, vector=None, text=None, k=10, alpha=None, filter=None):
-        return self._call(*p.hybrid_search(dense_index, lexical_index, vector, text, k, alpha, filter))
+    def hybrid_search(self, dense_index, lexical_index, vector=None, text=None, k=10):
+        return self._call(*p.hybrid_search(dense_index, lexical_index, vector, text, k))
 
     def delete_item(self, index, doc_id):
         return self._call(*p.delete_item(index, doc_id))
@@ -102,13 +96,13 @@ class SimilaritySearchClient:
     def exists(self, index, ids):
         return self._call(*p.exists(index, ids))
 
-    def calibrate(self, index, minrecall=None, numqueries=None, ksearch=None, queries=None, partition=None):
-        return self._call(*p.calibrate(index, minrecall, numqueries, ksearch, queries, partition))
+    def calibrate(self, index, minrecall=None, numqueries=None, ksearch=None, queries=None):
+        return self._call(*p.calibrate(index, minrecall, numqueries, ksearch, queries))
 
     # --- followers (CHANGELOG.md §5.12) ------------------------------------------------------
 
-    def create_follower(self, index, name, kind, source, disjoint=None, graph_min=None, distance=None, policy=None):
-        return self._call(*p.create_follower(index, name, kind, source, disjoint, graph_min, distance, policy))
+    def create_follower(self, index, name, kind, source, disjoint=None, distance=None, policy=None):
+        return self._call(*p.create_follower(index, name, kind, source, disjoint, distance, policy))
 
     def list_followers(self, index):
         return self._call(*p.list_followers(index))
@@ -128,20 +122,14 @@ class SimilaritySearchClient:
     def follower_partitions(self, index, name):
         return self._call(*p.follower_partitions(index, name))
 
-    def follower_search(self, index, follower, vector=None, keys=None, k=10, t=None, filter=None, minrecall=None):
-        return self._call(*p.follower_search(index, follower, vector, keys, k, t, filter, minrecall))
+    def follower_search(self, index, follower, vector=None, keys=None, k=10, t=None, filter=None):
+        return self._call(*p.follower_search(index, follower, vector, keys, k, t, filter))
 
     def follower_ftsearch(self, index, follower, text, k=10, filter=None):
         return self._call(*p.follower_ftsearch(index, follower, text, k, filter))
 
-    def follower_calibrate(self, index, follower, minrecall=None, numqueries=None, ksearch=None):
-        return self._call(*p.follower_calibrate(index, follower, minrecall, numqueries, ksearch))
-
     def posting_list(self, index, key, follower=None, limit=None):
         return self._call(*p.posting_list(index, key, follower, limit))
-
-    def migrate_partitions(self, index, name, disjoint):
-        return self._call(*p.migrate_partitions(index, name, disjoint))
 
     def get_group(self, index):
         return self._call(*p.get_group(index))
@@ -176,18 +164,6 @@ class SimilaritySearchClient:
         return self._call(*p.list_jobs(status, kind, offset, limit))
 
     # --- admin ------------------------------------------------------------------------
-
-    def create_token(self, user="anonymous", permissions=None, expires_at=None):
-        return self._call(*p.create_token(user, permissions, expires_at))
-
-    def list_tokens(self):
-        return self._call(*p.list_tokens())
-
-    def prune_tokens(self):
-        return self._call(*p.prune_tokens())
-
-    def revoke_token(self, token):
-        return self._call(*p.revoke_token(token))
 
     def jobs_gc(self, retention_seconds=86400):
         return self._call(*p.jobs_gc(retention_seconds))

@@ -12,7 +12,7 @@ include(joinpath(@__DIR__, "..", "..", "test", "selection.jl"))
 #
 #     julia --project=server -e 'using Pkg; Pkg.test()'                                # light
 #     julia --project=server -e 'using Pkg; Pkg.test(test_args=["jobs", "client"])'    # these
-#     julia --project=server -e 'using Pkg; Pkg.test(test_args=["api/17", "cli/06"])'  # these
+#     julia --project=server -e 'using Pkg; Pkg.test(test_args=["api/17", "cli/07"])'  # these
 #     julia --project=server -e 'using Pkg; Pkg.test(test_args=["full"])'              # everything
 #
 # A file is selected by its name or by one of its tags. The word `light` adds the light files.
@@ -32,13 +32,13 @@ const SELECTION = TestSelection(ARGS)
 
 const TEST_FILES = [
     TestFile("config", "test_config.jl"; tags=["config"]),
-    TestFile("boundary", "test_boundary.jl"; tags=["errors", "auth"]),
+    TestFile("boundary", "test_boundary.jl"; tags=["errors"]),
     TestFile("dispatcher", "test_dispatcher.jl"; tags=["jobs"]),
     TestFile("precompile", "test_precompile_workload.jl"; tags=["cli", "precompile"]),
     TestFile("e2e", "test_e2e.jl"; tags=["api", "jobs"], light=false),
     TestFile("api/01", "api/test_01_metric_search.jl"; tags=["api", "dense", "search"], light=false),
     TestFile("api/02", "api/test_02_full_text_search.jl"; tags=["api", "text", "search"], light=false),
-    TestFile("api/03", "api/test_03_hybrid_and_meta.jl"; tags=["api", "hybrid", "filter", "search"], light=false),
+    TestFile("api/03", "api/test_03_hybrid_and_filter.jl"; tags=["api", "hybrid", "filter", "search", "fetch"], light=false),
     TestFile("api/04", "api/test_04_jobs_and_access.jl"; tags=["api", "jobs", "fetch"], light=false),
     TestFile("api/05", "api/test_05_dataset_admin_and_health.jl"; tags=["api", "admin", "health"], light=false),
     TestFile("api/06", "api/test_06_field_datasets.jl"; tags=["api", "text"], light=false),
@@ -49,9 +49,6 @@ const TEST_FILES = [
     TestFile("api/11", "api/test_11_admin_jobs_and_dataset_reload.jl"; tags=["api", "jobs", "admin", "reload"], light=false),
     TestFile("api/12", "api/test_12_dump_load_via_admin.jl"; tags=["api", "dump", "admin", "jobs"], light=false),
     TestFile("api/13", "api/test_13_ctl_cli.jl"; tags=["api", "ctl", "jobs", "admin"], light=false),
-    TestFile("api/14", "api/test_14_auth.jl"; tags=["api", "auth"], light=false),
-    TestFile("api/15", "api/test_15_meta_schema.jl"; tags=["api", "schema", "filter"], light=false),
-    TestFile("api/16", "api/test_16_partitions.jl"; tags=["api", "partitions", "text"], light=false),
     TestFile("api/17", "api/test_17_julia_client.jl"; tags=["api", "client", "jobs", "max_k"], light=false),
     TestFile("api/18", "api/test_18_followers.jl"; tags=["api", "followers", "partitions", "text", "dense", "ctl"], light=false),
     TestFile("api/19", "api/test_19_plugins.jl"; tags=["api", "followers", "plugins"], light=false),
@@ -62,7 +59,6 @@ const TEST_FILES = [
     TestFile("cli/03", "cli/test_03_describe_rebuild_closestpair.jl"; tags=["cli", "rebuild"], light=false),
     TestFile("cli/04", "cli/test_04_dump_load.jl"; tags=["cli", "dump"], light=false),
     TestFile("cli/05", "cli/test_05_interactive.jl"; tags=["cli", "interactive"], light=false),
-    TestFile("cli/06", "cli/test_06_partitions.jl"; tags=["cli", "partitions"], light=false),
     TestFile("cli/07", "cli/test_07_followers.jl"; tags=["cli", "followers", "partitions", "dump"], light=false),
     TestFile("cli/08", "cli/test_08_storage.jl"; tags=["cli", "storage", "rebuild", "dump"], light=false),
 ]

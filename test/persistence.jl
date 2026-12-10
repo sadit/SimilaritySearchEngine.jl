@@ -110,7 +110,6 @@ end
             end
             path = joinpath(workdir, name, "dense_vectors.mmapdb")
             @test isfile(path)
-            @test !P.has_field(h.store, :index)
             before = [(r._id, r.distance) for r in search(h, q, 5)]
             @test length(before) == 5
             close_project!(h)
@@ -127,31 +126,6 @@ end
             @test length(search(h3, q, 50)) == 41
             close_project!(h3)
         end
-
-        # A project saved before 2026-11-22 holds its whole index in `:index` and has no file.
-        h = create_project(workdir, "legacy", DenseVectors(; index=Exhaustive()))
-        append_items!(h, dense_items(items))
-        before = [(r._id, r.distance) for r in search(h, q, 5)]
-        P.save_field!(h.store, :index, h.engine.backend.index)
-        close_project!(h)
-        path = joinpath(workdir, "legacy", "dense_vectors.mmapdb")
-        rm(path)
-
-        h_ro = open_project(workdir, "legacy"; read_only=true)
-        @test [(r._id, r.distance) for r in search(h_ro, q, 5)] == before
-        @test !isfile(path)                    # a read-only open does not move the vectors
-        close_project!(h_ro)
-
-        h2 = open_project(workdir, "legacy")
-        @test isfile(path)
-        @test !isfile(path * ".tmp")
-        @test !P.has_field(h2.store, :index)
-        @test [(r._id, r.distance) for r in search(h2, q, 5)] == before
-        close_project!(h2)
-
-        h3 = open_project(workdir, "legacy")
-        @test [(r._id, r.distance) for r in search(h3, q, 5)] == before
-        close_project!(h3)
     end
 end
 
@@ -233,44 +207,6 @@ end
     end
 end
 
-@testset "a project with no persisted index is rebuilt by one index! call" begin
-    mktempworkdir() do workdir
-        P = SimilaritySearchEngine.Persistence
-        items = [JSON.parse(l) for l in readlines(FRANKENSTEIN_PATH)[1:80]]
-
-        h = create_project(workdir, "rebuild_ds", TextDocuments(FitFromCorpus()))
-        append_items!(h, text_items(items))
-        index!(h)
-        before = [r.doc_id for r in ftsearch(h, items[5]["text"], 5)]
-
-        # What a project written before the index was persisted looks like: profile and staged
-        # text on disk, no index. Nothing in this version rebuilds one behind the caller's back.
-        for cf in (P.INVFILE_POSTINGS_CF, P.INVFILE_DOCVECS_CF)
-            handle = h.project.db.column_families[cf]
-            for k in [k for (k, _) in RocksDB.DBIterator(h.project.db; cf=handle)]
-                delete!(h.project.db, k, cf=handle)
-            end
-        end
-        @test !P.has_inverted_index(P.open_inverted_index_store(h.project.db))
-        close_project!(h)
-
-        h2 = open_project(workdir, "rebuild_ds")
-        @test h2.engine.backend.index === nothing
-        # Searching says what to do instead of answering an empty result set.
-        @test_throws NoIndex ftsearch(h2, items[5]["text"], 5)
-        msg = try ftsearch(h2, items[5]["text"], 5); "" catch e; sprint(showerror, e) end
-        @test occursin("index!", msg)
-
-        index!(h2)          # the documented procedure, in one call
-        @test [r.doc_id for r in ftsearch(h2, items[5]["text"], 5)] == before
-        close_project!(h2)
-
-        h3 = open_project(workdir, "rebuild_ds")
-        @test [r.doc_id for r in ftsearch(h3, items[5]["text"], 5)] == before
-        close_project!(h3)
-    end
-end
-
 @testset "the posting cache evicts by use, and only between queries" begin
     mktempworkdir() do workdir
         P = SimilaritySearchEngine.Persistence
@@ -345,37 +281,34 @@ end
     end
 end
 
-@testset "the metadata of a dump bundle are JSON lines" begin
+@testset "the records of a dump bundle are JSON lines" begin
     # CHANGELOG.md §5.16, phase 9c: `dataset.jsonl` replaced `dataset.avro` on 2026-11-23.
     P = SimilaritySearchEngine.Persistence
     mktempdir() do dir
         path = joinpath(dir, "dataset.jsonl")
-        meta = JSON.json(Dict("year" => 2001, "tags" => ["a", "b"], "title" => "línea \"uno\"\nsegunda"))
-        records = [P.DumpRecord(Int32(1), 1, "d1", ["gato"], String[], meta, false),
-                   P.DumpRecord(Int32(2), 1, nothing, String[], ["r1", "r2"], nothing, true)]
+        records = [P.DumpRecord(Int32(1), "d1", ["gato", "título=línea \"uno\"\nsegunda"], false),
+                   P.DumpRecord(Int32(2), nothing, String[], true)]
         P.write_dump_records(path, records)
         lines = readlines(path)
         @test length(lines) == 2
-        # `meta` is an object in the file, not a string, and each line is a JSON object.
-        first_line = JSON.parse(lines[1])
-        @test first_line.meta.year == 2001 && first_line.meta.title == "línea \"uno\"\nsegunda"
+        # Each line is a JSON object.
+        @test JSON.parse(lines[1]).keywords == ["gato", "título=línea \"uno\"\nsegunda"]
         @test JSON.parse(lines[2]).doc_id === nothing && JSON.parse(lines[2]).deleted === true
 
         back = P.read_dump_records(path)
-        @test [r._id for r in back] == Int32[1, 2] && back[2].doc_id === nothing && back[2].meta === nothing
-        @test back[1].keywords == ["gato"] && back[2].refs == ["r1", "r2"] && back[2].deleted && !back[1].deleted
-        @test JSON.parse(back[1].meta; dicttype=Dict{String,Any}) == JSON.parse(meta; dicttype=Dict{String,Any})
+        @test [r._id for r in back] == Int32[1, 2] && back[2].doc_id === nothing
+        @test back[1].keywords == records[1].keywords && back[2].deleted && !back[1].deleted
 
-        # A line edited by hand, a blank line, and a line without `schema_version`.
-        write(path, """{"_id":1,"doc_id":"d1","keywords":[],"refs":[],"meta":{"year":1999}}\n\n""")
+        # A line edited by hand, and a blank line.
+        write(path, """{"_id":1,"doc_id":"d1","keywords":["a"]}\n\n""")
         edited = only(P.read_dump_records(path))
-        @test edited.schema_version == 1 && JSON.parse(edited.meta).year == 1999
+        @test edited.doc_id == "d1" && edited.keywords == ["a"] && !edited.deleted
 
         # An empty project writes an empty file, which reads as no records.
         P.write_dump_records(path, P.DumpRecord[])
         @test filesize(path) == 0 && isempty(P.read_dump_records(path))
 
-        for bad in ("not json", """{"doc_id":"x"}""", """{"_id":1,"meta":5}""")
+        for bad in ("not json", """{"doc_id":"x"}""", "[1, 2]", """{"_id":1,"meta":{"year":1999}}""")
             write(path, bad * "\n")
             @test_throws InvalidOption P.read_dump_records(path)
         end

@@ -10,7 +10,7 @@ using JSON
 
     # --- Dense (searchgraph) ---------------------------------------------------
 
-    @test _cli_ok("build", "--dataset", "desc_dense", "--input", data_path, "--index-kind", "searchgraph", "--distance", "L2", "--workdir", workdir)
+    @test _cli_ok("build", "--dataset", "desc_dense", "--input", _items_file(data_path, "vector"), "--index-kind", "searchgraph", "--distance", "L2", "--workdir", workdir)
 
     desc_out = tempname()
     @test _cli_ok("describe", "--dataset", "desc_dense", "--workdir", workdir, "--output", desc_out)
@@ -43,7 +43,8 @@ using JSON
 
     # The rebuilt index is searchable: `searchbatch` opens it from its files.
     out_file = tempname()
-    @test _cli_ok("searchbatch", "--dataset", "desc_dense", "--queries", data_path, "--output", out_file, "--k", 5, "--workdir", workdir)
+    @test _cli_ok("searchbatch", "--dataset", "desc_dense", "--queries", _queries_file(data_path, "vector"), "--output", out_file,
+                  "--k", 5, "--workdir", workdir)
     lines = readlines(out_file)
     @test length(lines) > 0
     parsed = JSON.parse(lines[1])
@@ -51,7 +52,7 @@ using JSON
 
     # --- Text (bm25_invfile) ----------------------------------------------------
 
-    @test _cli_ok("build", "--dataset", "desc_lex", "--input", data_path, "--index-kind", "bm25_invfile", "--workdir", workdir)
+    @test _cli_ok("build", "--dataset", "desc_lex", "--input", _items_file(data_path, "text"), "--index-kind", "bm25_invfile", "--workdir", workdir)
 
     desc_lex_out = tempname()
     @test _cli_ok("describe", "--dataset", "desc_lex", "--workdir", workdir, "--output", desc_lex_out)
@@ -61,10 +62,16 @@ using JSON
     @test desc_lex.vocab.vocsize > 0
     @test desc_lex.vocab.trainsize == 724
     @test length(desc_lex.vocab.top_tokens) > 0
-    # Same corpus trained AND described -- nothing should be out-of-vocabulary yet.
-    @test desc_lex.vocab.live_oov_rate == 0.0
+    # The report has the counters of the queries. A text dataset keeps no text (PLAN.md §5.18),
+    # so `describe` measures no documents.
+    @test desc_lex.vocab.queries == 0 && desc_lex.vocab.query_oov_rate == 0.0
+    @test !any(k -> startswith(String(k), "live_") || startswith(String(k), "texts_"), keys(desc_lex.vocab))
 
-    @test _cli_ok("rebuild", "--dataset", "desc_lex", "--workdir", workdir)
+    # `rebuild` has no texts to index again: it is refused as an unsupported operation (an
+    # invalid request of the engine, `SSE.UnsupportedOperation`), exit code 2, the message says to build the dataset again, and the dataset stays as it was.
+    code, out = _run_cli(["rebuild", "--dataset", "desc_lex", "--workdir", workdir])
+    @test code == 2 && occursin("rebuild does not apply to the text dataset 'desc_lex'", out) && occursin("`build`", out)
+    @test !ispath(joinpath(workdir, "desc_lex.old"))
 
     desc_lex_out2 = tempname()
     @test _cli_ok("describe", "--dataset", "desc_lex", "--workdir", workdir, "--output", desc_lex_out2)

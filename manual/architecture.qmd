@@ -10,22 +10,23 @@ This document describes the internal design of `SimilaritySearchEngine.jl`: the 
 
 ## Subsystem Architecture and Module Map
 
-The package is structured into four core submodules and an embedded orchestration layer:
+The package has four submodules, and the files that define its public API:
 
-- **`Schema`**: Defines the metadata record contract (`Schema.MetadataRecord`) and serialization interfaces.
-- **`Project`**: Implements project metadata storage (`ProjectManager`), document ID indexing, and secondary key lookups.
-- **`IndexEngine`**: Implements the `AbstractSearchEngine` hierarchy, encapsulating indexing algorithms from `SimilaritySearch.jl` and `TextSearch.jl`.
+- **`Schema`**: Defines the items that a caller appends (`DenseItem`, `SparseItem`, `TextItem`), the record of an item (`Schema.MetadataRecord`), and the filter of a JSON request (`Schema.matches_filter`).
+- **`Project`**: Stores the record of each item, and the index from a `doc_id` to the `_id`s of the items that have it (`ProjectManager`).
+- **`IndexEngine`**: Implements the `AbstractSearchEngine` hierarchy over the indexes of `SimilaritySearch.jl` and `TextSearch.jl`.
   It also defines the project specifications (`specs.jl`): `DenseVectors`, `SparseVectors`, `TextDocuments` and the types they are built from.
 - **`Persistence`**: Provides storage adapters for RocksDB column families and memory-mapped files.
 - **`embedded.jl`**: Implements `EmbeddedEngine` and exports the public API (`create_project`, `append_items!`, `search`, and others).
+- **`events.jl`, `followers.jl`, `partition_followers.jl` and `keyword_followers.jl`**: Implement the events of a project and the follower datasets, which are part of the public API.
 
 ```{mermaid}
 flowchart LR
-    Schema["Schema<br/><small>MetadataRecord (_id, doc_id,<br/>keywords, refs), meta JSON</small>"]
-    Project["Project<br/><small>ProjectManager, metadata CRUD</small>"]
+    Schema["Schema<br/><small>items, MetadataRecord (_id, doc_id,<br/>keywords), filters</small>"]
+    Project["Project<br/><small>ProjectManager: records,<br/>doc_id index</small>"]
     IndexEngine["IndexEngine<br/><small>AbstractSearchEngine hierarchy</small>"]
     Persistence["Persistence<br/><small>EngineStore, AdjacencyStore, ...</small>"]
-    Embedded["embedded.jl<br/><small>EmbeddedEngine + top-level API</small>"]
+    Embedded["embedded.jl, events.jl, followers<br/><small>EmbeddedEngine + top-level API</small>"]
     Caller(["Host Julia script, or<br/>SimilaritySearchServer"])
 
     Schema --> Project
@@ -43,54 +44,30 @@ flowchart LR
 - `Persistence` stores serialized Julia objects through key-value interfaces, and does not interpret the contents of an index.
 - `embedded.jl` combines these components into one engine.
 
-### Uniform Metadata Contract
+### The Record of an Item
 
-Projects use a standardized metadata record structure, `Schema.MetadataRecord`:
-- `_id`: Internal, sequential, zero-based or 1-based integer identifier aligned with vector storage indices.
-- `schema_version`: Which declaration of `meta` was in force when the record was written (see below).
-- `doc_id`: Caller-provided external string identifier.
-- `keywords`: String tags. They are metadata of the item: the engine stores them, returns them, and passes them to filter functions. It does not index them. Until 2026-11-22 they were also written to the column family `idx_keywords`, which no function read (issue #5).
-- `refs`: Indexed document reference links mapped via `idx_refs`.
-- `meta`: Metadata stored as a serialized JSON object, in its own column family.
+An item of a project is a row of an index. It has what the engine indexes, which is a vector or the tokens of a text, and a record. The record is a `Schema.MetadataRecord`, and it has the same three fields in every project:
 
-The record has the same shape in every project. What varies is `meta`, and a project may
-declare part of it.
+- `_id`: The identifier that the engine assigns. It is an integer that starts at 1 and follows the order of insertion. It is the position of the item in the index, so the results of a search name it.
+- `doc_id`: The identifier of the caller, a string or `nothing`. It has an index (see [External Identifier Resolution](#external-identifier-resolution)), and it does not have to be unique.
+- `keywords`: Strings of the caller. The engine stores them and returns them with the item. It does not index them. A filter reads them, and a follower indexes them (see [Leader and Follower Datasets](#leader-and-follower-datasets)).
 
-### The Declared Shape of `meta`
+The engine keeps no other field of a document. The application keeps its documents in its own storage, with their titles, their fields and their texts. It reads the document of a result by the `doc_id` of the result. The engine takes typed items, which have no other field. The server receives items as JSON, and it refuses an item or a request that has another field, with `InvalidOption`.
 
-A project may declare which fields of `meta` it expects and what type each one holds. The
-declaration is a `Schema.MetaSchema`: a list of `(name, type)`, with the type one of
-`:string`, `:int64`, `:float64`, `:bool` or `:timestamp`.
+A keyword of the form `field=value` gives one value of a field. An item carries in this form the values that a filter or a partition needs:
 
 ```julia
-h = create_project(workdir, "papers"; meta_schema = ["year" => :int64, "published" => :timestamp])
-meta_schema(h)                                    # what this project declares
-declare_meta_schema!(h, ["year" => :int64])       # declare on a project that exists
+DenseItem(vector; doc_id = "paper-17", keywords = ["lang=es", "year=2024"])
 ```
 
-`append_items!` checks each declared field and converts it when the conversion keeps the
-value: JSON has one number type, so `2024.0` is stored as the integer `2024`, and a timestamp
-is stored as the string its instant prints as. A value of another type raises
-`PayloadMismatch`, which is an `InvalidRequest`.
+**Filters.** The `filter` of `search` and `ftsearch` is a function `record -> Bool`. The engine calls it on the record of each candidate, for example `filter = record -> "lang=es" in record.keywords`. The function can also read the storage of the application by `record.doc_id`.
 
-Three properties define what declaring means here:
+A filter that arrives as data, for example in a JSON request, is a dictionary. `Schema.matches_filter(record, filter)` evaluates it:
 
-- **It is additive.** A field nobody declared is stored as it arrives, and a record need not
-  carry every declared field. Declaring says what a field must hold when it is present, not
-  what an item may contain.
-- **It does not reach backwards.** Declaring on a project that already holds records reads
-  none of them. The declaration governs what is written from then on; `rebuild` is what
-  rewrites the rest. This is what makes declaring cheap on a project of any size.
-- **It is not an index.** The declared fields are stored in `meta` as before, and a filter
-  over them is still evaluated per candidate. What the declaration changes is the comparison:
-  a field declared `:timestamp` is compared as an instant rather than as the text that stores
-  it, so two spellings of one instant match.
+- `_id` and `doc_id` take a value that the field must equal, or an object with `eq`, `neq`, `gt`, `gte`, `lt`, `lte`, `in` and `nin`.
+- `keywords` takes one keyword, a list of keywords that the record must all have, or an object with `all` and `any`.
 
-The declaration lives in the project, not in the record: giving `MetadataRecord` a typed
-column per declared field would make its Julia type vary from one project to the next, which
-propagates to every function that handles a record, to the metadata file `dump` writes, and to a
-process that holds several projects at once. `schema_version` on the record is what ties a
-record to the declaration it was written under.
+Every condition of the dictionary must hold. `Schema.check_filter(filter)` raises `InvalidOption` for another field name, for an unknown comparison, and for a value of the wrong type.
 
 ---
 
@@ -114,13 +91,13 @@ create_project(w, ds, DenseVectors(Dist.NormCosine();
                                    storage=Quantized(SQ(8); rotation=QRRotation())))
 ```
 
-The options that apply to every kind of project are keywords of `create_project`: `meta_schema`, `partitions=PartitionBy(field; graph_min)` and `runtime=Runtime(...)`. `Runtime` holds the options that are not saved with the project (`maxbatches`, the size of the cache of posting lists, `edit_correction`), and `open_project` takes it as well.
+`create_project` has one keyword, `runtime=Runtime(...)`. `Runtime` holds the options that are not saved with the project (`maxbatches`, the size of the cache of posting lists, `edit_correction`), and `open_project` takes it as well. Everything that is saved with the project is in the spec.
 
 The engine dispatches on the type of the spec. `IndexEngine.create_engine(spec; ...)` has one method for each of `DenseVectors`, `SparseVectors` and `TextDocuments`, and `open_project` chooses how to restore the engine from the type of the saved spec.
 
 **Saved form.** `create_project` saves the spec in the engine field `:spec`, as a dictionary with the structure of the JSON form of the HTTP API: `{"dense": {"distance": ..., "index": {"graph": {"minrecall": 0.9}}, "storage": {"float32": {}}}}`. A dictionary does not depend on the names of the Julia types of the spec. The distance is stored as the `SimilaritySearch` value. The text model of a `DefaultProfile` is stored with its options. A `BaseProfile` and a `FitFromCorpus` are stored by the engine in the fields `:profile` and `:fitspec`, and the dictionary only names which one it is. `project_spec(h)` returns the spec of an open project.
 
-**Projects saved before specs existed.** They have no `:spec`. `open_project` builds the spec from the fields they saved (`:kind`, `:backend`, `:distance`, `:minrecall`, `:dimension`, or the exact index itself), and a writable open saves it in `:spec`. A quantized project saved before specs existed cannot be opened, and has to be created again.
+**A directory without a project.** `open_project` of a directory that holds no saved spec creates the default project of `create_project(workdir, dataset)`, and saves it. A project written by an earlier version of the engine is refused (see [Project Reopening Lifecycle](#project-reopening-lifecycle)).
 
 ## Engine Type Hierarchy
 
@@ -147,7 +124,7 @@ classDiagram
         backend: TextBackend
         profile: Union~Nothing, TextProfile~
         fitspec: Union~Nothing, DeferredFit~
-        staged: Vector~String~
+        pending: Vector~String~
         search_ctx_pool: ContextPool
         deleted_ids: Set~UInt32~
         lock: ReadWriteLock
@@ -196,30 +173,50 @@ classDiagram
 
 ## Decoupled Lifecycle: Staging vs. Indexing
 
-The package separates the insertion of items from the construction of the index, which is the expensive operation:
+The package separates the insertion of items from the construction of the index, which is the expensive operation. `append_items!` receives the items, and `index!` makes them searchable:
 
 ```
-[ Ingestion ] ──────> append_items! ──────> [ Staged Backlog ] ──────> index! ──────> [ Searchable Index ]
-                     (Durable in Store)                                              (Searchable in Engine)
+[ Ingestion ] ────> append_items! ────> [ Backlog ] ────> index! ────> [ Searchable Index ]
 ```
+
+The kind of project decides which call saves an item to disk, and which call makes it searchable:
+
+| Project | Saved to disk by | Searchable after |
+|---|---|---|
+| Dense, `Graph` index | `append_items!` | `index!` |
+| Dense, `Quantized` or `Sketched` storage, any index | `append_items!` | `index!` |
+| Dense, `Exhaustive` index, `Float32` vectors | `append_items!` | `append_items!` |
+| Sparse | `append_items!` | `append_items!` |
+| Text | `index!` | `index!` |
+
+`index!` is the same call for every kind of project. It does nothing on a project that indexes its items in `append_items!`.
 
 ### Behavior of Each Engine Type
 
 1. **`SearchGraph` (Dense Engine)**:
-   - `append_items!` writes the `Vector{Float32}` arrays to the memory-mapped file `dense_vectors.mmapdb`. The operation is durable and costs $O(1)$ per vector. It does not construct graph edges.
+   - `append_items!` writes the `Vector{Float32}` arrays to the memory-mapped file `dense_vectors.mmapdb`, and the records to RocksDB. The operation is durable and costs $O(1)$ per vector. It does not construct graph edges.
    - `index!` evaluates the backlog range `length(index)+1:length(database(index))` and builds proximity graph connections via `SimilaritySearch.index!`.
 2. **`FullTextEngine` (Text Engine)**:
-   - `append_items!` appends raw text strings to `StagedTextStore` within RocksDB.
-   - `index!` processes the staged text backlog:
-     - On the **first invocation** of an uninitialized project, `index!` executes the linguistic model specification (`fitspec`) to build the initial `TextProfile` and instantiate the inverted index.
-     - On subsequent invocations, `index!` encodes staged strings and inserts posting list entries.
+   - `append_items!` holds the texts and the records of the items in memory. It writes nothing to disk.
+   - `index!` encodes the pending texts as one block, and inserts the block into the inverted index. It writes the block of the index and the records of its items to RocksDB in one `WriteBatch`. Then it drops the texts from memory.
+   - The first `index!` of a project created with `FitFromCorpus` or `DefaultProfile` fits the `TextProfile` on the pending texts before it indexes them. It saves the profile before it writes the first block, so a project never holds an index without the profile that reads it. A project created with `BaseProfile` has its profile before its first item.
 3. **`ExhaustiveSearch` and `InvertedFile` (Sparse Engine)**:
    - An exact linear scan evaluates the database directly, and a sparse inverted file updates its posting lists on insertion. `append_items!` therefore makes an item searchable immediately, and `index!` performs no work.
    - An exact project of `Float32` vectors writes its vectors to `dense_vectors.mmapdb`, as on `SearchGraph`. `open_project` rebuilds the exact index from that file. Nothing else of the index is saved (issue #3).
-   - Before 2026-11-22, an exact project saved its whole index in the engine field `:index` after each inserted item, so an append of $n$ items wrote $O(n^2)$ bytes. A writable `open_project` of such a project moves its vectors to `dense_vectors.mmapdb` and removes `:index`. A read-only open reads `:index`.
 4. **Quantized and sketched dense projects, on every dense backend**:
    - `append_items!` writes the `Float32` vectors to `dense_vectors.mmapdb`, as on `SearchGraph`. An item is not searchable until `index!`, also on `ExhaustiveSearch`.
    - `index!` fits the encoder on its first call, encodes the staged vectors, and inserts the codes into the index. On `SearchGraph` it then builds the graph connections of the new codes. A sketched project fits its encoder at the first `index!` with more than 64 staged vectors. See [Quantized Dense Indexes](#quantized-dense-indexes) and [Sketched Dense Indexes](#sketched-dense-indexes).
+
+### Durability of the Items of a Text Project
+
+A text project keeps the index of a text, and it does not keep the text. The caller gives each text once, in `append_items!`, and the engine holds it in memory until `index!`. The rules that follow from this are:
+
+- **An item is saved when it is indexed.** A process that stops between `append_items!` and `index!` loses the items appended since the last `index!`. The caller appends them again.
+- **A record and its index entry are written together.** They are in one `WriteBatch`, so a project never holds a record without its index entry, or an index entry without its record.
+- **A pending item is in the handle.** Until `index!`, `fetch_items` and `exists` find the item in the handle that appended it, and a search does not return it. `delete_item!` of a pending item raises `PendingBacklog`, because the deleted mark would be saved and the item would not.
+- **`close_project!` drops the pending items.** It writes a warning to the log with their number. Call `index!` before `close_project!`.
+- **`fetch_items` returns no text.** The `payload` of an item of a text project is `nothing`. The application keeps the texts, and reads the text of a result by its `doc_id`.
+- **A vocabulary is fitted once.** To fit another vocabulary, create a project and append the texts again. `vocabulary_report(h; texts=documents)` measures how much of the documents of the caller the vocabulary covers.
 
 ---
 
@@ -310,117 +307,56 @@ stats.distance_evaluations
 
 ## Persistence Architecture
 
-A project is stored in RocksDB column families and in one memory-mapped file. A write modifies only the segments it affects.
+A project is stored in the column families of one RocksDB database and in memory-mapped files. A write modifies only the segments it affects. A follower of the project has its own database, in another directory (see [Names and Storage](#names-and-storage)).
 
 ```{mermaid}
 flowchart TB
     subgraph db["RocksDB Project Directory"]
         records[("records<br/><small>_id → MetadataRecord</small>")]
-        meta[("meta<br/><small>_id → JSON meta blob</small>")]
-        oplog[("op_log")]
-        idxrefs[("idx_refs<br/><small>referenced doc_id → _ids</small>")]
         idxdoc[("idx_docid<br/><small>doc_id → _ids</small>")]
+        oplog[("op_log")]
         engine[("engine<br/><small>Field-level engine state</small>")]
         adj[("searchgraph_adj<br/><small>object_id → direct neighbors</small>")]
-        stagedtext[("staged_text<br/><small>Raw text blocks</small>")]
         sparsedb[("sparse_db<br/><small>Encoded object blocks</small>")]
         postings[("invfile_postings<br/><small>token → document ids</small>")]
         docvecs[("invfile_docvecs<br/><small>document → indexed vector</small>")]
-        ptable[("partition_table<br/><small>name → number, item count</small>")]
-        pmembers[("partition_members<br/><small>_id → partition numbers</small>")]
-        ppostings[("partition_postings<br/><small>(partition, token) → document ids</small>")]
     end
     mmapfile[["dense_vectors.mmapdb<br/><small>Memory-Mapped Vector File</small>"]]
 
-    ProjectManager -- "Metadata CRUD" --> records
-    ProjectManager -- "Unstructured Meta" --> meta
-    ProjectManager -- "Secondary Indices" --> idxrefs
-    ProjectManager -- "Secondary Indices" --> idxdoc
+    ProjectManager -- "put_metadata! / get_metadata" --> records
+    ProjectManager -- "find_all_by_doc_id" --> idxdoc
     EngineStore -- "save_field! / load_field" --> engine
     AdjacencyStore -- "save_neighbors! / load_neighbors" --> adj
-    StagedTextStore -- "append_staged_texts!" --> stagedtext
     InvertedFileObjectStore -- "append_objects!" --> sparsedb
-    InvertedIndexStore -- "write_invfile_block!" --> postings
-    InvertedIndexStore -- "write_invfile_block! / load_invfile_docvecs" --> docvecs
-    PartitionStore -- "assign_partitions!" --> ptable
-    PartitionStore -- "assign_partitions!" --> pmembers
-    PartitionStore -- "add_partition_postings!" --> ppostings
+    InvertedIndexStore -- "load_invfile_docvecs" --> docvecs
     append_dense["append_items! (Dense)"] --> mmapfile
-    append_text["append_items! (Text)"] --> stagedtext
+    index_text["index! (Text)<br/><small>one WriteBatch per block</small>"] --> postings
+    index_text --> docvecs
+    index_text --> records
+    index_text --> idxdoc
 ```
+
+Every project has `records`, `idx_docid`, `op_log` and `engine`. The other column families hold the index of one kind of project: `searchgraph_adj` for a graph, `sparse_db` for a sparse project, and `invfile_postings` and `invfile_docvecs` for a text project. The engine does not write `op_log`. The server writes its operation log there.
+
+The engine writes the record of an item and the entry of its `doc_id` in one batch. A dense or a sparse project writes them in `append_items!`. A text project writes them in `index!`, in the batch of the block that indexes the item.
 
 ### The Persisted Text Index
 
-A text project stores the index itself: posting lists in `invfile_postings`, and one vector per document in `invfile_docvecs`. Both text backends are stored this way. Their posting lists contain the same data, document identifiers, and they differ only in the representation of each document. Three representations are used, and each stored value begins with a one-byte tag that identifies its own: integer term frequencies (BM25), `Float32` model weights (the weighted backend), and bags of words (the weighted backend under a set distance, which reads membership instead of weights). A sparse project stores the objects it indexed, in `sparse_db`, and reconstructs its index at every open. Its items are vectors encoded by the caller, so the stored objects are already the representation that would be written; applying the same treatment to a sparse project remains pending work.
+A text project stores the index itself: posting lists in `invfile_postings`, and one vector per document in `invfile_docvecs`. It does not store the text. Both text backends are stored this way. Their posting lists contain the same data, document identifiers, and they differ only in the representation of each document. Three representations are used, and each stored value begins with a one-byte tag that identifies its own: integer term frequencies (BM25), `Float32` model weights (the weighted backend), and bags of words (the weighted backend under a set distance, which reads membership instead of weights). A sparse project stores the objects it indexed, in `sparse_db`, and reconstructs its index at every open. Its items are vectors encoded by the caller, so the stored objects are already the representation that would be written; applying the same treatment to a sparse project remains pending work.
 
-The two procedures differ in cost. Over 265,000 Project Gutenberg paragraphs, reconstruction takes 20.4 s, and assembly from storage takes 1.4 s with BM25 and 1.7 s with the weighted backend (measured 2026-09-11 and 2026-09-12). Indexing the same corpus takes 25.7 s and 26.4 s respectively, compared with 147.3 s before, because a block is now encoded by the parallel batch procedure of the library instead of one document at a time.
+The two procedures differ in cost. Over 265,000 Project Gutenberg paragraphs, reconstruction takes 20.4 s, and assembly from storage takes 1.4 s with BM25 and 1.7 s with the weighted backend (measured 2026-09-11 and 2026-09-12).
 
-Writing is incremental and proceeds by blocks. Each call to `index!` encodes its backlog as one block, inserts the document vectors and lengths of that block into the index in memory, and passes its posting lists to `IndexEngine.persist_block!`, with identifiers converted from block-local to global. The implementation of that function reads, modifies and writes one stored list per token that the block contains. Appending is correct because document identifiers increase monotonically: the identifiers of a block are larger than every identifier already stored, so the ascending order required by the merge at query time is preserved. `IndexEngine` contains no reference to RocksDB, and dispatches on the type of adjacency list of its index.
+Writing is incremental and proceeds by blocks. Each call to `index!` encodes its pending texts as one block, with the parallel batch procedure of the library. It inserts the document vectors and lengths of that block into the index in memory, and passes its posting lists to `IndexEngine.persist_block!`, with identifiers converted from block-local to global. The implementation of that function reads, modifies and writes one stored list per token that the block contains. Appending is correct because document identifiers increase monotonically: the identifiers of a block are larger than every identifier already stored, so the ascending order required by the merge at query time is preserved. `IndexEngine` contains no reference to RocksDB, and dispatches on the type of adjacency list of its index.
 
-The unit of writing is the block, and the number of blocks has a cost. The list of a token is rewritten once per block that contains it, so the same 50,000 documents take 5.8 s in one block, 6.8 s in ten, and 10.1 s in fifty (measured 2026-09-12). Large blocks are therefore preferable, which is the result of calling `append_items!` and then a single `index!`.
+The document vectors of a block, its posting lists and the records of its documents are written in one `WriteBatch`. A failure during a block therefore leaves the project as it was at the end of the previous block. `persist_block!` receives the records through a function of the handle, which adds them to the batch before the batch is written.
 
-**Posting lists are read on demand; document vectors are not.** The reason is measured. A query reads one posting list per query term, so reading them from storage increases latency by 1.8% (66.8 ms against 68.0 ms) and removes 55.8 MB of 237.5 MB from memory. Scoring reads the term vector of each candidate (`bm25score(..., idx.db[docID])`), and the merge makes every document that contains any query token a candidate. With a frequent term, reading document vectors on demand becomes one point read per document in the collection: 1,771.9 ms against 66.8 ms for the same query. Document vectors are therefore read into memory when the project is opened (0.76 s for that corpus).
+Indexing the 265,424 paragraphs of the corpus `gutenberg-en` of the [paragraph search tutorial](tutorials/paragraph-search.qmd) as one block took 9.9 s, with BM25, a profile fitted before, and 8 threads (measured 2026-12-09 with TextSearch 1.3.0). This time includes the writing of the records.
+
+The unit of writing is the block, and the number of blocks has a cost. The list of a token is rewritten once per block that contains it. The first 50,000 paragraphs of `gutenberg-en` took 2.2 to 2.6 s in one block, 4.1 to 4.2 s in ten, and 10.0 to 10.1 s in fifty (measured 2026-12-09 with 8 threads, two runs each). Large blocks are therefore preferable, which is the result of calling `append_items!` and then a single `index!`. The texts of a block are in memory until its `index!`, and a process that stops before that call loses them (see [Durability of the Items of a Text Project](#durability-of-the-items-of-a-text-project)).
+
+**Posting lists are read on demand; document vectors are not.** The reason is measured, over the same 265,000 paragraphs, on 2026-09-11. A query reads one posting list per query term, so reading them from storage increases latency by 1.8% (66.8 ms against 68.0 ms) and removes 55.8 MB of 237.5 MB from memory. Scoring reads the term vector of each candidate (`bm25score(..., idx.db[docID])`), and the merge makes every document that contains any query token a candidate. With a frequent term, reading document vectors on demand becomes one point read per document in the collection: 1,771.9 ms against 66.8 ms for the same query. Document vectors are therefore read into memory when the project is opened (0.76 s for that corpus).
 
 Posting lists read on demand are kept in a least-frequently-used cache. The cache holds a maximum number of lists and is reduced to a base size when that maximum is exceeded. Lists are removed only after a query has finished, never during one: concurrent searches hold read locks rather than exclusive locks, and a list removed during a query would be read again by any search still using it.
-
-**There is no migration from the previous format.** A project written before the index was persisted opens with its profile and its staged text, and with no index. A search against it reports this condition, and one call to `index!` builds the index from the staged text, which was always persisted independently of the index. Supporting the previous format would require keeping the reconstruction procedure for projects that do not yet exist, since no version has been released. The migration is therefore explicit:
-
-```julia
-h = open_project(workdir, dataset)
-index!(h)
-```
-
-### Partitioned Text Indexes
-
-This section and the next describe the partitions inside a project. Since 2026-11-22 a partition follower holds the same structures in its own database (see [Partition Followers](#partition-followers)), and `migrate_partitions!` moves the partitions of a project to one.
-
-A text project can declare one `meta` field as its partition field (`partitions=PartitionBy(field)` in `create_project`, or `declare_partition!` later). Each value of the field is a partition. Three column families store the partitions:
-
-- `partition_table` maps each partition name to a number and to the number of items appended to it. Numbers start at 1, follow the order in which the names first appear, and are not reused. The table is read into memory when the project is opened.
-- `partition_members` maps the `_id` of an item to the numbers of its partitions. `append_items!` writes it before the staged text, so that an item never exists without its partitions.
-- `partition_postings` holds one posting list per partition and token, under the key `[partition number][token id]`, both big-endian. The lists of one partition are therefore contiguous.
-
-The global posting lists in `invfile_postings` do not change. A document identifier appears once in the global list of each of its tokens, and once more for each partition of its item.
-
-**Writing.** `persist_block!` writes the global lists and the partition lists of a block in the same `WriteBatch`. It reads the partitions of the block's documents from `partition_members`, splits each global list of the block by partition, and appends each part to the stored list of that partition and token. A failure during a block therefore leaves both kinds of list at the end of the previous block. `declare_partition!` builds the partition lists of a project that is already indexed by splitting each stored global list once. It reads no text.
-
-**Reading.** A search in a partition runs on an index built for that query from the live one. It keeps the vocabulary, the scorer, the document vectors and the query pipeline, and replaces the posting lists with a `PartitionPostings` of that partition. Building it reads nothing from disk. The merge then considers only the documents of the partition. The score of a candidate is computed from the vocabulary statistics, the scoring parameters and the candidate's document vector, which are the global ones. A document therefore gets the same score in the partition search and in the global search. Partition lists are read on demand and kept in one cache per project, with the eviction rule of the global lists.
-
-**Measurement.** The values below were measured on 2026-11-10 with 64 threads, Julia 1.12.7, SimilaritySearch 1.6.11 and TextSearch 1.3.0. The project was a `BM25InvertedFile` project with 446,857 documents of the ReposMx corpus, in 91 partitions of 8 to 139,605 documents. The queries were the 114 distinct document queries of the ReposMx reference set, with `k = 10`.
-
-- `declare_partition!` took 12.0 s on the indexed project. `index!` had taken 207.9 s.
-- The partition lists hold 1,798,840 keys and 144.1 MiB of keys and values. The global lists hold 174,106 keys and 131.1 MiB.
-- A global search took 12.0 ms on average, with a median of 5.2 ms.
-- A search in a partition took 0.42 ms on average, over 10 partitions of different sizes. The median was 0.17 ms, and the maximum 26.4 ms. The mean was 0.11 ms for the partition of 8 documents and 2.21 ms for the partition of 139,605 documents.
-- A global search followed by a filter took 373 ms on average for the same 10 partitions. It asked for 40 results, and for 4 times as many each time the filter kept fewer than 10.
-- In the 1,140 pairs, the partition search and the filtered global search returned the same identifiers, in the same order, with equal scores.
-
-**Projects written before partitions existed.** A writable open creates the three column families. A read-only open cannot create them, so it opens only the column families that exist on disk.
-
-### Partitioned Dense Indexes
-
-A dense project declares its partition field in the same way as a text project, and uses the same `partition_table` and `partition_members`. A partition is a `SubDatabase` of the vectors of the project: a view whose `map` is the ascending list of the `_id`s of its members. No vector is copied. The distance from a member to a query is the same in the partition and in the global index.
-
-- A partition with fewer than `graph_min` members (an option of `PartitionBy`) is searched with an exact scan of its members. The default is `DEFAULT_PARTITION_GRAPH_MIN`, 4,096.
-- A partition with at least `graph_min` members, on a `SearchGraph` project, has its own `SearchGraph` over its view. The ids of that graph are positions in the view, and a search maps them back to `_id`s.
-- On an exact project, every partition is scanned.
-
-**Writing.** On a `SearchGraph` project, a partition holds only indexed items. After the global graph indexes its backlog, `index!` reads the partitions of the new items from `partition_members` and appends them to their partitions. Then each partition graph indexes its new members, and each partition that reached the threshold gets a graph built from all its members. Both steps run under one write lock. A partition graph is saved as the global one is: the direct neighbors of each range go to the `partition_graph` column family, under the key `[partition number][local id]`, and the number of members it holds goes to the engine field `partition_graph_len`. An item is inserted once in the global graph and once more in each of its partitions that has a graph. On an exact project, the members of a partition are added when the items are appended.
-
-**Reading.** A scan returns the exact answer. A partition graph searches with its own `BeamSearch` and hints, tuned while it was built. `calibrate!(h; partition)` calibrates one partition graph, and only that call does: a search with `minrecall` in a partition that was never calibrated raises `NotTrained`.
-
-**Opening.** `open_project` reads `partition_members` once, in `_id` order, to rebuild the view of each partition, and rebuilds each partition graph from `partition_graph` with its saved `BeamSearch`, hints and calibrated levels. A partition graph that holds fewer members than its view, because the process stopped between the global graph and the partition graphs, gets the rest from the next `index!`. Until then the partition is searched with a scan if it has no graph yet.
-
-**Measurement.** Measured on 2026-11-18 with 16 threads over 200,000 synthetic vectors of 128 dimensions in 200 clusters, with 200 queries and `k = 10`, each partition a random subset:
-
-| members | exact scan | own graph | recall of the own graph | global graph and filter, 10,000 candidates |
-|---|---|---|---|---|
-| 200 | 0.010 ms | 0.015 ms | 0.95 | recall 0.18 |
-| 2,000 | 0.12 ms | 0.016 ms | 0.89 | recall 0.84 |
-| 20,000 | 3.7 ms | 0.039 ms | 0.96 | recall 0.99 |
-| 60,000 | 10.5 ms | 0.096 ms | 0.96 | recall 0.99 |
-
-The own graphs were tuned with `MinRecall(0.9)`. The global graph was not tuned, so the last column also reflects its own recall. A measurement on real embeddings will set the default threshold again.
 
 ### Quantized Dense Indexes
 
@@ -455,8 +391,8 @@ takes only `SqL2`, `L2`, `L1`, `Cosine` and `NormCosine`.
 
 - **Second evaluation.** `rerank=r` searches `r × k` candidates among the sketches, evaluates
   them again with the distance of the project and the `Float32` vectors, and returns the best
-  `k`. It needs `keep_vectors=true`. It applies to `search`, `searchbatch`, a search of one
-  partition, and a search of a view of a partition follower. Without it, a result has the
+  `k`. It needs `keep_vectors=true`. It applies to `search`, `searchbatch`, and a search of one
+  partition of a partition follower. Without it, a result has the
   distance between sketches, which orders the results and is not the distance of the project.
 - **Centering.** `center=true` subtracts the mean of the fitting sample from every vector and
   every query. Under `L2` and `SqL2` it changes no distance. Under `Cosine` and `NormCosine` it
@@ -524,11 +460,13 @@ anchorpolicy=:random)`. On the same data:
 
 `doc_id` is the identifier supplied by the caller. It is resolved through the `idx_docid` column family, not by scanning `records`. Keys are composite: the bytes of `doc_id` followed by the four bytes of `_id`. This allows several items to share one `doc_id`. `fetch_items` returns every record that carries the requested identifier, in ascending `_id` order, and `exists` reports the identifier as deleted only when all of those records are deleted. On a project of 50,000 items, resolving an external identifier takes 0.12 ms through this index, compared with 59 ms for the scan it replaces.
 
-A project written before this index existed is migrated the first time it is opened for writing. `Project.backfill_docid_index!` performs one pass over `records` and writes a marker key, so that later opens do not repeat the pass. A read-only handle opened on a project that has not been migrated uses the scan instead.
+The items of a text project that are appended and not indexed yet have their records in the handle, and not in `records`. `fetch_items` and `exists` also find those items there, by `_id` and by `doc_id`.
+
+An argument that reads as a number is first resolved as an `_id`. It is resolved as a `doc_id` when no record has that `_id`.
 
 ### Compaction
 
-Bulk writes leave a write-ahead log, and the next open must replay it. Compaction therefore affects the latency of opening a project, not the latency of writing to it. `close_project!` compacts every column family of the project before closing, unless the handle is read-only, the session performed no writes, or the caller passes `compact=false`. `compact_project!` performs the same operation while the project remains open. On a dense project of 50,000 vectors, reopening takes 2.97 s without compaction and 0.28 s with it, and the compaction itself takes 0.03 s.
+Bulk writes leave a write-ahead log, and the next open must replay it. Compaction therefore affects the latency of opening a project, not the latency of writing to it. `close_project!` compacts every column family of the project before closing, unless the handle is read-only, the session performed no writes, or the caller passes `compact=false`. `compact_project!` performs the same operation while the project remains open. On a dense project of 50,000 vectors, reopening takes 2.97 s without compaction and 0.28 s with it, and the compaction itself takes 0.03 s (measured 2026-09-10).
 
 ### Storage Subsystems
 
@@ -545,11 +483,13 @@ Bulk writes leave a write-ahead log, and the next open must replay it. Compactio
 4. **`AdjacencyStore` (Graph Topology)**:
    - Graph adjacencies are persisted incrementally through `CallbackLog` observer hooks during `index!`.
    - Stores only forward (direct) edges; reverse edges are reconstructed dynamically in memory during project reopening to ensure idempotency.
-5. **`StagedTextStore` and `InvertedFileObjectStore`**:
-   - `StagedTextStore` holds un-encoded raw text lines.
-   - `InvertedFileObjectStore` stores contiguous blocks of encoded posting-list objects.
+5. **`InvertedIndexStore` and `InvertedFileObjectStore`**:
+   - `InvertedIndexStore` holds the index of a text project: its posting lists and its document vectors. See [The Persisted Text Index](#the-persisted-text-index).
+   - `InvertedFileObjectStore` holds the objects that a sparse project indexed, in blocks. `open_project` builds the index of a sparse project again from them.
 
 ### Project Reopening Lifecycle
+
+`open_project` reads the spec that the project saved in `:spec`, and the type of the spec decides how the engine is restored. The diagram shows a dense project with a graph:
 
 ```{mermaid}
 sequenceDiagram
@@ -559,7 +499,7 @@ sequenceDiagram
     participant AS as AdjacencyStore
     participant IE as IndexEngine
 
-    Caller->>ES: load_field(:kind)
+    Caller->>ES: load_field(:spec)
     Caller->>MM: Open memory-mapped vector file
     Caller->>ES: load_field(:graph_len)
     Caller->>AS: load_neighbors(i) for i in 1:graph_len
@@ -573,7 +513,14 @@ sequenceDiagram
 
 When a project is reopened, the stored forward edges are read again and the reverse links are regenerated. Then the saved `BeamSearch` and hints are set on the graph. The reverse links are rebuilt in one pass, while `index!` added them in batches, so the order of the neighbors of a vertex can differ from the graph before the reopen. On 4,000 random vectors of 16 dimensions, measured 2026-11-18, 19 of 20 queries took the same distance evaluations and all 20 returned the same results before and after a reopen. The other query took 394 evaluations instead of 384.
 
-Before 2026-11-18, neither was saved. A reopened graph searched with the default `BeamSearch` of SimilaritySearch, from random starting points. On 20,000 random vectors of 64 dimensions, a query took 2,534 distance evaluations before the project was closed and 350 after it was reopened, with a lower recall. A project saved before that date has neither field. It keeps the default until its next `index!` that indexes new items, or its next `calibrate!`.
+The other kinds of project are restored from what they saved:
+
+- An exact project of `Float32` vectors builds its index again from `dense_vectors.mmapdb`.
+- A quantized or sketched project reads its encoder, maps the file of the codes, and restores its graph when it has one.
+- A sparse project builds its index again from the objects in `sparse_db`.
+- A text project reads its profile and its document vectors into memory, and leaves its posting lists on disk. It has no pending item after it is opened, because a pending item is not saved.
+
+**A project of an earlier version.** `open_project` does not read the layout of an earlier version of the engine. It refuses a project that has a column family that this version does not write, with `CorruptedStorage`. The message names the column families and says that an earlier version wrote the project. Create the project again and append its items. A read-only open applies the same check.
 
 ---
 
@@ -585,9 +532,14 @@ The engine includes the framework of followers and two kinds, the partition foll
 
 ### Concepts
 
-- **Key source.** A key source is the part of an item that a follower uses: `Keywords()`, `Refs()`, `DocId()` or `MetaValue("field")`. `keys_of(source, item)` returns the keys of one item: `nothing`, a string, or a list of strings. A key is a non-empty string. A key source that reads the payload says so with `needs_payload`, because a copy of each vector costs time and memory.
+- **Key source.** A key source is the part of an item that a follower uses. The engine has three:
+  - `Keywords()`: every keyword of the item.
+  - `KeywordField("name")`: the values `v` of the keywords `name=v`. An item with the keywords `lang=es` and `topic=law` has the key `es` for `KeywordField("lang")`. An item can have several values of a field, and an item without a keyword of that form has no key.
+  - `DocId()`: the `doc_id` of the item.
+
+  `keys_of(source, item)` returns the keys of one item: `nothing`, a string, or a list of strings. A key is a non-empty string. A key source of a plugin that reads the payload says so with `needs_payload`, because a copy of each vector costs time and memory. The payload of an item of a text leader is `nothing`.
 - **Kind of follower.** A kind is a subtype of `FollowerSpec`. It holds its key source and its options, and it implements a small interface: create and open its state, process a block of items, and report its statistics. The docstring of `FollowerSpec` lists the functions.
-- **Position.** The position of a follower is the last `_id` of the leader that it processed. A follower processes the items of the leader up to `IndexEngine.indexed_length` of the leader: the items that a search of the leader can return. A staged item that `index!` has not indexed is not processed.
+- **Position.** The position of a follower is the last `_id` of the leader that it processed. A follower processes the items of the leader up to `IndexEngine.indexed_length` of the leader: the items that a search of the leader can return. An item that is appended and not indexed yet is not processed.
 - **Generation.** The leader saves a random identifier of the numbering of its items in the engine field `:generation`. A `rebuild` of the server creates a new project, which can change the `_id`s, and the new project has a new generation. A follower saves the generation it was built from. When the two differ, `open_follower` raises `StaleFollower`, and `rebuild_follower!` builds the follower again.
 
 ### Names and Storage
@@ -600,28 +552,25 @@ The engine fields of a follower are the name of its leader, the generation of th
 
 ### Processing
 
-`sync!(f)` reads the records and the `meta` of the items of the leader after the position of the follower, computes their keys, and passes them to the kind. It works in blocks of `FOLLOWER_SYNC_BLOCK` (16,384) items and saves the position after each block. An interruption repeats at most one block, so a kind must give the same result when it processes the same items twice. Deletes are not processed: a result of a follower is an `_id` of the leader, and the leader marks a deleted item in each result.
+`sync!(f)` reads the records of the items of the leader after the position of the follower, computes their keys, and passes them to the kind. It works in blocks of `FOLLOWER_SYNC_BLOCK` (16,384) items and saves the position after each block. An interruption repeats at most one block, so a kind must give the same result when it processes the same items twice. Deletes are not processed: a result of a follower is an `_id` of the leader, and the leader marks a deleted item in each result.
 
 A policy says when a follower processes the new items:
 
 | policy | when |
 |---|---|
 | `OnIndex()` (default) | when the new items become searchable: after each `index!` of the leader, and after each `append_items!` of a leader that indexes on insertion |
-| `OnWrite()` | another name of `OnIndex()` since 2026-11-23 |
 | `Periodic(; seconds, items)` | when the follower is `items` or more items behind its leader, checked at each event of the leader; every `seconds`, in the server, by a task of `serve`. The engine has no task, so a policy with only `seconds` is processed as `Manual()` |
 | `Manual()` | only at `sync!` |
 
-A leader that indexes on insertion is an exact dense project of `Float32` vectors, or a sparse project. Its items become searchable in `append_items!`. Other leaders stage their items, and `index!` makes them searchable.
-
-Before 2026-11-23, `OnWrite()` processed the new items after each `append_items!`. A follower processes indexed items only, so a leader that stages its items had nothing new for it at that point. In the server, `append` calls `index!`, so the two policies processed the same items. A follower created with `OnWrite()` keeps it.
+A leader that indexes on insertion is an exact dense project of `Float32` vectors, or a sparse project. Its items become searchable in `append_items!`. The items of the other leaders become searchable in `index!`.
 
 An open follower is an observer of its leader (see [Events of a Project](#events-of-a-project)). `create_follower`, `open_follower` and `rebuild_follower!` add it to the observers of the leader, and `close_follower!` removes it. At each `ItemsIndexed` event of the leader, the follower applies its policy. `sync!` then runs in the task that called the leader, after the leader saved its items. `close_project!` of the leader closes its followers first.
 
 `open_follower` processes nothing. A follower that lags behind its leader, because it was closed or because the process stopped, processes the missing items at the next event of its leader, or at `sync!`. `follower_status(f)` and `followers(h)` report the position, the lag and whether a follower is synchronized.
 
-A follower that cannot process an item stops before the block of that item. It does not skip the item, so the next `sync!` tries it again. An item stops a follower when its key source returns a value that is not a key, for example a number in `meta`, or several keys for a disjoint partition follower. Each failure of `sync!` is written to the log as an error, with the name of the follower and its position, and `follower_status(f).error` holds its message until a `sync!` succeeds. The leader keeps the item, and its searches return it.
+A follower that cannot process an item stops before the block of that item. It does not skip the item, so the next `sync!` tries it again. An item stops a follower when it has several keys for a disjoint partition follower, or when a key source of a plugin returns a value that is not a key. Each failure of `sync!` is written to the log as an error, with the name of the follower and its position, and `follower_status(f).error` holds its message until a `sync!` succeeds. The leader keeps the item, and its searches return it.
 
-An error of a follower does not fail the call of its leader. `append_items!` and `index!` return normally, and the items they saved stay saved. Before 2026-11-23, the call of the leader raised the first error of its followers after it saved its items. The `append` of the server then answered that error for items that it had stored.
+An error of a follower does not fail the call of its leader. `append_items!` and `index!` return normally, and the items they saved stay saved.
 
 A follower accepts no direct write. `append_items!`, `delete_item!` and `index!` on a follower raise `UnsupportedOperation`, and the message names the leader.
 
@@ -631,18 +580,46 @@ A spec or a key source whose type is defined outside the engine belongs to a mod
 
 ### Partition Followers
 
-`PartitionFollower(source; disjoint=true, graph_min=nothing)` divides the items of a text or a dense leader into partitions, one per key of `source`. In a disjoint follower an item has at most one key, and an item with several keys raises `PayloadMismatch`. A non-disjoint follower, `disjoint=false`, puts an item in each partition it names: an author of ReposMx belongs to each institution where they have documents.
+`PartitionFollower(source; disjoint=true)` divides the items of a text or a dense leader into partitions, one per key of `source`. `PartitionFollower(KeywordField("repo"))` makes one partition per value `v` of the keywords `repo=v`. An item without a key belongs to no partition, and only a search of the leader returns it. In a disjoint follower an item has at most one key, and an item with several keys raises `PayloadMismatch`. A non-disjoint follower, `disjoint=false`, puts an item in each partition it names: an author belongs to each institution where they have documents.
 
-The follower holds the column families of the partitions inside a project, `partition_table`, `partition_members`, `partition_postings` and `partition_graph`, with the same keys and values, in its own database. It reads everything else from its leader.
+A project has no partitions of its own. A partition follower is the only form of a partition, and `open_follower(h, "name=value")` returns the partition `value`. `ftsearch` accepts a partition of a text leader, and `search` accepts a partition of a dense leader. Both take `filter`, `candidates` and `stats`, as the search of the leader does.
 
-- **Text leader.** For each block of items, the follower reads the token ids of each document from the document vectors of the leader, which are in memory, and appends the document to the list of each of its partitions and tokens. It does not read or tokenize text. A search in a partition builds the index of the leader with the lists of the partition in place of the global ones, as for the partitions inside a project. A document therefore gets the same score in the partition search and in the global search.
-- **Dense leader.** A partition is a view of the vectors of the leader. A partition with fewer than `graph_min` members, and every partition of an exact leader, is searched with an exact scan. A larger partition has its own graph, built and extended under the write lock of the leader, whose vectors it reads. The direct neighbors of each range are saved in `partition_graph`, and the number of members each graph holds in the engine field `:partition_graph_len` of the follower. `calibrate!` on a partition saves its levels in the follower.
+The follower holds three column families in its own database, and it reads everything else from its leader:
 
-`open_follower(h, "name=value")` returns the partition `value`, and `search`, `ftsearch` and `calibrate!` accept it. A partition name that the follower does not hold raises `UnknownPartition`, with the closest names. `partitions(f)` lists the partitions with the number of items of each one, and `follower_status(f).stats` gives the number of partitions, the number of memberships, the smallest, median and largest partition, and the number of graphs.
+- `partition_table` maps each partition name to a number and to the number of items in the partition. Numbers start at 1, follow the order in which the names first appear, and are not reused. The table is read into memory when the follower is opened.
+- `partition_members` maps the `_id` of an item to the numbers of its partitions. An item without a key has no entry.
+- `partition_postings` holds one posting list per partition and token of a text leader, under the key `[partition number][token id]`, both big-endian. The lists of one partition are therefore contiguous. A dense leader leaves this column family empty.
 
-Processing a block again gives the same structures. The members of an item that already has an entry in `partition_members` are not counted again. An id that is not larger than the last id of a posting list is not appended to it. A dense partition does not take an id that its list already ends with or exceeds. When a follower is opened, a dense partition takes the members of the processed items only, and a graph that holds members of an unprocessed block keeps its first members, because a graph saves only the links of each member to earlier members.
+**Text leader.** For each block of items, the follower reads the token ids of each document from the document vectors of the leader, which are in memory. It appends the document to the list of each of its partitions and tokens, and writes the lists of the block in one `WriteBatch`. It does not read or tokenize text. The posting lists of the leader in `invfile_postings` do not change. A document identifier is in the list of the leader for each of its tokens, and once more in the follower for each partition of its item.
 
-`migrate_partitions!(h, name; disjoint)` moves the partitions inside a project to a partition follower over `MetaValue(field)`, with the `graph_min` of the project. It builds the follower from the items of the leader. Then it empties the partition column families of the project and deletes its partition fields. The calibrated levels of the partition graphs are not moved. With `disjoint=true` and a field that holds a list, it raises `PayloadMismatch`, and the project keeps its partitions. After the migration, a search with `partition` on the project raises `InvalidOption`, and the message names its followers.
+A search in a partition runs on an index built for that query from the index of the leader. It keeps the vocabulary, the scorer, the document vectors and the query pipeline, and replaces the posting lists with a `PartitionPostings` of that partition. Building it reads nothing from disk. The merge then considers only the documents of the partition. The score of a candidate is computed from the vocabulary statistics, the scoring parameters and the document vector of the candidate, which are the ones of the leader. A document therefore gets the same score in the partition search and in the search of the leader. Partition lists are read on demand and kept in one cache per follower, with the eviction rule of the lists of the leader.
+
+The values below were measured on 2026-11-10 with 64 threads, Julia 1.12.7, SimilaritySearch 1.6.11 and TextSearch 1.3.0. On that date a project held these column families inside itself, with the same keys, the same values and the same search. The project was a `BM25InvertedFile` project with 446,857 documents of the ReposMx corpus, in 91 partitions of 8 to 139,605 documents. The queries were the 114 distinct document queries of the ReposMx reference set, with `k = 10`.
+
+- The partition lists hold 1,798,840 keys and 144.1 MiB of keys and values. The lists of the project hold 174,106 keys and 131.1 MiB.
+- A search of the whole project took 12.0 ms on average, with a median of 5.2 ms.
+- A search in a partition took 0.42 ms on average, over 10 partitions of different sizes. The median was 0.17 ms, and the maximum 26.4 ms. The mean was 0.11 ms for the partition of 8 documents and 2.21 ms for the partition of 139,605 documents.
+- A search of the whole project followed by a filter took 373 ms on average for the same 10 partitions. It asked for 40 results, and for 4 times as many each time the filter kept fewer than 10.
+- In the 1,140 pairs, the partition search and the filtered search of the whole project returned the same identifiers, in the same order, with equal scores.
+
+**Dense leader.** A partition is a `SubDatabase` of the database of the index of the leader: a view whose `map` is the ascending list of the `_id`s of its members. No vector is copied. The follower keeps these lists in memory, and `open_follower` builds them again with one pass over `partition_members`, in `_id` order.
+
+A partition has no graph. A search in a partition is an exact scan of its members, with the distance of the index of the leader, under the read lock of the leader. The distance from a member to a query is therefore the same in the partition and in the index of the leader. On a quantized or sketched leader, the scan reads the codes. On a `SearchGraph` leader, a partition holds only indexed items. A collection that needs a graph has it over all its items. A subset of it is then searched with a partition, which scans the subset, with a filter over the results of the graph, or in a project of its own.
+
+The table compares the scan of a subset with a filter over the results of the graph. It was measured on 2026-11-18 with 16 threads over 200,000 synthetic vectors of 128 dimensions in 200 clusters, with 200 queries and `k = 10`. Each subset was random:
+
+| members | exact scan of the members | graph of all the items and filter, 10,000 candidates |
+|---|---|---|
+| 200 | 0.010 ms | recall 0.18 |
+| 2,000 | 0.12 ms | recall 0.84 |
+| 20,000 | 3.7 ms | recall 0.99 |
+| 60,000 | 10.5 ms | recall 0.99 |
+
+The scan is exact, so its recall is 1. The graph was not tuned, so the last column also includes the recall of the graph.
+
+**Names and statistics.** A partition name that the follower does not hold raises `UnknownPartition`, with the closest names. `partitions(f)` lists the partitions, each with its `name` and its number of `items`. `follower_status(f).stats` gives the number of partitions, the number of memberships, and the smallest, median and largest partition.
+
+**Processing a block again.** It gives the same structures. The members of an item that already has an entry in `partition_members` are not counted again. An id that is not larger than the last id of a posting list is not appended to it. A dense partition does not take an id that its list already ends with or exceeds. When a follower is opened, a dense partition takes the members of the processed items only.
 
 ### Keyword Followers
 
@@ -652,6 +629,8 @@ Processing a block again gives the same structures. The members of an item that 
 - The keys of each processed item are stored in the column family `keyword_items` of the follower, under the big-endian `_id`. `open_follower` rebuilds the inverted file in memory from them, in one block. Items are inserted in blocks because the inverted file sorts every posting list after each block.
 - `search(f, keys, k; t)` merges the posting lists of the query keys. `t` is the number of lists an item must appear in. `Dist.Sets.Jaccard`, `Dice`, `Intersection` and `CosineSet` are computed from the sizes of the two sets and of their intersection during the merge. Another distance is evaluated on the stored keys of each candidate. A key that no item holds is ignored.
 - A keyword follower has no restriction to one value, and it lists no keys. `follower_status(f).stats` gives the number of keys, the total length of the posting lists, the shortest, median and longest list, and the number of items without keys.
+
+`KeywordFollower(KeywordField("tag"))` indexes the values of the keywords `tag=value` in the same way.
 
 `posting_list(h, key; limit)` returns the `_id`s of the items that hold one key, in ascending order, for every index with posting lists: a keyword follower (a key), a text project (a token of its vocabulary, read from `invfile_postings` through the cache of lists) and a sparse project (a dimension). With `limit=n` it returns the first `n` ids, without a cursor. Deleted items are in the lists. A dense project has no posting lists and raises `UnsupportedOperation`.
 
@@ -665,7 +644,7 @@ There is one kind of event, `ItemsIndexed(sp, ep)`: the items with `_id` from `s
 |---|---|
 | `index!` | the items that it indexed |
 | `append_items!` of a project that indexes on insertion: an exact dense project of `Float32` vectors, or a sparse project | the items that it appended |
-| `append_items!` of a project that stages its items | nothing; the next `index!` reports them |
+| `append_items!` of any other project, whose items become searchable in `index!` | nothing; the next `index!` reports them |
 
 ### Contract
 
@@ -713,12 +692,12 @@ Every failure that the engine raises is an `EngineError`. The type of the error,
 |---|---|---|
 | `InvalidRequest` | the call cannot be honoured as written; retrying it unchanged fails again | `PayloadMismatch`, `WrongDimension`, `UnknownBackend`, `InvalidOption`, `UnsupportedOperation` |
 | `NotFound` | something the call named does not exist | `ProfileNotInstalled`, `UnknownPartition`, `UnknownFollower`, `PluginNotLoaded` |
-| `ConflictingState` | the request is well formed but the project is not in a state that can serve it; the same call succeeds later | `PendingBacklog`, `NothingStaged`, `NoIndex`, `NotTrained`, `EmptyProject`, `ProjectClosed`, `StaleFollower`, `HasFollowers` |
+| `ConflictingState` | the request is well formed but the project is not in a state that can serve it; the same call succeeds later | `PendingBacklog`, `NothingStaged`, `NotTrained`, `EmptyProject`, `ProjectClosed`, `StaleFollower`, `HasFollowers` |
 | `StorageFailure` | what was read back cannot be interpreted | `CorruptedStorage` |
 
 `ProjectClosed` is raised by every function that takes a handle after `close_project!` closed it. That handle stays closed, and the same call succeeds on a new handle from `open_project`. A follower raises it after `close_follower!`, or after `close_project!` of its leader.
 
-The concrete types carry the values a caller can use. `PendingBacklog` reports the number of staged items and the number of indexed items, `WrongDimension` reports the expected and the received length, and `InvalidOption` reports the keyword that was rejected.
+The concrete types carry the values a caller can use. `PendingBacklog` reports the number of appended items and the number of indexed items, `WrongDimension` reports the expected and the received length, and `InvalidOption` reports the keyword that was rejected.
 
 **The mapping is defined at each interface, not in the engine.** The engine contains no reference to HTTP status codes or to process exit codes. Each consumer performs the translation:
 

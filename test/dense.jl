@@ -76,12 +76,11 @@
         @test length(fetched) == 1
         @test fetched[1].doc_id == "frankenstein_3"
         @test fetched[1].keywords == items[3]["keywords"]
-        @test fetched[1].meta["word_count"] == items[3]["word_count"]
         # the payload comes back too -- the dictionary form could not return it at all
         @test fetched[1].payload isa Vector{Float32}
         @test fetched[1].payload ≈ Float32.(items[3]["vector"])
 
-        filtered = search(h, items[1]["vector"], 5; filter=(record, meta) -> record.doc_id == "frankenstein_1")
+        filtered = search(h, items[1]["vector"], 5; filter=record -> record.doc_id == "frankenstein_1")
         @test length(filtered) == 1
         @test filtered[1].doc_id == "frankenstein_1"
 

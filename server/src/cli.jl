@@ -20,8 +20,7 @@ const CLI_CHOICES = Dict(
     # has a `--distance` whose values are distances between sets, not the distances of a dense
     # dataset.
     "follower-create:distance" => ["jaccard", "dice", "intersection", "cosine_set"],
-    "follower-create:policy" => ["on_index", "on_write", "manual", "periodic"],
-    "migrate-partitions:disjoint" => ["true", "false"],
+    "follower-create:policy" => ["on_index", "manual", "periodic"],
 )
 
 _choice_tester(name::String) = x -> x in CLI_CHOICES[name]
@@ -56,7 +55,7 @@ function add_follower_create_args!(t::ArgParseSettings)
             required = true
             range_tester = x -> x in ("partition", "keyword") || occursin('.', x)
         "--source"
-            help = "Where the keys of an item come from: keywords, refs, doc_id, meta:<field>, or Plugin.name, a key source of a plugin"
+            help = "Where the keys of an item come from: keywords, doc_id, keyword_field:<field> (the values v of the keywords field=v), or Plugin.name, a key source of a plugin"
             required = true
         "--source-options"
             help = "The options of a key source of a plugin, as a JSON object, such as '{\"field\": \"year\"}'"
@@ -65,14 +64,11 @@ function add_follower_create_args!(t::ArgParseSettings)
         "--non-disjoint"
             help = "partition only: an item can have several keys and belong to several partitions"
             action = :store_true
-        "--graph-min"
-            help = "partition of a dense dataset only: the number of members from which a partition has its own graph"
-            arg_type = Int
         "--distance"
             help = "keyword only: the distance between the keys of an item and the query (jaccard, dice, intersection, cosine_set; default jaccard)"
             range_tester = _choice_tester("follower-create:distance")
         "--policy"
-            help = "When the follower processes new items: on_index, on_write, manual, or periodic (processed by a running server)"
+            help = "When the follower processes new items: on_index, manual, or periodic (processed by a running server)"
             default = "on_index"
             range_tester = _choice_tester("follower-create:policy")
         "--periodic-seconds"
@@ -94,23 +90,6 @@ function _add_follower_name_args!(t::ArgParseSettings)
         "--name"
             help = "Name of the follower"
             required = true
-    end
-    return t
-end
-
-# The arguments of `migrate-partitions`, in both command lines.
-function _add_migrate_partitions_args!(t::ArgParseSettings)
-    @add_arg_table! t begin
-        "--dataset"
-            help = "A dataset created with --partition-by"
-            required = true
-        "--name"
-            help = "Name of the new partition follower"
-            required = true
-        "--disjoint"
-            help = "true when each item has one value of the partition field, false when an item can have several. It has no default: the command does not choose the kind of partition"
-            required = true
-            range_tester = _choice_tester("migrate-partitions:disjoint")
     end
     return t
 end
@@ -155,19 +134,16 @@ function build_settings()
             help = "Find the closest pair of items in a dense dataset (requires a pre-built index)"
             action = :command
         "describe"
-            help = "Describe a dataset and its index: size, distance stats, tombstone ratio, calibrated beamsearch baseline (dense), vocabulary/OOV stats (text)"
+            help = "Describe a dataset and its index: size, distance stats, tombstone ratio, calibrated beamsearch baseline (dense), vocabulary and the out-of-vocabulary rate of the queries (text)"
             action = :command
         "rebuild"
-            help = "Rebuild a dataset's index from its current live (non-tombstoned) documents -- purges soft-deletes and, for text indices, retrains the vocabulary from scratch"
+            help = "Create a dense or sparse dataset again from its items that are not deleted, with new ids. A text dataset keeps no text: create it again with build, from the texts of the application"
             action = :command
         "dump"
             help = "Export a dataset (its index and its metadata) as a portable bundle directory, for backup or migration"
             action = :command
         "load"
             help = "Import a dataset from a bundle directory produced by dump"
-            action = :command
-        "add-token"
-            help = "Create an access token directly in the workdir, without a running server -- the way the first token is created when [auth] enabled is true"
             action = :command
         "follower-create"
             help = "Create a follower of a dataset (a partition or a keyword index of its items) and process every indexed item"
@@ -184,9 +160,6 @@ function build_settings()
         "follower-delete"
             help = "Delete a follower and remove it from the list of its leader"
             action = :command
-        "migrate-partitions"
-            help = "Move the partitions of a dataset created with --partition-by to a partition follower"
-            action = :command
         "postings"
             help = "Print the ids of the items that hold one key: a token of a text dataset, a dimension of a sparse dataset, or a key of a keyword follower"
             action = :command
@@ -197,7 +170,7 @@ function build_settings()
             help = "Dataset ID/name"
             required = true
         "--input"
-            help = "Input JSONL file"
+            help = "Input JSONL file: each line is an item, with doc_id, keywords and what the index kind indexes: vector for a dense index, text for a text index. A line with another field is refused"
             required = true
         "--index-kind"
             help = "Type of index to build (searchgraph, exhaustive_search, parallel_exhaustive_search, invfile, bm25_invfile)"
@@ -210,11 +183,6 @@ function build_settings()
         "--workdir"
             help = "Working directory for the database"
             default = "data"
-        "--partition-by"
-            help = "Text or dense index: the meta field that partitions the dataset; a search can then be restricted to one value of it (searchbatch --partition)"
-        "--partition-graph-min"
-            help = "Dense index with --partition-by only: the number of indexed members from which a partition has its own graph (default 4096); a smaller partition is searched with an exact scan"
-            arg_type = Int
         "--storage"
             help = "Dense index only: how the vectors are stored, a JSON object as the 'storage' field of POST /api/v1/datasets, for example '{\"kind\": \"quantized\", \"bits\": 4}' or '{\"kind\": \"sketched\", \"hyperplanes\": 256, \"bits\": 8}' (default: Float32 vectors)"
         "--max-k"
@@ -227,7 +195,7 @@ function build_settings()
             help = "Dataset ID/name"
             required = true
         "--queries"
-            help = "Queries file"
+            help = "Queries file (JSONL): each line has the query of the dataset and no other field: {\"vector\": [...]} for a dense dataset, {\"text\": \"...\"} for a text dataset, {\"keys\": [...], \"t\": 1} with --follower of a keyword follower"
             required = true
         "--k"
             help = "Number of neighbors"
@@ -242,8 +210,6 @@ function build_settings()
         "--edit-correction"
             help = "Text dataset only: replace a query token absent from the vocabulary with the only vocabulary token at edit distance 1"
             action = :store_true
-        "--partition"
-            help = "Text or dense dataset: search one partition (a value of the dataset's partition field) instead of the whole dataset"
         "--follower"
             help = "Search through a follower: name=value searches one partition of a partition follower; the name of a keyword follower searches it with the 'keys' (and 't') of each query line"
     end
@@ -301,7 +267,7 @@ function build_settings()
             help = "Dataset ID/name"
             required = true
         "--queries"
-            help = "Queries file (JSONL, one 'vector' per line)"
+            help = "Queries file (JSONL): each line is {\"vector\": [...]}, with no other field"
             required = true
         "--k"
             help = "Number of candidate neighbors to fetch per query before HSP filtering"
@@ -329,20 +295,6 @@ function build_settings()
         "--workdir"
             help = "Working directory for the database"
             default = "data"
-    end
-
-    @add_arg_table! s["add-token"] begin
-        "--user"
-            help = "User or identifier the token belongs to"
-            required = true
-        "--permissions"
-            help = "Comma-separated permissions, each `operation:dataset` with operation in read|write|admin and dataset an id or `*` (e.g. \"admin:*\" or \"read:*,write:corpus_es\")"
-            required = true
-        "--expires-at"
-            help = "Optional ISO 8601 expiry, e.g. 2027-01-01T00:00:00"
-        "--workdir"
-            help = "Working directory holding the token database"
-            default = "./workdir"
     end
 
     @add_arg_table! s["describe"] begin
@@ -397,7 +349,6 @@ function build_settings()
     for cmd in ("follower-sync", "follower-rebuild", "follower-delete")
         _add_follower_name_args!(s[cmd])
     end
-    _add_migrate_partitions_args!(s["migrate-partitions"])
     @add_arg_table! s["follower-list"] begin
         "--dataset"
             help = "The leader"
@@ -418,8 +369,7 @@ function build_settings()
         "--output"
             help = "Output file (single JSON object). Prints to stdout if omitted"
     end
-    for cmd in ("follower-create", "follower-list", "follower-sync", "follower-rebuild", "follower-delete",
-                "migrate-partitions", "postings")
+    for cmd in ("follower-create", "follower-list", "follower-sync", "follower-rebuild", "follower-delete", "postings")
         @add_arg_table! s[cmd] begin
             "--workdir"
                 help = "Working directory for the database"

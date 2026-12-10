@@ -36,6 +36,14 @@ SSE.follower_stats(st::GroupsState) = (groups=length(st.groups),)
 SSE.check_follower_value(st::GroupsState, value::String) =
     haskey(st.groups, value) || SSE.Errors.unknown_partition(value, "no group named $value")
 
+# A key source that can return a key that is not a string: the keyword `repo=#7` gives the
+# number 7. The engine refuses such a key, with the item.
+struct RepoKey <: KeySource end
+function SSE.keys_of(::RepoKey, item::StoredItem)
+    vals = Any[startswith(k, "repo=#") ? parse(Int, k[7:end]) : k[6:end] for k in item.keywords if startswith(k, "repo=")]
+    isempty(vals) ? nothing : length(vals) == 1 ? vals[1] : vals
+end
+
 # A key source that reads the payload: the sign of the first coordinate of a vector.
 struct FirstSign <: KeySource end
 SSE.keys_of(::FirstSign, item::StoredItem) = item.payload[1] >= 0 ? "pos" : "neg"
@@ -52,9 +60,10 @@ end
 register_plugin!(FollowerTestKinds)
 const FTK = FollowerTestKinds
 
+repos_of(i) = i % 5 == 0 ? ["a", "b"] : ["a"]
+keywords_of(i) = vcat(i % 3 == 0 ? ["three"] : String[], [isodd(i) ? "odd" : "even"], "repo=" .* repos_of(i))
 follower_item(i) = DenseItem(Float32[isodd(i) ? i : -i, 1, 2]; doc_id="d$i",
-    keywords=i % 3 == 0 ? ["three", isodd(i) ? "odd" : "even"] : [isodd(i) ? "odd" : "even"],
-    meta=Dict{String,Any}("repo" => i % 5 == 0 ? ["a", "b"] : "a"))
+    keywords=keywords_of(i))
 groups(f) = Dict(k => sort!(collect(v)) for (k, v) in f.state.groups)
 expected_groups(n, key) = begin
     d = Dict{String,Vector{UInt32}}()
@@ -63,7 +72,7 @@ expected_groups(n, key) = begin
     end
     d
 end
-keywords_of(i) = (i % 3 == 0 ? ["three"] : String[]) ∪ [isodd(i) ? "odd" : "even"]
+
 
 @testset "followers: creation processes the indexed items, key sources, names" begin
     mktempworkdir() do workdir
@@ -77,8 +86,13 @@ keywords_of(i) = (i % 3 == 0 ? ["three"] : String[]) ∪ [isodd(i) ? "odd" : "ev
         @test follower_status(f).synchronized
         @test groups(f) == expected_groups(30, keywords_of)
 
-        repo = create_follower(h, "repo", FTK.GroupsSpec(MetaValue("repo")))
-        @test groups(repo) == expected_groups(30, i -> i % 5 == 0 ? ["a", "b"] : ["a"])
+        repo = create_follower(h, "repo", FTK.GroupsSpec(KeywordField("repo")))
+        @test groups(repo) == expected_groups(30, repos_of)
+        # A keyword with an empty value gives no key.
+        @test keys_of(KeywordField("repo"), only(fetch_items(h, [1]))) == ["a"]
+        @test isempty(keys_of(KeywordField("repo"), SimilaritySearchEngine.Schema.StoredItem(Int32(1), nothing, ["repo=", "repos=x"], nothing)))
+        @test_throws InvalidOption KeywordField("") 
+        @test_throws InvalidOption KeywordField("a=b")
         ids = create_follower(h, "ids", FTK.GroupsSpec(DocId()))
         @test length(ids.state.groups) == 30 && ids.state.groups["d7"] == Set(UInt32[7])
         sign = create_follower(h, "sign", FTK.GroupsSpec(FTK.FirstSign()))
@@ -101,8 +115,8 @@ keywords_of(i) = (i % 3 == 0 ? ["three"] : String[]) ∪ [isodd(i) ? "odd" : "ev
 
         # A key that is not a string is refused with the item, and the creation is undone.
         h2 = create_project(workdir, "lead2", DenseVectors(; index=Exhaustive()))
-        append_items!(h2, [DenseItem(Float32[1, 2, 3]; meta=Dict{String,Any}("repo" => 7))])
-        @test_throws PayloadMismatch create_follower(h2, "repo", FTK.GroupsSpec(MetaValue("repo")))
+        append_items!(h2, [DenseItem(Float32[1, 2, 3]; keywords=["repo=#7"])])
+        @test_throws PayloadMismatch create_follower(h2, "repo", FTK.GroupsSpec(FTK.RepoKey()))
         @test isempty(followers(h2)) && !isdir(follower_dir(workdir, "lead2", "repo"))
         close_project!(h2)
 
@@ -123,14 +137,13 @@ end
         # An exact leader indexes on append.
         h = create_project(workdir, "exact", DenseVectors(; index=Exhaustive()))
         append_items!(h, [follower_item(i) for i in 1:10])
-        on_write = create_follower(h, "w", FTK.GroupsSpec(Keywords()); policy=OnWrite())
         on_index = create_follower(h, "i", FTK.GroupsSpec(Keywords()))
         manual = create_follower(h, "m", FTK.GroupsSpec(Keywords()); policy=Manual())
         periodic = create_follower(h, "p", FTK.GroupsSpec(Keywords()); policy=Periodic(seconds=60))
-        # The append indexes the items, and reports them (CHANGELOG.md §5.15): OnIndex and OnWrite,
-        # which is another name of it, process them there.
+        # The append indexes the items, and reports them (CHANGELOG.md §5.15): OnIndex processes
+        # them there.
         append_items!(h, [follower_item(i) for i in 11:20])
-        @test on_write.position == 20 && on_index.position == 20
+        @test on_index.position == 20
         @test manual.position == 10 && periodic.position == 10
         index!(h)
         @test on_index.position == 20 && manual.position == 10 && periodic.position == 10
@@ -143,10 +156,10 @@ end
         # A graph leader stages its items: a follower sees them after `index!`.
         g = create_project(workdir, "graph", DenseVectors())
         append_items!(g, [follower_item(i) for i in 1:40])
-        f = create_follower(g, "kw", FTK.GroupsSpec(Keywords()); policy=OnWrite())
+        f = create_follower(g, "kw", FTK.GroupsSpec(Keywords()))
         @test f.position == 0
         index!(g)
-        @test f.position == 40                  # OnWrite is OnIndex: the items were indexed
+        @test f.position == 40
         fi = create_follower(g, "kwi", FTK.GroupsSpec(Keywords()))
         @test fi.position == 40                 # created after index!: it processes everything
         append_items!(g, [follower_item(i) for i in 41:50])
@@ -172,11 +185,11 @@ end
     mktempworkdir() do workdir
         h = create_project(workdir, "lead", DenseVectors(; index=Exhaustive()))
         append_items!(h, [follower_item(i) for i in 1:5])
-        f = create_follower(h, "repo", FTK.GroupsSpec(MetaValue("repo")))
+        f = create_follower(h, "repo", FTK.GroupsSpec(FTK.RepoKey()))
         @test f.position == 5 && follower_status(f).error === nothing
         # A number is not a key: the follower stops before the block of item 6, and the failure
         # is written to the log.
-        bad = DenseItem(Float32[6, 1, 2]; doc_id="d6", meta=Dict{String,Any}("repo" => 7))
+        bad = DenseItem(Float32[6, 1, 2]; doc_id="d6", keywords=["repo=#7"])
         err = @test_logs (:error, r"repo stopped at position 5") match_mode=:any begin
             try
                 append_items!(h, [bad, follower_item(7)])
@@ -218,7 +231,7 @@ end
 
         # Through the leader: the leader keeps its work and returns, and the error is in the log
         # and in the status of the follower.
-        f2 = create_follower(h, "w", FTK.GroupsSpec(Keywords()); policy=OnWrite())
+        f2 = create_follower(h, "w", FTK.GroupsSpec(Keywords()))
         f2.state.fail_at = 36
         @test (@test_logs (:error, r"w stopped at position 35") match_mode=:any append_items!(h, [follower_item(36)])) == 1
         @test IndexEngine.indexed_length(h.engine) == 36 && f2.position == 35
@@ -235,7 +248,7 @@ end
         h = create_project(workdir, "lead", DenseVectors(; index=Exhaustive()))
         append_items!(h, [follower_item(i) for i in 1:12])
         a = create_follower(h, "a", FTK.GroupsSpec(Keywords()))
-        b = create_follower(h, "b", FTK.GroupsSpec(Refs()); policy=Manual())
+        b = create_follower(h, "b", FTK.GroupsSpec(DocId()); policy=Manual())
         @test_throws InvalidOption create_follower(h, "u", UnregisteredKinds.Spec(Keywords()))
         @test !isdir(follower_dir(workdir, "lead", "u"))
 
@@ -245,7 +258,7 @@ end
         st = Dict(s.name => s for s in followers(h))
         @test st["lead/a"].open && st["lead/a"].synchronized
         @test !st["lead/b"].open && st["lead/b"].lag == 3 && st["lead/b"].stats === nothing
-        @test st["lead/b"].kind == "GroupsSpec" && st["lead/b"].source == "Refs()" && st["lead/b"].policy == "Manual()"
+        @test st["lead/b"].kind == "GroupsSpec" && st["lead/b"].source == "DocId()" && st["lead/b"].policy == "Manual()"
         @test st["lead/b"].plugin == "FollowerTestKinds"
 
         # A rebuilt leader has a new generation: its followers are stale until rebuilt.

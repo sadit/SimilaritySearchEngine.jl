@@ -15,6 +15,7 @@ import {
   JobFailed,
   NotFound,
   PluginNotLoaded,
+  RemoteError,
   ResourceNotFound,
   SimilaritySearchClient,
   StateConflict,
@@ -78,19 +79,17 @@ describe("the client against a server", { skip }, () => {
   });
 
   test("a dense dataset", async () => {
-    const created = await client.createDataset({
-      id: "nc_dense", index_kind: "exhaustive_search", meta_schema: [{ name: "n", type: "int64" }], partition_by: "repo",
-    });
+    const created = await client.createDataset({ id: "nc_dense", index_kind: "exhaustive_search" });
     assert.deepEqual(created, { status: "created", id: "nc_dense" });
-    const items = range(1, N).map((i) => ({ doc_id: row(i).doc_id, vector: vec(i), keywords: [`k${i % 3}`], n: i, repo: repoOf(i) }));
+    // The value of the field `repo` of an item goes in its keywords, as `repo=<value>`.
+    const items = range(1, N).map((i) => ({ doc_id: row(i).doc_id, vector: vec(i), keywords: [`k${i % 3}`, `repo=${repoOf(i)}`] }));
     assert.equal((await client.append("nc_dense", items)).inserted, N);
 
     const info = await client.getDataset("nc_dense");
     assert.equal(info.doc_count, N);
     assert.equal(info.loaded, true);
     assert.equal(info.max_k, 100);
-    assert.equal(info.partition_by, "repo");
-    assert.deepEqual(info.meta_schema, [{ name: "n", type: "int64" }]);
+    assert.ok(!("partition_by" in info) && !("meta_schema" in info));
     assert.ok((await client.listDatasets()).datasets.some((d) => d.id === "nc_dense"));
 
     // An exact index returns the true nearest neighbors.
@@ -102,18 +101,30 @@ describe("the client against a server", { skip }, () => {
     assert.deepEqual(res.results.map((r) => r.doc_id), want);
     assert.equal(res.results[0]!._id, 9);
 
-    // A filter, a partition, and their errors.
-    const filtered = await client.search("nc_dense", q, { k: 5, filter: { n: { gte: 200 } } });
+    // A filter compares the fields of a stored item: `_id`, `doc_id` and `keywords`.
+    const filtered = await client.search("nc_dense", q, { k: 5, filter: { _id: { gte: 200 } } });
     assert.ok(filtered.results.length > 0 && filtered.results.every((r) => r._id >= 200));
-    const part = await client.search("nc_dense", q, { k: 5, partition: "cuatro" });
-    assert.ok(part.results.length === 5 && part.results.every((r) => r._id % 4 === 0));
-    const partitions = await client.getPartitions("nc_dense");
-    assert.deepEqual(Object.fromEntries(partitions.partitions.map((p) => [p.name, p.items])), { cuatro: 60, otro: 180 });
+    const byKeyword = await client.search("nc_dense", q, { k: 5, filter: { keywords: "repo=cuatro" } });
+    assert.ok(byKeyword.results.length > 0 && byKeyword.results.every((r) => r._id % 4 === 0));
+    const both = await client.search("nc_dense", q, { k: 5, filter: { keywords: { all: ["repo=otro", "k0"] }, _id: { lt: 100 } } });
+    assert.ok(both.results.length > 0 && both.results.every((r) => r._id % 4 !== 0 && r._id % 3 === 0 && r._id < 100));
+    const otherField = await thrown(() => client.search("nc_dense", q, { filter: { n: { gte: 200 } } as never }));
+    assert.ok(otherField instanceof InvalidOption);
 
-    const e = await thrown(() => client.search("nc_dense", q, { k: 5, partition: "cuatr" }));
+    // A partition is a follower: `name=value` searches the items of one value, with an exact scan.
+    const made = await client.createFollower("nc_dense", { name: "repo", kind: "partition", source: "keyword_field:repo" });
+    assert.equal(made.source, 'KeywordField("repo")');
+    const partitions = await client.followerPartitions("nc_dense", "repo");
+    assert.deepEqual(partitions.partitions, [{ name: "cuatro", items: 60 }, { name: "otro", items: 180 }]);
+    const wantPart = range(1, N).filter((i) => i % 4 === 0).sort((a, b) => dist(a) - dist(b)).slice(0, 5);
+    const part = await client.followerSearch("nc_dense", "repo=cuatro", { vector: q, k: 5 });
+    assert.deepEqual(ids(part.results), wantPart);
+
+    const e = await thrown(() => client.followerSearch("nc_dense", "repo=cuatr", { vector: q, k: 5 }));
     assert.ok(e instanceof UnknownPartition && e instanceof NotFound);
     assert.equal(e.status, 404);
     assert.match(e.message, /cuatro/);
+    await client.deleteFollower("nc_dense", "repo");
     assert.ok((await thrown(() => client.getDataset("nc_missing"))) instanceof ResourceNotFound);
     assert.ok((await thrown(() => client.search("nc_missing", q))) instanceof ResourceNotFound);
     assert.ok((await thrown(() => client.search("nc_dense", q, { beamsearch_overrides: { bsize: 8 } }))) instanceof InvalidRequest);
@@ -131,9 +142,21 @@ describe("the client against a server", { skip }, () => {
     assert.deepEqual(fetched.results.map((r) => r._id), [5, 6]);
     const first = fetched.results[0]!;
     assert.equal(first.doc_id, row(5).doc_id);
-    assert.deepEqual(first.keywords, ["k2"]);
-    assert.equal(first.n, 5);
-    assert.equal(first.repo, "otro");
+    assert.deepEqual(first.keywords, ["k2", "repo=otro"]);
+    assert.deepEqual(Object.keys(first).sort(), ["_id", "doc_id", "keywords", "vector"]);
+    assert.deepEqual(new Float32Array(first.vector!), vec(5));
+    // The fields of an item that 0.3.0 removed are refused.
+    const removed = await thrown(() => client.append("nc_dense", [{ doc_id: "nc_meta", vector: vec(1), meta: { n: 1 } } as never]));
+    assert.ok(removed instanceof InvalidOption);
+    assert.match(removed.message, /'meta' was removed/);
+    // The server ignores no field of an item and no field of a request.
+    const extra = await thrown(() => client.append("nc_dense", [{ doc_id: "nc_year", vector: vec(1), year: 2020 } as never]));
+    assert.ok(extra instanceof InvalidOption);
+    assert.match(extra.message, /an item has no field 'year'/);
+    const field = await thrown(() => client.search("nc_dense", q, { k: 3, kk: 4 } as never));
+    assert.ok(field instanceof InvalidOption);
+    assert.match(field.message, /a search has no field 'kk'/);
+    assert.equal((await client.exists("nc_dense", ["nc_meta", "nc_year"])).results.some((r) => r.exists), false);
     const ex = await client.exists("nc_dense", [5, "no-such-id"]);
     assert.deepEqual(ex.results.map((r) => [r.id, r._id, r.exists, r.deleted]), [["5", 5, true, false], ["no-such-id", null, false, false]]);
 
@@ -177,7 +200,6 @@ describe("the client against a server", { skip }, () => {
     assert.equal((await client.getDataset("nc_graph")).beamsearch_baseline?.bsize, cal.baseline.bsize);
     const res = await client.search("nc_graph", vec(12), { k: 3, beamsearch_overrides: { bsize: cal.baseline.bsize } });
     assert.equal(res.results[0]!._id, 12);
-    assert.ok((await thrown(() => client.calibrate("nc_graph", { partition: "otro" }))) instanceof InvalidOption);
   });
 
   test("a text dataset, a hybrid search and several fields", async () => {
@@ -187,12 +209,18 @@ describe("the client against a server", { skip }, () => {
     const res = await client.ftsearch("nc_text", row(30).text, { k: 5 });
     assert.equal(res.results.length, 5);
     assert.equal(res.results[0]!.doc_id, row(30).doc_id);
-    assert.ok((await thrown(() => client.ftsearch("nc_text", "monster", { partition: "otro" }))) instanceof InvalidOption);
+    // A text dataset keeps the index of a text and not the text: a fetch returns the row alone.
+    const stored = (await client.fetch("nc_text", [row(30).doc_id])).results[0]!;
+    assert.deepEqual(Object.keys(stored).sort(), ["_id", "doc_id", "keywords"]);
+    assert.equal(stored._id, 30);
 
     const report = await client.getVocab("nc_text");
     assert.equal(report.id, "nc_text");
     assert.ok(report.vocsize > 0 && report.queries >= 1);
-    assert.equal(typeof (await client.getVocab("nc_text", { scan: true })).live_sampled, "boolean");
+    assert.ok(!Object.keys(report).some((key) => key.startsWith("live_")));
+    // `scan` and `sample` of the vocabulary route were removed: the server has no documents to read.
+    const scan = await thrown(() => client.request("GET", "/api/v1/datasets/nc_text/vocab", { query: { scan: true } }));
+    assert.ok(scan instanceof InvalidOption);
     const postings = await client.postingList("nc_text", "the", { limit: 3 });
     assert.ok(postings.ids.length <= 3 && postings.ids.every((x, j) => j === 0 || postings.ids[j - 1]! < x));
 
@@ -209,10 +237,10 @@ describe("the client against a server", { skip }, () => {
   });
 
   test("followers", async () => {
-    const textItem = (i: number) => ({ doc_id: row(i).doc_id, text: row(i).text, keywords: row(i).keywords, repo: repoOf(i) });
+    const textItem = (i: number) => ({ doc_id: row(i).doc_id, text: row(i).text, keywords: [...row(i).keywords, `repo=${repoOf(i)}`] });
     await client.createDataset({ id: "nc_fl", index_kind: "bm25_invfile", max_k: 120 });
     await client.append("nc_fl", range(1, 120).map(textItem));
-    const f = await client.createFollower("nc_fl", { name: "repo", kind: "partition", source: "meta:repo" });
+    const f = await client.createFollower("nc_fl", { name: "repo", kind: "partition", source: "keyword_field:repo" });
     assert.equal(f.status, "created");
     assert.equal(f.name, "nc_fl/repo");
     assert.equal(f.kind, "PartitionFollower");
@@ -262,21 +290,19 @@ describe("the client against a server", { skip }, () => {
     await client.deleteDataset("nc_fl");
   });
 
-  test("the partitions of a dense dataset, moved to a follower", async () => {
-    await client.createDataset({ id: "nc_fl_dense", index_kind: "searchgraph", partition_by: "repo", partition_graph_min: 100 });
-    await client.append("nc_fl_dense", range(1, N).map((i) => ({ doc_id: row(i).doc_id, vector: vec(i), repo: repoOf(i) })));
-    const migrated = await client.migratePartitions("nc_fl_dense", { name: "repo", disjoint: true });
-    assert.equal(migrated.status, "migrated");
+  test("a partition follower of a dense dataset with a graph", async () => {
+    await client.createDataset({ id: "nc_fl_dense", index_kind: "searchgraph" });
+    await client.append("nc_fl_dense", range(1, N).map((i) => ({ doc_id: row(i).doc_id, vector: vec(i), keywords: [`repo=${repoOf(i)}`] })));
+    const made = await client.createFollower("nc_fl_dense", { name: "repo", kind: "partition", source: "keyword_field:repo", disjoint: true });
+    assert.equal(made.status, "created");
     const parts = await client.followerPartitions("nc_fl_dense", "repo");
-    assert.deepEqual(Object.fromEntries(parts.partitions.map((p) => [p.name, p.graph])), { cuatro: false, otro: true });
-    assert.equal((await client.getDataset("nc_fl_dense")).partition_by, null);
-    const res = await client.followerSearch("nc_fl_dense", "repo=otro", { vector: vec(13), k: 5 });
-    assert.equal(res.results.length, 5);
-    assert.equal(res.results[0]!._id, 13);
-    assert.ok(res.results.every((r) => r._id % 4 !== 0));
-    const cal = await client.followerCalibrate("nc_fl_dense", "repo=otro", { minrecall: 0.9, numqueries: 16 });
-    assert.equal(cal.status, "calibrated");
-    assert.equal(cal.follower, "repo=otro");
+    assert.deepEqual(parts.partitions, [{ name: "cuatro", items: 60 }, { name: "otro", items: 180 }]);
+    // A partition is searched with an exact scan of its members.
+    const q = vec(13);
+    const dist = (i: number) => vec(i).reduce((s, x, j) => s + (x - q[j]!) ** 2, 0);
+    const want = range(1, N).filter((i) => i % 4 !== 0).sort((a, b) => dist(a) - dist(b)).slice(0, 5);
+    const res = await client.followerSearch("nc_fl_dense", "repo=otro", { vector: q, k: 5 });
+    assert.deepEqual(ids(res.results), want);
     await client.deleteFollower("nc_fl_dense", "repo");
     await client.deleteDataset("nc_fl_dense");
   });
@@ -285,7 +311,7 @@ describe("the client against a server", { skip }, () => {
     const listed = (await client.listPlugins()).plugins.find((p) => p.name === "SSETestPlugin");
     assert.deepEqual(listed?.key_sources, ["SSETestPlugin.decade"]);
     await client.createDataset({ id: "nc_plugin", index_kind: "bm25_invfile" });
-    await client.append("nc_plugin", range(1, 40).map((i) => ({ doc_id: row(i).doc_id, text: row(i).text, year: 1960 + i })));
+    await client.append("nc_plugin", range(1, 40).map((i) => ({ doc_id: row(i).doc_id, text: row(i).text, keywords: [`year=${1960 + i}`] })));
     const f = await client.createFollower("nc_plugin", { name: "decade", kind: "partition", source: { name: "SSETestPlugin.decade", field: "year" } });
     assert.equal(f.plugin, "SSETestPlugin");
     assert.equal(f.stats?.partitions, 5);
@@ -345,14 +371,11 @@ describe("the client against a server", { skip }, () => {
   });
 
   test("administration", async () => {
-    const created = await client.createToken({ user: "nc", permissions: ["read:nc_text"] });
-    assert.equal(created.status, "created");
-    assert.deepEqual(created.permissions, ["read:nc_text"]);
-    const listed = (await client.listTokens()).tokens.find((t) => t.token === created.token);
-    assert.equal(listed?.user, "nc");
-    assert.deepEqual(await client.revokeToken(created.token), { status: "revoked" });
-    assert.ok(!(await client.listTokens()).tokens.some((t) => t.token === created.token));
-    assert.equal(typeof (await client.pruneTokens()).pruned, "number");
+    // The server has no tokens: their routes do not exist, and the log does not name a caller.
+    const tokens = await thrown(() => client.request("GET", "/api/v1/admin/tokens"));
+    assert.ok(tokens instanceof RemoteError && (tokens.status === 404 || tokens.status === 405));
+    const entry = (await client.getLog("nc_dense", { limit: 1 })).entries[0]!;
+    assert.ok(!("user" in entry.details) && !("token_fingerprint" in entry.details));
     assert.ok(Array.isArray((await client.jobsGc({ retention_seconds: 86400 })).jobs_purged));
   });
 
