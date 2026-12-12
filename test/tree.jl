@@ -52,7 +52,7 @@ end
         @test f.position == 40
 
         # The layout of §5.19.
-        @test read(fs, dense_dir * "/layout.txt", String) == "1"
+        @test read(fs, dense_dir * "/layout.txt", String) == "2"
         @test readdir(fs, dense_dir) == ["docid", "fields", "followers", "layout.txt", "rows"]
         @test readdir(fs, text_dir) == ["docid", "docvecs", "fields", "layout.txt", "postings", "rows"]
         @test length(readdir(fs, dense_dir * "/rows")) == 40 && first(readdir(fs, dense_dir * "/rows")) == "0000000001.json"
@@ -98,10 +98,12 @@ end
         close_project!(d)
         close_project!(t)
 
-        # A project of another layout is refused.
-        write(fs, text_dir * "/layout.txt", "0")
-        @test_throws CorruptedStorage open_project(fs, text_dir)
-        write(fs, text_dir * "/layout.txt", "1")
+        # A project of another layout is refused, the layout before (1, without the field `rows`) too.
+        for old in ("0", "1")
+            write(fs, text_dir * "/layout.txt", old)
+            @test_throws CorruptedStorage open_project(fs, text_dir)
+        end
+        write(fs, text_dir * "/layout.txt", "2")
         close(fs)
 
         # A read-only tree gives a read-only project.
@@ -163,7 +165,7 @@ end
 
         fs = RFS.openfs(joinpath(workdir, "own"); readonly=true)
         @test readdir(fs, "/") == ["project"]
-        @test read(fs, "/project/layout.txt", String) == "1"
+        @test read(fs, "/project/layout.txt", String) == "2"
         close(fs)
         @test isfile(mapped_file(workdir, "own", "dense_vectors.mmapdb"))
 

@@ -16,9 +16,10 @@ export ProjectManager, close_project, compact_all!, put_metadata!, add_metadata!
 The number of the layout of a project in its directory (PLAN.md §5.19). The file `layout.txt` of
 a project holds it. A version of the engine that changes the paths or the bytes of a project
 changes this number, and it then refuses the projects of the number before: no earlier layout
-is read.
+is read. Layout 2 (PLAN.md §5.20) adds the field `rows` of a dense project, the number of its
+committed items.
 """
-const LAYOUT = 1
+const LAYOUT = 2
 
 "The name of the file of a project that holds [`LAYOUT`](@ref)."
 const LAYOUT_FILE = "layout.txt"

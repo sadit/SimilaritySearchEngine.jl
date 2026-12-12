@@ -265,6 +265,7 @@ window.Quarto = {
   <ul class="collapse">
   <li><a href="#behavior-of-each-engine-type" id="toc-behavior-of-each-engine-type" class="nav-link" data-scroll-target="#behavior-of-each-engine-type">Behavior of Each Engine Type</a></li>
   <li><a href="#durability-of-the-items-of-a-text-project" id="toc-durability-of-the-items-of-a-text-project" class="nav-link" data-scroll-target="#durability-of-the-items-of-a-text-project">Durability of the Items of a Text Project</a></li>
+  <li><a href="#the-rows-and-the-vectors-of-a-dense-project" id="toc-the-rows-and-the-vectors-of-a-dense-project" class="nav-link" data-scroll-target="#the-rows-and-the-vectors-of-a-dense-project">The Rows and the Vectors of a Dense Project</a></li>
   </ul></li>
   <li><a href="#concurrency-model" id="toc-concurrency-model" class="nav-link" data-scroll-target="#concurrency-model">Concurrency Model</a>
   <ul class="collapse">
@@ -602,6 +603,18 @@ window.Quarto = {
 <li><strong><code>fetch_items</code> returns no text.</strong> The <code>payload</code> of an item of a text project is <code>nothing</code>. The application keeps the texts, and reads the text of a result by its <code>doc_id</code>.</li>
 <li><strong>A vocabulary is fitted once.</strong> To fit another vocabulary, create a project and append the texts again. <code>vocabulary_report(h; texts=documents)</code> measures how much of the documents of the caller the vocabulary covers.</li>
 </ul>
+</section>
+<section id="the-rows-and-the-vectors-of-a-dense-project" class="level3">
+<h3 class="anchored" data-anchor-id="the-rows-and-the-vectors-of-a-dense-project">The Rows and the Vectors of a Dense Project</h3>
+<p>A dense project keeps its records in the tree and its vectors in a memory-mapped file outside the tree (<code>PLAN.md</code> §5.20). The two are not one write. The rules are:</p>
+<ul>
+<li><strong>The batch of the records is the commit point of a call.</strong> <code>append_items!</code> writes the vectors of the call to the file and flushes the file first. Then it writes the records of the call in one batch of the tree, with the field <code>:rows</code>, the number of committed items. An item exists when its record exists.</li>
+<li><strong>A process that stops between the two writes leaves vectors without records.</strong> <code>open_project</code> uses the first <code>:rows</code> vectors of the file and does not read the others. The field <code>repaired</code> of the handle is the number of vectors that it did not use, and 0 when there are none. A read-only open does the same and writes nothing.</li>
+<li><strong>The next call writes over that space.</strong> The next item takes the <code>_id</code> <code>:rows + 1</code>, and its vector is written at that position of the file. No <code>_id</code> is lost.</li>
+<li><strong>A file with fewer vectors than records is refused.</strong> Only a lost or damaged file leaves this state. <code>open_project</code> raises <code>CorruptedStorage</code> with both numbers.</li>
+<li><strong>An exception in the middle of a call stores the items before it.</strong> The engine wrote them to its index in memory, so the call writes their vectors and then their records, and raises the exception again.</li>
+</ul>
+<p>In a quantized project, the file holds the vectors that are not encoded yet, and the vectors from <code>:raw_offset + 1</code> when the project keeps them. The same rules apply to that file. The codes are written at <code>index!</code>, after the records of their items exist.</p>
 <hr>
 </section>
 </section>
@@ -807,7 +820,7 @@ window.Quarto = {
 <tbody>
 <tr class="odd">
 <td><code>layout.txt</code></td>
-<td>the number of this layout, <code>1</code></td>
+<td>the number of this layout, <code>2</code></td>
 </tr>
 <tr class="even">
 <td><code>rows/&lt;_id&gt;.json</code></td>
@@ -913,7 +926,7 @@ window.Quarto = {
 <p><strong>Batches.</strong> A batch of RocksFS writes several files at once: all of them are written, or none. A batch checks the text of each path, and it reads nothing from the tree for a write. The engine writes each of these in one batch:</p>
 <ul>
 <li>A new project: the mark of the layout, the spec, the generation and the first state of the engine. A directory therefore holds a whole new project, or nothing.</li>
-<li>The record of an item and the entry of its <code>doc_id</code>. A dense or a sparse project writes them in <code>append_items!</code>. A text project writes them in <code>index!</code>, in the batch of the block that indexes the item.</li>
+<li>The records of the items of a call of <code>append_items!</code> and the entries of their <code>doc_id</code>s, in a dense or a sparse project. In a dense project the same batch writes the field <code>:rows</code>, the number of committed items (see <a href="#the-rows-and-the-vectors-of-a-dense-project">The Rows and the Vectors of a Dense Project</a>). A text project writes its records in <code>index!</code>, in the batch of the block that indexes the items.</li>
 <li>A block of a text index: its document vectors, its posting lists and the records of its documents.</li>
 <li>The links of a range of items of a graph, with the field <code>:graph_len</code>.</li>
 <li>Several fields that change together (<code>Persistence.save_fields!</code>).</li>
@@ -1152,7 +1165,7 @@ window.Quarto = {
 <li>A sparse project builds its index again from the objects in <code>sparse/</code>.</li>
 <li>A text project reads its profile and its document vectors into memory, and leaves its posting lists in the tree. The files of <code>docvecs/</code> are read in the order of their names, and a file that does not start at the document after the last one of the file before raises <code>CorruptedStorage</code>. The project has no pending item after it is opened, because a pending item is not saved.</li>
 </ul>
-<p><strong>A project of an earlier version.</strong> <code>open_project</code> does not read the layout of an earlier version of the engine. A project of 0.3 or earlier is a RocksDB database with column families that RocksFS did not make. <code>open_project(workdir, dataset)</code> refuses it with <code>CorruptedStorage</code>. The message names the column families and says that an earlier version wrote the project. A project whose file <code>layout.txt</code> holds another number is refused with <code>CorruptedStorage</code> too. Create the project again and append its items. A read-only open applies the same checks.</p>
+<p><strong>A project of an earlier version.</strong> <code>open_project</code> does not read the layout of an earlier version of the engine. A project of 0.3 or earlier is a RocksDB database with column families that RocksFS did not make. <code>open_project(workdir, dataset)</code> refuses it with <code>CorruptedStorage</code>. The message names the column families and says that an earlier version wrote the project. A project whose file <code>layout.txt</code> holds another number is refused with <code>CorruptedStorage</code> too: layout 1, of the first builds of 0.4.0, had no field <code>:rows</code> (see <a href="#the-rows-and-the-vectors-of-a-dense-project">The Rows and the Vectors of a Dense Project</a>). Create the project again and append its items. A read-only open applies the same checks.</p>
 <p><strong>A directory that is not a project.</strong> A directory that does not exist raises <code>UnknownProject</code>. A directory of a tree that holds files and no file <code>layout.txt</code> raises <code>CorruptedStorage</code>.</p>
 <hr>
 </section>

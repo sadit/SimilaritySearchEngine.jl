@@ -673,6 +673,7 @@ were not the cause. The cause is not found: it is Known Work.
   stops between the two leaves more rows than vectors. An exact project then opens, and its
   next append uses the `_id`s of those rows again. A graph project raises `BoundsError` at
   open. With more vectors than rows, both open, and the extra items have no `doc_id`.
+  Changed by §5.20 on 2026-12-11.
 - `dump` does not detect one case: a quantized or sketched dataset without `keep_vectors`,
   when an append wrote its rows before the dump opened the tree and flushed its vectors after
   the dump finished.
@@ -708,6 +709,143 @@ the slower writes of phase 4 were not a concern.
   rows, the caller opens the tree and the project again.
 - All the projects of one tree share the writer lock of the tree. Two projects that index at
   the same time take turns to write their batches.
+
+### §5.20. The Rows and the Vectors of a Dense Project (design, 2026-12-11)
+
+Status: proposed on 2026-12-11. The user answered its two questions on the same date ("Decided"
+below). Built on the same date ("As built"), not committed.
+
+#### The problem
+
+§5.19, "Found while building, and not changed", lists it. A dense project keeps its rows in the
+tree and its vectors in a memory-mapped file outside the tree. `append_items!` writes the rows of
+a call in one batch of the tree, and then appends the vectors to the file and flushes it. The two
+writes are not one write.
+
+- A process that stops between the two leaves more rows than vectors. `open_project` takes the
+  number of items from the file of vectors, so the extra rows are not items of the engine. The
+  next `append_items!` gives their `_id`s to new items. It writes the new rows over the old ones,
+  but the entries `docid/<doc_id>/<_id>.id` of the old rows stay. A lookup of an old `doc_id` then
+  returns the row of another item.
+- A graph project in that state raises `BoundsError` when it is opened.
+- An exception in the middle of a call does the same without a crash. The `finally` of
+  `append_items!` writes the rows of the items that the engine took. The vectors of those items
+  are written after the `finally`, so they are not written.
+- A process that stops after the vectors and before the rows cannot happen today, because the
+  rows are written first. With the order of this design it can, and a follower stops at an item
+  without a row: `_leader_item` raises `CorruptedStorage`.
+
+The other kinds of project do not have the problem. A text project writes its rows and its index
+in one batch at `index!` (§5.18). A sparse project keeps its objects in the tree. The codes of a
+quantized project are written at `index!`, after its rows exist.
+
+An application that writes documents and rows can mark its writes and repeat them after a
+crash. It cannot repair the engine's numbering from outside: it does not know which `_id`s the
+engine will give again.
+
+#### Proposed
+
+1. **The batch of the rows is the commit point of a call.** `append_items!` of a dense project
+   appends the vectors of the call to the file and flushes it first. Then it writes the rows of the
+   call in one batch of the tree. The same batch writes the field `rows`: the number of rows of
+   the project after the call. An item exists when its row exists.
+2. **An exception in the middle of a call stores the items before it whole.** The engine has
+   taken those items in memory, and it has no function that drops them. So the call writes their
+   vectors and then their rows, in the order of proposal 1, and raises the exception again. Today
+   the whole batch is checked before the loop (`_check_item`), so this case is rare.
+3. **`open_project` compares the two numbers.** `n` is the number of vectors: the length of the
+   file, or, in a quantized project, the encoded vectors plus the staged ones (the count that
+   `_open_quantized_engine` already makes). `r` is the field `rows`.
+   - `n == r`: the project opens as today.
+   - `n > r`: the last `n - r` vectors have no rows. A process stopped between the two writes
+     of a call. The engine uses the first `r` vectors, and the next call writes over the space of
+     the others ("Decided", 1).
+   - `n < r`: rows without vectors. Only a lost or damaged file of vectors leaves this.
+     `open_project` raises `CorruptedStorage`, with both numbers.
+4. **A follower never reads an item without a row**, because no item has more than its row
+   (proposals 1 and 3). The check in `_leader_item` stays.
+5. **The layout number goes from 1 to 2** (`Project.LAYOUT`). A project of layout 1 has no
+   field `rows`, and the engine does not guess it from the files of `rows/`: no earlier layout
+   is read (§5.18, §5.19). 0.4.0 is not released, so the version stays 0.4.0. The projects of
+   layout 1 are created again.
+6. **Tests.** A test seam stops `append_items!` after the vectors and before the rows, as an
+   error raised between the two writes. Then the project is opened for writing and read-only:
+   for an exact project of `Float32` vectors, a graph project and a quantized project, with a
+   follower. The checks: the number of items, the rows, the `doc_id` lookups, a search, the
+   position of the follower, and the `_id` of the next item. A second test writes a row with no
+   vector and checks the `CorruptedStorage` of proposal 3. A third raises an exception in the
+   middle of a call and checks that the items before it have their rows and their vectors, and
+   that the project opens again with them.
+
+#### Decided (the user, 2026-12-11)
+
+The design asked two questions. The user answered both on 2026-12-11.
+
+1. **The vectors without rows are not used, and their space is used again.** The user: «hay que
+   reusar ese espacio, es decir, guardar el número de indexados añadidos consolidados y reusar el
+   espacio si es necesario (creo que esto evita modificar SimilaritySearch)». The two options
+   proposed were to shorten the file (with a new function of SimilaritySearch.jl) or to mark the
+   vectors deleted. What is built:
+   - The field `rows` is the number of committed items. The engine keeps it in the handle and
+     uses it as the number of vectors. It does not use the length in the header of the file.
+   - `open_project` loads the first `r` vectors of the file. A vector after `r` is not read.
+   - `append_items!` writes the vector of the item `r + j` at the position `r + j` of the file.
+     While that position is inside the length of the file, it writes over the old vector with
+     `setindex!`, which `MMapMatrixDatabase` already has. After the length of the file, it appends.
+     No `_id` is lost, and SimilaritySearch.jl does not change.
+   - A read-only open does the same and writes nothing.
+   - In a quantized project, `r` counts the encoded vectors and the staged ones. The staged
+     vectors start at `raw_offset + 1`, so the engine uses the first `r - raw_offset` vectors of
+     the file of staged vectors.
+2. **A field `repaired` of the handle** says how many vectors of the file `open_project` did not
+   use: 0 when none. The caller reads it. Nothing is written to the log.
+
+#### Not changed by this design
+
+- A dump of a quantized or sketched project without `keep_vectors`, when an append wrote its
+  rows before the dump opened the tree and flushed its vectors after the dump finished (§5.19,
+  "Found while building"). With proposal 1 the vectors are flushed first, so this case changes
+  to vectors without rows in the dump, and proposal 3 handles it when the dump is loaded.
+
+#### As built (2026-12-11)
+
+- `src/project.jl`: `LAYOUT` is 2.
+- `src/embedded.jl`:
+  - `create_project` writes the field `rows` = 0 of a dense project in the batch of the new
+    project.
+  - `append_items!` writes the vectors of the call (`_write_vectors!`) in its `finally`, and then
+    the batch of the records with the field `rows`. An exception in the loop therefore stores
+    the items before it, as proposal 2 says.
+  - `_open_project` opens the file of vectors of every dense project in one place. It reads
+    `rows`, and it raises `CorruptedStorage` when the field is missing. `_use_committed_vectors!`
+    sets the length of the file to the committed vectors, as decision 1 says. After the engine
+    is built, a size other than `rows` raises `CorruptedStorage` with both numbers.
+  - The handle has the field `repaired`.
+  - `_STOP_AFTER_VECTORS` is the seam of the tests: it raises an error after the vectors of a
+    call and before its records.
+- The length of the file is the field `n` of `SimilaritySearch.MMapMatrixDatabase`. Setting it
+  in memory is enough: `length`, `getindex` and the loading of the vectors stop at it, the next
+  append writes from `n + 1` inside the space that the file already has, and `flush` writes `n`
+  to the header. This is how no function of SimilaritySearch.jl was added.
+- `test/rows_and_vectors.jl`. For an exact project of `Float32` vectors, a graph project, a
+  quantized project that keeps its vectors and one that does not, each with a partition
+  follower:
+  - a call stopped after its vectors;
+  - then a read-only open and a writable open: `repaired` is 5, 10 items, no record of the
+    stopped call, a search;
+  - the follower brought up to date;
+  - the call again, which takes the `_id`s 11 to 15;
+  - an open after it, with nothing to repair;
+  - the field `rows` set to 20, which raises `CorruptedStorage`.
+
+  A second test checks that the length of an `MMapMatrixDatabase` is its field `n`, and fails
+  if SimilaritySearch.jl keeps it in another way.
+- `test/tree.jl`: the mark is 2, and the marks 0 and 1 are refused.
+- Not tested: an exception in the middle of a call (proposal 2). `_check_item` checks every
+  item before the loop, and no input makes `IndexEngine.add_item!` fail after it.
+- `manual/architecture.qmd`: a section "The Rows and the Vectors of a Dense Project", the mark
+  2 in the table of the layout, the batch of the records with `:rows`, and the refusal of layout
+  1. Rendered again on its own.
 
 ### Known Work, Not Scheduled
 

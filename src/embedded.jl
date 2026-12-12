@@ -217,6 +217,10 @@ mutable struct EmbeddedEngine
     # (CHANGELOG.md §5.18). `index!` writes them in the batch of the block that indexes their texts.
     # The posting lists of the project hold the same vector (see `_pending_writer`).
     pending_records::Vector{Schema.MetadataRecord}
+    # How many vectors of the file of a dense project `open_project` did not use, because they
+    # have no rows: a process stopped after it wrote them and before the batch of their rows
+    # (PLAN.md §5.20). 0 when none. The next `append_items!` writes over their space.
+    repaired::Int
 end
 
 """
@@ -512,6 +516,9 @@ function _create_project(d::Tree.Dir, dataset::String, owns_tree::Bool, spec::Pr
         Project.add_layout!(b, project)
         Persistence.add_field!(b, store, :spec, IndexEngine.spec_to_dict(spec))
         Persistence.add_field!(b, store, :generation, Project.generate_id())
+        # The committed items of a dense project (PLAN.md §5.20): the batch of the rows of each
+        # `append_items!` writes it.
+        kind === :dense && Persistence.add_field!(b, store, :rows, 0)
         for (k, v) in pairs(IndexEngine.snapshot_state(eng))
             Persistence.add_field!(b, store, k, v)
         end
@@ -519,7 +526,7 @@ function _create_project(d::Tree.Dir, dataset::String, owns_tree::Bool, spec::Pr
     return EmbeddedEngine(dataset, Tree.mapped_dir(d), project, eng, store, OOVCounters(), dense_vectors, false, Ref(true),
                           (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
                           Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(eng)), ReentrantLock(),
-                          pending_records)
+                          pending_records, 0)
 end
 
 # What a project saves as its index grows, by what its index reports per insertion: a graph
@@ -617,11 +624,22 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
     spec === nothing && corrupted_storage("the project at ", d.path, " of the tree at ", d.fs.dir, " has no saved spec")
     _check_edit_correction(IndexEngine.spec_kind(spec), runtime)
 
-    engine = if IndexEngine.isquantized(spec)
+    # A dense project uses the vectors of its committed items only (PLAN.md §5.20): `rows`, the
+    # field that the batch of the rows of each `append_items!` writes. The file can hold more
+    # vectors, written by a call that stopped before its rows.
+    rows, repaired = nothing, 0
+    if IndexEngine.spec_kind(spec) === :dense
+        rows = Persistence.load_field(store, :rows, nothing)
+        rows === nothing && corrupted_storage("the dense project at ", d.path, " of the tree at ", d.fs.dir,
+            " has no field `rows`. Create the project again and append its items")
         dense_vectors[] = Persistence.open_dense_vectors(dir; read_only)
+        offset = IndexEngine.isquantized(spec) ? Persistence.load_field(store, :raw_offset, 0) : 0
+        repaired = _use_committed_vectors!(dense_vectors[], rows - offset)
+    end
+
+    engine = if IndexEngine.isquantized(spec)
         _open_quantized_engine(dir, store, project, spec, dense_vectors; read_only, maxbatches)
     elseif spec isa DenseVectors{Graph}
-        dense_vectors[] = Persistence.open_dense_vectors(dir; read_only)
         adj_store = Persistence.open_adjacency_store(project.dir)
         state = (
             kind=:dense, backend=:graph,
@@ -637,7 +655,6 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
         )
         IndexEngine.restore_engine(state; on_change=_searchgraph_on_change(store, adj_store), log_io=nothing, maxbatches)
     elseif spec isa DenseVectors
-        dense_vectors[] = Persistence.open_dense_vectors(dir; read_only)
         state = (
             kind=:dense, backend=IndexEngine.backend_symbol(spec),
             index=IndexEngine.build_exact_index(spec, Persistence.load_dense_vector_blocks(dense_vectors[])),
@@ -678,13 +695,37 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
         )
         IndexEngine.restore_engine(state; on_change=nothing, log_io=nothing, maxbatches)
     end
+    # Fewer vectors than rows: only a lost or damaged file of vectors leaves it (PLAN.md §5.20).
+    rows === nothing || _current_size(engine) == rows ||
+        corrupted_storage("the dense project at ", d.path, " of the tree at ", d.fs.dir, " has ", rows,
+            " rows and ", _current_size(engine), " vectors: its file of vectors at ", dir, " lost vectors")
     handle = EmbeddedEngine(dataset, dir, project, engine, store,
                             Persistence.load_field(store, :oov_counters, OOVCounters()),
                             dense_vectors, read_only, Ref(false),
                             (runtime.postings_cache_max, runtime.postings_cache_base), spec, Ref(false),
                             Dict{String,Any}(), Any[], Ref(IndexEngine.indexed_length(engine)), ReentrantLock(),
-                            pending_records)
+                            pending_records, repaired)
     return handle
+end
+
+"""
+    _use_committed_vectors!(raw, committed) -> Int
+
+Makes the file of vectors `raw` show its first `committed` vectors only, and returns how many it
+held after them (PLAN.md §5.20). Those vectors have no rows: a process stopped after it wrote
+them and before the batch of their rows. Nothing is written here. The length is the field `n` of
+`SimilaritySearch.MMapMatrixDatabase`, the logical length that its header keeps: with it set,
+`length` and every read stop at `committed`, the next `append_items!` writes from
+`committed + 1` over the space of the old vectors, and its `flush` writes the new length to the
+header. The test `test/rows_and_vectors.jl` fails if that type changes how it keeps the length.
+"""
+function _use_committed_vectors!(raw, committed::Integer)
+    raw === nothing && return 0
+    committed >= 0 || corrupted_storage("the field `rows` of a dense project is before the first vector of its file")
+    n = length(raw)
+    n <= committed && return 0                 # fewer: the check after the engine is built raises
+    raw.n = committed
+    return n - committed
 end
 
 """
@@ -1203,35 +1244,56 @@ function append_items!(handle::EmbeddedEngine, items::AbstractVector{<:Schema.Ab
             push!(is_text ? handle.pending_records : records, record)
         end
     finally
+        # When an item fails, the items that the engine took before it are stored whole: their
+        # vectors, then their rows (PLAN.md §5.20). The engine has no function that drops them.
+        if writes_vectors && !isempty(staged_vectors)
+            _write_vectors!(handle, staged_vectors, dense_sp)
+            _STOP_AFTER_VECTORS[] && error("append_items!: stopped after the vectors (_STOP_AFTER_VECTORS)")
+        end
         # The records of the call in one batch (PLAN.md §5.19): one write of the tree, in place
-        # of one write for each record. When an item fails, the records of the items that the
-        # engine took before it are still written.
+        # of one write for each record. In a dense project the same batch writes `rows`, the
+        # number of committed items: the batch is the commit point of the call (PLAN.md §5.20).
         isempty(records) || Tree.batch(project.dir) do b
             for record in records
                 Project.add_metadata!(b, project, record)
             end
+            writes_vectors && Persistence.add_field!(b, handle.store, :rows, _current_size(engine))
         end
-    end
-
-    if writes_vectors && !isempty(staged_vectors)
-        if handle.dense_vectors[] === nothing
-            # The first row of a new file of a quantized project is the item after the ones
-            # already encoded (see `_drop_encoded_vectors!`). Saved before the file exists, so
-            # the file never exists without it.
-            IndexEngine.isquantized(engine) && Persistence.save_field!(handle.store, :raw_offset, dense_sp - 1)
-            mkpath(handle.mapped)
-            handle.dense_vectors[] = MMapMatrixDatabase(Persistence.dense_vectors_path(handle.mapped), length(staged_vectors[1]), Float32)
-        end
-        SimilaritySearch.append_items!(handle.dense_vectors[], staged_vectors)
-        # `MMapMatrixDatabase` no longer msyncs/fsyncs on its own (see its docstring's
-        # "Durability" section) -- making a staged batch durable right away, which is the
-        # contract this function documents, is this module's job now.
-        SimilaritySearch.flush(handle.dense_vectors[])
     end
 
     # An exact or sparse project indexed the items here (CHANGELOG.md §5.15).
     _report_indexed!(handle)
     return length(items)
+end
+
+"""
+For the tests of PLAN.md §5.20: when set, `append_items!` of a dense project raises an error after it
+wrote the vectors of a call and before the batch of their rows, as a process that stops there.
+"""
+const _STOP_AFTER_VECTORS = Ref(false)
+
+"""
+    _write_vectors!(handle, vectors, dense_sp)
+
+Writes the vectors of the items `dense_sp`, `dense_sp + 1`, … to the file of vectors of a dense
+project, and flushes it. The file may hold vectors after the committed items, of a call that
+stopped before its rows: `open_project` set the length of the file to the committed items
+(`_use_committed_vectors!`), so these vectors are written over them.
+"""
+function _write_vectors!(handle::EmbeddedEngine, vectors::Vector{Vector{Float32}}, dense_sp::Int)
+    if handle.dense_vectors[] === nothing
+        # The first row of a new file of a quantized project is the item after the ones
+        # already encoded (see `_drop_encoded_vectors!`). Saved before the file exists, so
+        # the file never exists without it.
+        IndexEngine.isquantized(handle.engine) && Persistence.save_field!(handle.store, :raw_offset, dense_sp - 1)
+        mkpath(handle.mapped)
+        handle.dense_vectors[] = MMapMatrixDatabase(Persistence.dense_vectors_path(handle.mapped), length(vectors[1]), Float32)
+    end
+    SimilaritySearch.append_items!(handle.dense_vectors[], vectors)
+    # `MMapMatrixDatabase` does not msync or fsync on its own (see its docstring's "Durability"
+    # section): the vectors of a call are durable before the batch of their rows.
+    SimilaritySearch.flush(handle.dense_vectors[])
+    return nothing
 end
 
 """

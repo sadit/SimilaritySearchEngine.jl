@@ -222,6 +222,18 @@ A text project keeps the index of a text, and it does not keep the text. The cal
 - **`fetch_items` returns no text.** The `payload` of an item of a text project is `nothing`. The application keeps the texts, and reads the text of a result by its `doc_id`.
 - **A vocabulary is fitted once.** To fit another vocabulary, create a project and append the texts again. `vocabulary_report(h; texts=documents)` measures how much of the documents of the caller the vocabulary covers.
 
+### The Rows and the Vectors of a Dense Project
+
+A dense project keeps its records in the tree and its vectors in a memory-mapped file outside the tree (`PLAN.md` §5.20). The two are not one write. The rules are:
+
+- **The batch of the records is the commit point of a call.** `append_items!` writes the vectors of the call to the file and flushes the file first. Then it writes the records of the call in one batch of the tree, with the field `:rows`, the number of committed items. An item exists when its record exists.
+- **A process that stops between the two writes leaves vectors without records.** `open_project` uses the first `:rows` vectors of the file and does not read the others. The field `repaired` of the handle is the number of vectors that it did not use, and 0 when there are none. A read-only open does the same and writes nothing.
+- **The next call writes over that space.** The next item takes the `_id` `:rows + 1`, and its vector is written at that position of the file. No `_id` is lost.
+- **A file with fewer vectors than records is refused.** Only a lost or damaged file leaves this state. `open_project` raises `CorruptedStorage` with both numbers.
+- **An exception in the middle of a call stores the items before it.** The engine wrote them to its index in memory, so the call writes their vectors and then their records, and raises the exception again.
+
+In a quantized project, the file holds the vectors that are not encoded yet, and the vectors from `:raw_offset + 1` when the project keeps them. The same rules apply to that file. The codes are written at `index!`, after the records of their items exist.
+
 ---
 
 ## Concurrency Model
@@ -389,7 +401,7 @@ Every name of the table is under the directory of the project:
 
 | path | contents |
 |---|---|
-| `layout.txt` | the number of this layout, `1` |
+| `layout.txt` | the number of this layout, `2` |
 | `rows/<_id>.json` | the record of an item, as JSON |
 | `docid/<doc_id>/<_id>.id` | an empty file for each item that has the `doc_id` |
 | `fields/<name>.jls` | one saved field: the spec, the profile, the deleted ids, the generation, the names of the followers, the state of the index |
@@ -439,7 +451,7 @@ The owner of a tree can still make a mount point for a directory of a project, b
 **Batches.** A batch of RocksFS writes several files at once: all of them are written, or none. A batch checks the text of each path, and it reads nothing from the tree for a write. The engine writes each of these in one batch:
 
 - A new project: the mark of the layout, the spec, the generation and the first state of the engine. A directory therefore holds a whole new project, or nothing.
-- The record of an item and the entry of its `doc_id`. A dense or a sparse project writes them in `append_items!`. A text project writes them in `index!`, in the batch of the block that indexes the item.
+- The records of the items of a call of `append_items!` and the entries of their `doc_id`s, in a dense or a sparse project. In a dense project the same batch writes the field `:rows`, the number of committed items (see [The Rows and the Vectors of a Dense Project](#the-rows-and-the-vectors-of-a-dense-project)). A text project writes its records in `index!`, in the batch of the block that indexes the items.
 - A block of a text index: its document vectors, its posting lists and the records of its documents.
 - The links of a range of items of a graph, with the field `:graph_len`.
 - Several fields that change together (`Persistence.save_fields!`).
@@ -642,7 +654,7 @@ The other kinds of project are restored from what they saved:
 - A sparse project builds its index again from the objects in `sparse/`.
 - A text project reads its profile and its document vectors into memory, and leaves its posting lists in the tree. The files of `docvecs/` are read in the order of their names, and a file that does not start at the document after the last one of the file before raises `CorruptedStorage`. The project has no pending item after it is opened, because a pending item is not saved.
 
-**A project of an earlier version.** `open_project` does not read the layout of an earlier version of the engine. A project of 0.3 or earlier is a RocksDB database with column families that RocksFS did not make. `open_project(workdir, dataset)` refuses it with `CorruptedStorage`. The message names the column families and says that an earlier version wrote the project. A project whose file `layout.txt` holds another number is refused with `CorruptedStorage` too. Create the project again and append its items. A read-only open applies the same checks.
+**A project of an earlier version.** `open_project` does not read the layout of an earlier version of the engine. A project of 0.3 or earlier is a RocksDB database with column families that RocksFS did not make. `open_project(workdir, dataset)` refuses it with `CorruptedStorage`. The message names the column families and says that an earlier version wrote the project. A project whose file `layout.txt` holds another number is refused with `CorruptedStorage` too: layout 1, of the first builds of 0.4.0, had no field `:rows` (see [The Rows and the Vectors of a Dense Project](#the-rows-and-the-vectors-of-a-dense-project)). Create the project again and append its items. A read-only open applies the same checks.
 
 **A directory that is not a project.** A directory that does not exist raises `UnknownProject`. A directory of a tree that holds files and no file `layout.txt` raises `CorruptedStorage`.
 
