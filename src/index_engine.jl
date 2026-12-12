@@ -1109,7 +1109,7 @@ function _query_pipeline(query::QueryPipeline, voc::Vocabulary, edit_correction:
 end
 
 """
-    build_sparseinvertedfile(distance, dimension, object_blocks) -> InvertedFile
+    build_sparseinvertedfile(distance, dimension, object_blocks; log_io) -> InvertedFile
 
 Rebuilds a [`SparseEngine`](@ref)'s inverted file by replaying every saved sparse vector through
 the library's own batch `append_items!` -- a full rebuild-by-reinsertion on every open, which is
@@ -1125,13 +1125,14 @@ thread-safe -- one call per object, in a plain loop, is fully sequential -- whil
 `dimension` comes from the saved state rather than from the vectors: an empty project has none
 to read it off, and one whose blocks happen to hold no nonzero in the last position would
 otherwise come back a different shape than it was created with.
+`log_io` is where the status lines of the reinsertion go; `nothing` writes none (§5.21).
 """
-function build_sparseinvertedfile(distance, dimension::Integer, object_blocks)
+function build_sparseinvertedfile(distance, dimension::Integer, object_blocks; log_io::Union{Nothing,IO})
     index = InvertedFile(Int(dimension), distance)
     # Its own context rather than the engine's -- the engine does not exist yet at this point
     # of a restore -- so it carries [`BATCH_SCHEDULER`](@ref) explicitly: `append_items!` below
     # parallelizes via `@BATCHES`, and two projects can be restoring at the same time.
-    ctx = InvertedFileContext(scheduler=BATCH_SCHEDULER)
+    ctx = InvertedFileContext(; scheduler=BATCH_SCHEDULER, _engine_logging(nothing, log_io)...)
     objs = collect(Iterators.flatten(object_blocks))
     isempty(objs) || append_items!(index, ctx, VectorDatabase(objs))
     return index
@@ -1145,10 +1146,10 @@ end
 # `on_change` is an optional `(index, sp, ep) -> nothing` callback -- typically a closure
 # over an on-disk store -- installed as a `CallbackLog` *observer*, fired on every `:add!`
 # event with exactly the range the library reports, with no batching or throttling.
-# `log_io` is an optional extra `IO` (an open file handle, or `stdout`/`stderr`) that gets
-# its own `InformativeLog` *reporter* alongside the default one on `stderr`.
+# `log_io` is the `IO` of the status lines (an open file handle, `stdout`, `stderr`), written by
+# an `InformativeLog` *reporter*; `nothing` gives no reporter, so the project writes none (§5.21).
 function _engine_logging(on_change::Union{Nothing,Function}, log_io::Union{Nothing,IO})
-    reporters = log_io === nothing ? [InformativeLog()] : [InformativeLog(), InformativeLog(log_io)]
+    reporters = log_io === nothing ? [] : [InformativeLog(log_io)]
     observers = on_change === nothing ? [] : [CallbackLog(on_change)]
     (; reporters, observers)
 end
@@ -1249,8 +1250,8 @@ here (see PLAN.md, "Defaults"): `create_project` is the public boundary that cho
 - `on_change::Union{Nothing,Function}`, if given, is installed as a `SimilaritySearch.CallbackLog`
   observer: an `(index, sp, ep) -> nothing` callback fired on every `:add!` event, for example to
   persist the range `sp:ep` that was just inserted.
-- `log_io::Union{Nothing,IO}`, if given, adds an `InformativeLog` reporter that writes the
-  throttled status line to this `IO`. It changes nothing about what is persisted.
+- `log_io::Union{Nothing,IO}` is where an `InformativeLog` reporter writes the throttled status
+  line; `nothing` writes none. It changes nothing about what is persisted.
 - `maxbatches` caps the batches of a parallel insertion (see [`SEARCH_CONTEXT_MAXBATCHES`](@ref)).
 - `adj_factory` and `edit_correction` are read only for a [`TextDocuments`](@ref) spec: what the
   posting lists of a new text index are built around, and whether its query pipeline has an edit
@@ -1440,7 +1441,7 @@ end
 
 function restore_engine(::Val{:sparse}, state; on_change::Union{Nothing,Function}, log_io::Union{Nothing,IO}, maxbatches::Union{Nothing,Integer})
     ctx = InvertedFileContext(; _batch_cap(maxbatches)..., _engine_logging(on_change, log_io)...)
-    index = build_sparseinvertedfile(state.distance, state.dimension, state.object_blocks)
+    index = build_sparseinvertedfile(state.distance, state.dimension, state.object_blocks; log_io)
     backend = SparseBackend(index, ctx, state.distance, state.dimension)
     SparseEngine(backend, ContextPool(_search_context(InvertedFileContext)), state.deleted_ids, ReadWriteLock())
 end

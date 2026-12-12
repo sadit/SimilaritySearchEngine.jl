@@ -713,7 +713,7 @@ the slower writes of phase 4 were not a concern.
 ### §5.20. The Rows and the Vectors of a Dense Project (design, 2026-12-11)
 
 Status: proposed on 2026-12-11. The user answered its two questions on the same date ("Decided"
-below). Built on the same date ("As built"), not committed.
+below). Built on the same date ("As built"), committed as `321da0f`.
 
 #### The problem
 
@@ -846,6 +846,59 @@ The design asked two questions. The user answered both on 2026-12-11.
 - `manual/architecture.qmd`: a section "The Rows and the Vectors of a Dense Project", the mark
   2 in the table of the layout, the batch of the records with `:rows`, and the refusal of layout
   1. Rendered again on its own.
+
+### §5.21. Where an Open Project Writes Its Status Lines (design, 2026-12-12)
+
+Status: proposed and decided by the user on 2026-12-12 ("Decided" below). Built on the same date
+("As built").
+
+#### The problem
+
+Every context that the engine builds for a project carries an `InformativeLog` of
+SimilaritySearch.jl that writes to `stderr` (`IndexEngine._engine_logging`). So every
+`append_items!` and `index!` prints status lines such as `LOG add! sp=1 ep=1 n=1 mem=…`. A
+program that keeps many projects, and appends a few items to each, fills its log with them, and
+it has no way to turn them off: `create_project` and `open_project` do not take the option, and
+the internal keyword `log_io` only adds a second destination.
+
+The restore of a sparse project builds its own context (`build_sparseinvertedfile`), with the
+same reporter on `stderr`.
+
+#### Proposed
+
+1. **`Runtime` takes `log_io`.** `Runtime(; log_io=stderr)`: the stream of the status lines of
+   the project. `nothing` writes none. The default writes them to the `stderr` of the moment
+   `Runtime()` is called, as today. Like the other fields of `Runtime`, it is not saved, and each
+   open decides it again. `create_project` and `open_project` take it through their keyword
+   `runtime`.
+2. **Every context of the project uses it.** `IndexEngine._engine_logging(on_change, log_io)`
+   gives no reporter for `nothing` and one `InformativeLog(log_io)` for a stream, in place of one on
+   `stderr` plus an optional second one. Every `create_engine` and `restore_engine`, the engines
+   of the followers, and the restore of a sparse project receive it.
+3. **The observers do not change.** `log_io` cannot change what is persisted (`on_change` is a
+   separate slot, as today).
+
+#### Decided (the user, 2026-12-12)
+
+The option is a keyword of `create_project` and `open_project`, `stderr` by default as today,
+and `nothing` silences it. It goes in `Runtime`, the keyword that both functions already take
+for the options that are not saved.
+
+#### As built (2026-12-12)
+
+- `src/embedded.jl`: `Runtime` has the field `log_io`, `stderr` by default. `_create_project`,
+  every `restore_engine` of `_open_project` and `_open_quantized_engine` pass `runtime.log_io`.
+- `src/index_engine.jl`: `_engine_logging` gives no reporter for `nothing` and one
+  `InformativeLog(log_io)` for a stream. `build_sparseinvertedfile` takes the keyword `log_io`,
+  without a default, as the policy test asks of internal functions.
+- The followers build no engine of their own, and the search contexts write no status line, so
+  nothing else changed.
+- `test/log_io.jl`: for an exact, a graph, a quantized, a sparse and a text project, a create,
+  an append, an index, a close, an open and another append, with `log_io=nothing` (no line on
+  `stderr`), with an `IOBuffer` (the lines there, none on `stderr`) and with the default (the
+  lines on `stderr`).
+- `test/runtests.jl` listed `rows_and_vectors.jl` twice since `321da0f`; once now.
+- `manual/architecture.qmd`: `log_io` among the options of `Runtime`. Rendered again on its own.
 
 ### Known Work, Not Scheduled
 

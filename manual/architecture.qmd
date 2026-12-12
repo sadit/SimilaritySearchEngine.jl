@@ -95,7 +95,7 @@ create_project(w, ds, DenseVectors(Dist.NormCosine();
                                    storage=Quantized(SQ(8); rotation=QRRotation())))
 ```
 
-`create_project` has one keyword, `runtime=Runtime(...)`. `Runtime` holds the options that are not saved with the project (`maxbatches`, the size of the cache of posting lists, `edit_correction`), and `open_project` takes it as well. Everything that is saved with the project is in the spec.
+`create_project` has one keyword, `runtime=Runtime(...)`. `Runtime` holds the options that are not saved with the project (`maxbatches`, the size of the cache of posting lists, `edit_correction`, and `log_io`, the stream of the status lines that SimilaritySearch.jl writes while the project appends and indexes: `stderr` by default, and `nothing` for none), and `open_project` takes it as well. Everything that is saved with the project is in the spec.
 
 The engine dispatches on the type of the spec. `IndexEngine.create_engine(spec; ...)` has one method for each of `DenseVectors`, `SparseVectors` and `TextDocuments`, and `open_project` chooses how to restore the engine from the type of the saved spec.
 

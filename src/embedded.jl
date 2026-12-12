@@ -390,7 +390,8 @@ end
 _dataset_name(d::Tree.Dir) = String(last(split(d.path, '/')))
 
 """
-    Runtime(; maxbatches=nothing, postings_cache_max=4096, postings_cache_base=2048, edit_correction=false)
+    Runtime(; maxbatches=nothing, postings_cache_max=4096, postings_cache_base=2048, edit_correction=false,
+              log_io=stderr)
 
 The options of an open project that are not saved with it. [`create_project`](@ref) and
 [`open_project`](@ref) take them, and each open decides them again.
@@ -407,25 +408,30 @@ The options of an open project that are not saved with it. [`create_project`](@r
   vocabulary does not hold, and only when the other corrections found nothing for it. It is
   `false` by default because of its cost, which `IndexEngine._query_pipeline` gives with
   measurements. It is an error on a dense or sparse project.
+- `log_io` is the stream of the status lines that the project writes while it appends and indexes
+  (`InformativeLog` of SimilaritySearch.jl, at most one a second). The default is the `stderr`
+  of the moment `Runtime()` is called. `nothing` writes none: a program that keeps many projects
+  and appends a few items to each passes it (PLAN.md §5.21).
 """
 struct Runtime
     maxbatches::Union{Nothing,Int}
     postings_cache_max::Int
     postings_cache_base::Int
     edit_correction::Bool
+    log_io::Union{Nothing,IO}
 
     function Runtime(maxbatches::Union{Nothing,Integer}, postings_cache_max::Integer,
-                     postings_cache_base::Integer, edit_correction::Bool)
+                     postings_cache_base::Integer, edit_correction::Bool, log_io::Union{Nothing,IO})
         maxbatches === nothing || maxbatches >= 1 ||
             invalid_option(:maxbatches, "maxbatches must be at least 1, or nothing; got $maxbatches")
         new(maxbatches === nothing ? nothing : Int(maxbatches), Int(postings_cache_max),
-            Int(postings_cache_base), edit_correction)
+            Int(postings_cache_base), edit_correction, log_io)
     end
 end
 
 Runtime(; maxbatches::Union{Nothing,Integer}=nothing, postings_cache_max::Integer=4096,
-        postings_cache_base::Integer=2048, edit_correction::Bool=false) =
-    Runtime(maxbatches, postings_cache_max, postings_cache_base, edit_correction)
+        postings_cache_base::Integer=2048, edit_correction::Bool=false, log_io::Union{Nothing,IO}=stderr) =
+    Runtime(maxbatches, postings_cache_max, postings_cache_base, edit_correction, log_io)
 
 """
     create_project(workdir, dataset, spec=DenseVectors(); runtime=Runtime()) -> EmbeddedEngine
@@ -507,7 +513,7 @@ function _create_project(d::Tree.Dir, dataset::String, owns_tree::Bool, spec::Pr
         _invfile_adj_factory(_invfile_store(project), _pending_writer(project, pending_records);
                              maxlists=runtime.postings_cache_max, baselists=runtime.postings_cache_base) :
         nothing
-    eng = IndexEngine.create_engine(spec; on_change=_on_change(spec, store, project), log_io=nothing,
+    eng = IndexEngine.create_engine(spec; on_change=_on_change(spec, store, project), log_io=runtime.log_io,
                                     maxbatches=runtime.maxbatches, adj_factory, edit_correction=runtime.edit_correction)
     # The mark of the layout, the spec, the generation and the first state, in one batch: a
     # directory holds a whole new project or nothing. The generation is the numbering of the
@@ -638,7 +644,7 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
     end
 
     engine = if IndexEngine.isquantized(spec)
-        _open_quantized_engine(dir, store, project, spec, dense_vectors; read_only, maxbatches)
+        _open_quantized_engine(dir, store, project, spec, dense_vectors; read_only, maxbatches, log_io=runtime.log_io)
     elseif spec isa DenseVectors{Graph}
         adj_store = Persistence.open_adjacency_store(project.dir)
         state = (
@@ -653,14 +659,14 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
             hints=Persistence.load_field(store, :hints, nothing),
             deleted_ids=Persistence.load_field(store, :deleted_ids, nothing),
         )
-        IndexEngine.restore_engine(state; on_change=_searchgraph_on_change(store, adj_store), log_io=nothing, maxbatches)
+        IndexEngine.restore_engine(state; on_change=_searchgraph_on_change(store, adj_store), log_io=runtime.log_io, maxbatches)
     elseif spec isa DenseVectors
         state = (
             kind=:dense, backend=IndexEngine.backend_symbol(spec),
             index=IndexEngine.build_exact_index(spec, Persistence.load_dense_vector_blocks(dense_vectors[])),
             deleted_ids=Persistence.load_field(store, :deleted_ids, nothing),
         )
-        IndexEngine.restore_engine(state; on_change=_on_change(spec, store, project), log_io=nothing, maxbatches)
+        IndexEngine.restore_engine(state; on_change=_on_change(spec, store, project), log_io=runtime.log_io, maxbatches)
     elseif spec isa SparseVectors
         obj_store = Persistence.open_invertedfile_object_store(project.dir)
         state = (
@@ -670,7 +676,7 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
             object_blocks=Persistence.load_object_blocks(obj_store),
             deleted_ids=Persistence.load_field(store, :deleted_ids, nothing),
         )
-        IndexEngine.restore_engine(state; on_change=_invertedfile_on_change(obj_store), log_io=nothing, maxbatches)
+        IndexEngine.restore_engine(state; on_change=_invertedfile_on_change(obj_store), log_io=runtime.log_io, maxbatches)
     else
         # One branch for both text indexes: which inverted file to assemble is the spec's to say.
         profile = Persistence.load_field(store, :profile, nothing)
@@ -693,7 +699,7 @@ function _open_project(d::Tree.Dir, dataset::String, owns_tree::Bool, runtime::R
             edit_correction=runtime.edit_correction,
             deleted_ids=Persistence.load_field(store, :deleted_ids, nothing),
         )
-        IndexEngine.restore_engine(state; on_change=nothing, log_io=nothing, maxbatches)
+        IndexEngine.restore_engine(state; on_change=nothing, log_io=runtime.log_io, maxbatches)
     end
     # Fewer vectors than rows: only a lost or damaged file of vectors leaves it (PLAN.md §5.20).
     rows === nothing || _current_size(engine) == rows ||
@@ -738,11 +744,11 @@ that holds only encoded vectors of a project that does not keep them is what an 
 interrupted before removing it leaves, and it is removed here.
 """
 function _open_quantized_engine(dir::String, store, project, spec::DenseVectors, dense_vectors;
-                                read_only::Bool, maxbatches)
+                                read_only::Bool, maxbatches, log_io::Union{Nothing,IO})
     is_graph = spec.index isa Graph
     adj_store = is_graph ? Persistence.open_adjacency_store(project.dir) : nothing
     on_change = is_graph ? _searchgraph_on_change(store, adj_store) : nothing
-    engine = IndexEngine.create_engine(spec; on_change, log_io=nothing, maxbatches, adj_factory=nothing,
+    engine = IndexEngine.create_engine(spec; on_change, log_io, maxbatches, adj_factory=nothing,
                                        edit_correction=false)
     engine.deleted_ids = something(Persistence.load_field(store, :deleted_ids, nothing), Set{UInt32}())
     if is_graph
